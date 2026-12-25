@@ -162,9 +162,9 @@ pub const RtspRequest = struct {
     }
 
     pub fn serialize(self: *const RtspRequest, allocator: Allocator) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // Request line
         try writer.print("{s} {s} {s}\r\n", .{
@@ -187,7 +187,7 @@ pub const RtspRequest = struct {
             try writer.writeAll(body);
         }
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     pub fn parse(data: []const u8, allocator: Allocator) !RtspRequest {
@@ -250,9 +250,9 @@ pub const RtspResponse = struct {
     }
 
     pub fn serialize(self: *const RtspResponse, allocator: Allocator) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // Status line
         try writer.print("{s} {d} {s}\r\n", .{
@@ -275,7 +275,7 @@ pub const RtspResponse = struct {
             try writer.writeAll(body);
         }
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     pub fn parse(data: []const u8, allocator: Allocator) !RtspResponse {
@@ -530,4 +530,36 @@ test "SDP parsing basic" {
     try testing.expectEqual(@as(u8, 0), session.version);
     try testing.expectEqual(@as(usize, 1), session.media.items.len);
     try testing.expectEqual(@as(u16, 5004), session.media.items[0].port);
+}
+
+test "RTSP request and response serialize round-trip" {
+    const testing = std.testing;
+
+    var req = RtspRequest.init(testing.allocator, .describe, "rtsp://example.com/live");
+    defer req.deinit();
+    try req.addHeader("CSeq", "2");
+    try req.addHeader("Accept", "application/sdp");
+
+    const req_bytes = try req.serialize(testing.allocator);
+    defer testing.allocator.free(req_bytes);
+
+    var parsed_req = try RtspRequest.parse(req_bytes, testing.allocator);
+    defer parsed_req.deinit();
+    try testing.expectEqual(RtspMethod.describe, parsed_req.method);
+    try testing.expectEqualStrings("rtsp://example.com/live", parsed_req.url);
+    try testing.expectEqualStrings("2", parsed_req.headers.get("CSeq").?);
+
+    var resp = RtspResponse.init(testing.allocator, 200, "OK");
+    defer resp.deinit();
+    try resp.addHeader("CSeq", "2");
+    resp.body = "v=0\r\n";
+
+    const resp_bytes = try resp.serialize(testing.allocator);
+    defer testing.allocator.free(resp_bytes);
+
+    var parsed_resp = try RtspResponse.parse(resp_bytes, testing.allocator);
+    defer parsed_resp.deinit();
+    try testing.expectEqual(@as(u16, 200), parsed_resp.status_code);
+    try testing.expectEqualStrings("OK", parsed_resp.reason_phrase);
+    try testing.expectEqualStrings("2", parsed_resp.headers.get("CSeq").?);
 }

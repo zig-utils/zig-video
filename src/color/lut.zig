@@ -691,9 +691,9 @@ pub const LutGenerator = struct {
 pub const LutWriter = struct {
     /// Write 3D LUT to .cube format
     pub fn writeCube3D(lut: *const Lut3D, allocator: Allocator) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // Header
         if (lut.title_len > 0) {
@@ -722,14 +722,14 @@ pub const LutWriter = struct {
             });
         }
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     /// Write 1D LUT to .cube format
     pub fn writeCube1D(lut: *const Lut1D, allocator: Allocator) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // Header
         if (lut.title_len > 0) {
@@ -756,7 +756,7 @@ pub const LutWriter = struct {
             });
         }
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 };
 
@@ -844,4 +844,39 @@ test "LUT to buffer application" {
     try testing.expectApproxEqAbs(@as(f32, 0.25), buffer[0], 0.02);
     try testing.expectApproxEqAbs(@as(f32, 0.5), buffer[1], 0.02);
     try testing.expectApproxEqAbs(@as(f32, 0.75), buffer[2], 0.02);
+}
+
+test "LutWriter writes valid 3D and 1D .cube files" {
+    const testing = std.testing;
+
+    var lut3d = try LutGenerator.createIdentity3D(2, testing.allocator);
+    defer lut3d.deinit();
+    const title3d = "Identity3D";
+    @memcpy(lut3d.title[0..title3d.len], title3d);
+    lut3d.title_len = title3d.len;
+
+    const cube3d = try LutWriter.writeCube3D(&lut3d, testing.allocator);
+    defer testing.allocator.free(cube3d);
+
+    const parsed3d = try parseCube(cube3d, testing.allocator);
+    defer switch (parsed3d) {
+        .lut_3d => |*l| @constCast(l).deinit(),
+        .lut_1d => |*l| @constCast(l).deinit(),
+    };
+    try testing.expect(parsed3d == .lut_3d);
+    try testing.expectEqual(@as(u32, 2), parsed3d.lut_3d.size);
+    try testing.expectEqualStrings("Identity3D", parsed3d.lut_3d.getTitle());
+
+    var lut1d = try LutGenerator.createIdentity1D(4, testing.allocator);
+    defer lut1d.deinit();
+    const cube1d = try LutWriter.writeCube1D(&lut1d, testing.allocator);
+    defer testing.allocator.free(cube1d);
+
+    const parsed1d = try parseCube(cube1d, testing.allocator);
+    defer switch (parsed1d) {
+        .lut_3d => |*l| @constCast(l).deinit(),
+        .lut_1d => |*l| @constCast(l).deinit(),
+    };
+    try testing.expect(parsed1d == .lut_1d);
+    try testing.expectEqual(@as(u32, 4), parsed1d.lut_1d.size);
 }

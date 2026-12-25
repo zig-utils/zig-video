@@ -344,37 +344,33 @@ pub const CaptionHandler = struct {
 
     /// Export captions to WebVTT format
     pub fn exportToWebVtt(self: *Self) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(self.allocator);
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        const w = &aw.writer;
 
         // WebVTT header
-        try output.appendSlice(self.allocator, "WEBVTT\n\n");
+        try w.writeAll("WEBVTT\n\n");
 
         for (self.extracted_cues.items, 0..) |cue, i| {
-            // Cue identifier
-            try output.writer(self.allocator).print("{d}\n", .{i + 1});
-
-            // Timing
-            try self.formatVttTimestamp(&output, cue.start_time_ms);
-            try output.appendSlice(self.allocator, " --> ");
-            try self.formatVttTimestamp(&output, cue.end_time_ms);
-            try output.append(self.allocator, '\n');
-
-            // Text
-            try output.appendSlice(self.allocator, cue.text);
-            try output.appendSlice(self.allocator, "\n\n");
+            try w.print("{d}\n", .{i + 1});
+            try formatVttTimestamp(w, cue.start_time_ms);
+            try w.writeAll(" --> ");
+            try formatVttTimestamp(w, cue.end_time_ms);
+            try w.writeByte('\n');
+            try w.writeAll(cue.text);
+            try w.writeAll("\n\n");
         }
 
-        return output.toOwnedSlice(self.allocator);
+        return aw.toOwnedSlice();
     }
 
-    fn formatVttTimestamp(self: *Self, output: *std.ArrayList(u8), ms: u64) !void {
+    fn formatVttTimestamp(w: *std.Io.Writer, ms: u64) !void {
         const hours = ms / (60 * 60 * 1000);
         const minutes = (ms / (60 * 1000)) % 60;
         const seconds = (ms / 1000) % 60;
         const millis = ms % 1000;
 
-        try output.writer(self.allocator).print("{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ hours, minutes, seconds, millis });
+        try w.print("{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ hours, minutes, seconds, millis });
     }
 };
 
@@ -628,4 +624,25 @@ test "AccessibilityManager" {
     try std.testing.expect(summary.has_sign_language);
     try std.testing.expectEqual(@as(u32, 1), summary.audio_description_count);
     try std.testing.expectEqual(@as(u32, 1), summary.sign_language_count);
+}
+
+test "CaptionHandler exports WebVTT" {
+    const allocator = std.testing.allocator;
+    var handler = CaptionHandler.init(allocator);
+    defer handler.deinit();
+
+    const text = try allocator.dupe(u8, "Hello captions");
+    try handler.extracted_cues.append(allocator, .{
+        .start_time_ms = 1250,
+        .end_time_ms = 4500,
+        .text = text,
+        .allocator = allocator,
+    });
+
+    const vtt = try handler.exportToWebVtt();
+    defer allocator.free(vtt);
+
+    try std.testing.expect(std.mem.startsWith(u8, vtt, "WEBVTT\n\n"));
+    try std.testing.expect(std.mem.indexOf(u8, vtt, "00:00:01.250 --> 00:00:04.500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vtt, "Hello captions") != null);
 }

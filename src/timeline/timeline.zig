@@ -296,9 +296,9 @@ pub const TimelineRenderer = struct {
 /// EDL (Edit Decision List) export
 pub const EdlExporter = struct {
     pub fn exportEdl(timeline: *const Timeline, allocator: std.mem.Allocator) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         try writer.writeAll("TITLE: Timeline Export\n");
         try writer.writeAll("FCM: NON-DROP FRAME\n\n");
@@ -319,7 +319,7 @@ pub const EdlExporter = struct {
             }
         }
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     fn writeTimecode(writer: anytype, time_us: u64) !void {
@@ -331,12 +331,32 @@ pub const EdlExporter = struct {
     }
 };
 
+fn fpsInt(fps: types.Rational) u64 {
+    if (fps.denom <= 0 or fps.num <= 0) return 30;
+    return @intCast(@divTrunc(fps.num, fps.denom));
+}
+
+fn usToFrames(us: u64, fps: types.Rational) u64 {
+    if (fps.denom <= 0 or fps.num <= 0) return 0;
+    const num: u128 = @intCast(fps.num);
+    const den: u128 = @intCast(fps.denom);
+    return @intCast((@as(u128, us) * num) / (den * 1_000_000));
+}
+
+fn jsonToFloat(val: std.json.Value) !f32 {
+    return switch (val) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => error.InvalidJson,
+    };
+}
+
 /// Final Cut Pro XML export (FCPXML 1.11)
 pub const FcpXmlExporter = struct {
     pub fn exportFcpXml(timeline: *const Timeline, allocator: std.mem.Allocator, options: FcpXmlOptions) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         // XML declaration
         try writer.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -347,10 +367,10 @@ pub const FcpXmlExporter = struct {
         try writer.writeAll("  <resources>\n");
 
         // Format resource
-        try writer.print("    <format id=\"r1\" name=\"FFVideoFormat{}p{}\" frameDuration=\"{d}/{d}s\" width=\"{d}\" height=\"{d}\"/>\n", .{
+        try writer.print("    <format id=\"r1\" name=\"FFVideoFormat{d}p{d}\" frameDuration=\"{d}/{d}s\" width=\"{d}\" height=\"{d}\"/>\n", .{
             timeline.height,
-            @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
-            timeline.frame_rate.den,
+            fpsInt(timeline.frame_rate),
+            timeline.frame_rate.denom,
             timeline.frame_rate.num,
             timeline.width,
             timeline.height,
@@ -401,10 +421,11 @@ pub const FcpXmlExporter = struct {
         try writer.print("      <project name=\"{s}\">\n", .{options.project_name});
 
         // Sequence
-        const duration_frames = @divTrunc(timeline.getDuration() * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
+        const fps_i = fpsInt(timeline.frame_rate);
+        const duration_frames = usToFrames(timeline.getDuration(), timeline.frame_rate);
         try writer.print("        <sequence format=\"r1\" duration=\"{d}/{d}s\">\n", .{
             duration_frames,
-            @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+            fps_i,
         });
 
         // Spine (primary storyline)
@@ -415,19 +436,19 @@ pub const FcpXmlExporter = struct {
             const track = &timeline.video_tracks.items[0];
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
-                const start_frames = @divTrunc(clip.timeline_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
-                const duration_clip = @divTrunc((clip.timeline_out - clip.timeline_in) * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
-                const in_frames = @divTrunc(clip.source_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
+                const start_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
+                const in_frames = usToFrames(clip.source_in, timeline.frame_rate);
 
                 try writer.print("            <asset-clip ref=\"r{d}\" offset=\"{d}/{d}s\" name=\"{s}\" start=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
                     clip_asset_id,
                     start_frames,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                     std.fs.path.basename(clip.source_path),
                     in_frames,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                     duration_clip,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                 });
             }
         }
@@ -438,16 +459,16 @@ pub const FcpXmlExporter = struct {
         for (timeline.video_tracks.items[1..], 1..) |*track, track_idx| {
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
-                const offset_frames = @divTrunc(clip.timeline_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
-                const duration_clip = @divTrunc((clip.timeline_out - clip.timeline_in) * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
+                const offset_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
 
                 try writer.print("          <asset-clip ref=\"r{d}\" lane=\"{d}\" offset=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
                     clip_asset_id,
                     track_idx,
                     offset_frames,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                     duration_clip,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                 });
             }
         }
@@ -456,16 +477,16 @@ pub const FcpXmlExporter = struct {
         for (timeline.audio_tracks.items, 0..) |*track, track_idx| {
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
-                const offset_frames = @divTrunc(clip.timeline_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
-                const duration_clip = @divTrunc((clip.timeline_out - clip.timeline_in) * timeline.frame_rate.num, timeline.frame_rate.den * 1000000);
+                const offset_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
 
                 try writer.print("          <audio ref=\"r{d}\" lane=\"-{d}\" offset=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
                     clip_asset_id,
                     track_idx + 1,
                     offset_frames,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                     duration_clip,
-                    @divTrunc(timeline.frame_rate.num, timeline.frame_rate.den),
+                    fps_i,
                 });
             }
         }
@@ -476,7 +497,7 @@ pub const FcpXmlExporter = struct {
         try writer.writeAll("  </library>\n");
         try writer.writeAll("</fcpxml>\n");
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     pub const FcpXmlOptions = struct {
@@ -501,9 +522,9 @@ pub const FcpXmlExporter = struct {
 
     /// Export to Adobe Premiere Pro XML format
     pub fn exportPremiereXml(timeline: *const Timeline, allocator: std.mem.Allocator, options: PremiereXmlOptions) ![]u8 {
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         try writer.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         try writer.writeAll("<xmeml version=\"5\">\n");
@@ -512,11 +533,11 @@ pub const FcpXmlExporter = struct {
         try writer.writeAll("    <children>\n");
         try writer.writeAll("      <sequence>\n");
         try writer.print("        <name>{s}</name>\n", .{options.sequence_name});
-        try writer.print("        <duration>{d}</duration>\n", .{@divTrunc(timeline.getDuration() * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
+        try writer.print("        <duration>{d}</duration>\n", .{usToFrames(timeline.getDuration(), timeline.frame_rate)});
 
         // Timecode
         try writer.writeAll("        <timecode>\n");
-        try writer.print("          <rate><timebase>{d}</timebase></rate>\n", .{@divTrunc(timeline.frame_rate.num, timeline.frame_rate.den)});
+        try writer.print("          <rate><timebase>{d}</timebase></rate>\n", .{fpsInt(timeline.frame_rate)});
         try writer.writeAll("          <string>00:00:00:00</string>\n");
         try writer.writeAll("          <frame>0</frame>\n");
         try writer.writeAll("        </timecode>\n");
@@ -531,11 +552,11 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 try writer.writeAll("              <clipitem>\n");
                 try writer.print("                <name>{s}</name>\n", .{std.fs.path.basename(clip.source_path)});
-                try writer.print("                <duration>{d}</duration>\n", .{@divTrunc((clip.timeline_out - clip.timeline_in) * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <start>{d}</start>\n", .{@divTrunc(clip.timeline_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <end>{d}</end>\n", .{@divTrunc(clip.timeline_out * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <in>{d}</in>\n", .{@divTrunc(clip.source_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <out>{d}</out>\n", .{@divTrunc(clip.source_out * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
+                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <start>{d}</start>\n", .{usToFrames(clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <end>{d}</end>\n", .{usToFrames(clip.timeline_out, timeline.frame_rate)});
+                try writer.print("                <in>{d}</in>\n", .{usToFrames(clip.source_in, timeline.frame_rate)});
+                try writer.print("                <out>{d}</out>\n", .{usToFrames(clip.source_out, timeline.frame_rate)});
                 try writer.writeAll("                <file>\n");
                 try writer.print("                  <pathurl>file://localhost{s}</pathurl>\n", .{clip.source_path});
                 try writer.writeAll("                </file>\n");
@@ -557,9 +578,9 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 try writer.writeAll("              <clipitem>\n");
                 try writer.print("                <name>{s}</name>\n", .{std.fs.path.basename(clip.source_path)});
-                try writer.print("                <duration>{d}</duration>\n", .{@divTrunc((clip.timeline_out - clip.timeline_in) * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <start>{d}</start>\n", .{@divTrunc(clip.timeline_in * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
-                try writer.print("                <end>{d}</end>\n", .{@divTrunc(clip.timeline_out * timeline.frame_rate.num, timeline.frame_rate.den * 1000000)});
+                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <start>{d}</start>\n", .{usToFrames(clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <end>{d}</end>\n", .{usToFrames(clip.timeline_out, timeline.frame_rate)});
                 try writer.writeAll("                <file>\n");
                 try writer.print("                  <pathurl>file://localhost{s}</pathurl>\n", .{clip.source_path});
                 try writer.writeAll("                </file>\n");
@@ -576,7 +597,7 @@ pub const FcpXmlExporter = struct {
         try writer.writeAll("  </project>\n");
         try writer.writeAll("</xmeml>\n");
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     pub const PremiereXmlOptions = struct {
@@ -604,13 +625,30 @@ pub const TimelineProject = struct {
     timeline: Timeline,
     project_name: []const u8,
     created_date: i64,
+    owns_strings: bool = false,
+
+    pub fn deinit(self: *TimelineProject, allocator: std.mem.Allocator) void {
+        if (self.owns_strings) {
+            allocator.free(self.project_name);
+            for (self.timeline.video_tracks.items) |*track| freeTrackStrings(allocator, track);
+            for (self.timeline.audio_tracks.items) |*track| freeTrackStrings(allocator, track);
+            for (self.timeline.subtitle_tracks.items) |*track| freeTrackStrings(allocator, track);
+        }
+        self.timeline.deinit();
+    }
+
+    fn freeTrackStrings(allocator: std.mem.Allocator, track: *Track) void {
+        allocator.free(track.name);
+        for (track.clips.items) |*clip| {
+            allocator.free(clip.source_path);
+        }
+    }
 
     pub fn save(self: *const TimelineProject, allocator: std.mem.Allocator) ![]u8 {
         // Serialize timeline project to JSON
-        var output: std.ArrayList(u8) = .empty;
-        errdefer output.deinit(allocator);
-
-        const writer = output.writer(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        const writer = &aw.writer;
 
         try writer.writeAll("{");
 
@@ -620,7 +658,7 @@ pub const TimelineProject = struct {
 
         // Timeline properties
         try writer.writeAll("\"timeline\":{");
-        try writer.print("\"frame_rate\":{{\"num\":{d},\"den\":{d}}},", .{ self.timeline.frame_rate.num, self.timeline.frame_rate.den });
+        try writer.print("\"frame_rate\":{{\"num\":{d},\"den\":{d}}},", .{ self.timeline.frame_rate.num, self.timeline.frame_rate.denom });
         try writer.print("\"duration_us\":{d},", .{self.timeline.duration_us});
         try writer.print("\"width\":{d},", .{self.timeline.width});
         try writer.print("\"height\":{d},", .{self.timeline.height});
@@ -652,7 +690,7 @@ pub const TimelineProject = struct {
         try writer.writeAll("}"); // End timeline
         try writer.writeAll("}"); // End project
 
-        return output.toOwnedSlice(allocator);
+        return aw.toOwnedSlice();
     }
 
     fn serializeTrack(writer: anytype, track: *const Track) !void {
@@ -703,43 +741,44 @@ pub const TimelineProject = struct {
         const frame_rate_obj = (timeline_obj.get("frame_rate") orelse return error.InvalidJson).object;
         const frame_rate = types.Rational{
             .num = @intCast((frame_rate_obj.get("num") orelse return error.InvalidJson).integer),
-            .den = @intCast((frame_rate_obj.get("den") orelse return error.InvalidJson).integer),
+            .denom = @intCast((frame_rate_obj.get("den") orelse return error.InvalidJson).integer),
         };
 
         const width: u32 = @intCast((timeline_obj.get("width") orelse return error.InvalidJson).integer);
         const height: u32 = @intCast((timeline_obj.get("height") orelse return error.InvalidJson).integer);
 
-        var timeline = Timeline.init(allocator, width, height, frame_rate);
-        errdefer timeline.deinit();
+        var project = TimelineProject{
+            .timeline = Timeline.init(allocator, width, height, frame_rate),
+            .project_name = project_name,
+            .created_date = created_date.integer,
+            .owns_strings = true,
+        };
+        errdefer project.deinit(allocator);
 
-        timeline.duration_us = @intCast((timeline_obj.get("duration_us") orelse return error.InvalidJson).integer);
+        project.timeline.duration_us = @intCast((timeline_obj.get("duration_us") orelse return error.InvalidJson).integer);
 
         // Load video tracks
         const video_tracks_arr = (timeline_obj.get("video_tracks") orelse return error.InvalidJson).array;
         for (video_tracks_arr.items) |track_val| {
             const track = try deserializeTrack(allocator, track_val.object);
-            try timeline.video_tracks.append(allocator, track);
+            try project.timeline.video_tracks.append(allocator, track);
         }
 
         // Load audio tracks
         const audio_tracks_arr = (timeline_obj.get("audio_tracks") orelse return error.InvalidJson).array;
         for (audio_tracks_arr.items) |track_val| {
             const track = try deserializeTrack(allocator, track_val.object);
-            try timeline.audio_tracks.append(allocator, track);
+            try project.timeline.audio_tracks.append(allocator, track);
         }
 
         // Load subtitle tracks
         const subtitle_tracks_arr = (timeline_obj.get("subtitle_tracks") orelse return error.InvalidJson).array;
         for (subtitle_tracks_arr.items) |track_val| {
             const track = try deserializeTrack(allocator, track_val.object);
-            try timeline.subtitle_tracks.append(allocator, track);
+            try project.timeline.subtitle_tracks.append(allocator, track);
         }
 
-        return TimelineProject{
-            .timeline = timeline,
-            .project_name = project_name,
-            .created_date = created_date.integer,
-        };
+        return project;
     }
 
     fn deserializeTrack(allocator: std.mem.Allocator, track_obj: std.json.ObjectMap) !Track {
@@ -754,12 +793,16 @@ pub const TimelineProject = struct {
             .subtitle;
 
         var track = Track.init(allocator, track_type, name);
+        errdefer {
+            freeTrackStrings(allocator, &track);
+            track.deinit();
+        }
 
         track.enabled = (track_obj.get("enabled") orelse return error.InvalidJson).bool;
         track.muted = (track_obj.get("muted") orelse return error.InvalidJson).bool;
 
         const opacity_val = track_obj.get("opacity") orelse return error.InvalidJson;
-        track.opacity = @floatCast(opacity_val.float);
+        track.opacity = try jsonToFloat(opacity_val);
 
         const blend_mode_str = (track_obj.get("blend_mode") orelse return error.InvalidJson).string;
         track.blend_mode = std.meta.stringToEnum(Track.BlendMode, blend_mode_str) orelse .normal;
@@ -770,6 +813,7 @@ pub const TimelineProject = struct {
             const clip_obj = clip_val.object;
 
             const source_path = try allocator.dupe(u8, (clip_obj.get("source_path") orelse return error.InvalidJson).string);
+            errdefer allocator.free(source_path);
 
             const speed_val = clip_obj.get("speed") orelse return error.InvalidJson;
             const volume_val = clip_obj.get("volume") orelse return error.InvalidJson;
@@ -781,8 +825,8 @@ pub const TimelineProject = struct {
                 .source_out = @intCast((clip_obj.get("source_out") orelse return error.InvalidJson).integer),
                 .timeline_in = @intCast((clip_obj.get("timeline_in") orelse return error.InvalidJson).integer),
                 .timeline_out = @intCast((clip_obj.get("timeline_out") orelse return error.InvalidJson).integer),
-                .speed = @floatCast(speed_val.float),
-                .volume = @floatCast(volume_val.float),
+                .speed = try jsonToFloat(speed_val),
+                .volume = try jsonToFloat(volume_val),
                 .transition_in = null,
                 .transition_out = null,
             };
@@ -793,3 +837,52 @@ pub const TimelineProject = struct {
         return track;
     }
 };
+
+test "Timeline EDL, XML, and project JSON export/load" {
+    const allocator = std.testing.allocator;
+    var tl = Timeline.init(allocator, 1920, 1080, types.Rational.FPS_30);
+    defer tl.deinit();
+
+    const vtrack = try tl.addVideoTrack("V1");
+    try vtrack.insertClip(.{
+        .allocator = allocator,
+        .source_path = "/media/clip01.mp4",
+        .source_in = 0,
+        .source_out = 2_000_000,
+        .timeline_in = 0,
+        .timeline_out = 2_000_000,
+        .speed = 1.0,
+        .volume = 1.0,
+        .transition_in = null,
+        .transition_out = null,
+    }, 0);
+
+    const edl = try EdlExporter.exportEdl(&tl, allocator);
+    defer allocator.free(edl);
+    try std.testing.expect(std.mem.indexOf(u8, edl, "TITLE: Timeline Export") != null);
+    try std.testing.expect(std.mem.indexOf(u8, edl, "00:00:02:00") != null);
+
+    const fcpxml = try FcpXmlExporter.exportFcpXml(&tl, allocator, .{ .project_name = "Demo" });
+    defer allocator.free(fcpxml);
+    try std.testing.expect(std.mem.indexOf(u8, fcpxml, "FFVideoFormat1080p30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fcpxml, "clip01.mp4") != null);
+
+    const premiere = try FcpXmlExporter.exportPremiereXml(&tl, allocator, .{ .project_name = "Demo" });
+    defer allocator.free(premiere);
+    try std.testing.expect(std.mem.indexOf(u8, premiere, "<xmeml version=\"5\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, premiere, "<duration>60</duration>") != null);
+
+    const project = TimelineProject{
+        .timeline = tl,
+        .project_name = "DemoProject",
+        .created_date = 1700000000,
+    };
+    const saved = try project.save(allocator);
+    defer allocator.free(saved);
+
+    var loaded = try TimelineProject.load(saved, allocator);
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings("DemoProject", loaded.project_name);
+    try std.testing.expectEqual(@as(usize, 1), loaded.timeline.video_tracks.items.len);
+    try std.testing.expectEqualStrings("/media/clip01.mp4", loaded.timeline.video_tracks.items[0].clips.items[0].source_path);
+}
