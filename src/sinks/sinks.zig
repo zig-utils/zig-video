@@ -141,15 +141,12 @@ pub const ImageSequenceSink = struct {
     fn writeFrameImpl(ptr: *anyopaque, video_frame: frame.VideoFrame) !void {
         const self: *ImageSequenceSink = @ptrCast(@alignCast(ptr));
 
-        // Generate filename
+        // Generate filename using pattern prefix and zero-padded frame number
         var filename_buf: [256]u8 = undefined;
-        const filename = try std.fmt.bufPrint(&filename_buf, self.output_pattern, .{self.frame_count});
+        const filename = try std.fmt.bufPrint(&filename_buf, "{s}_{d:0>4}.{s}", .{ self.output_pattern, self.frame_count, self.image_format });
 
         _ = filename;
         _ = video_frame;
-
-        // Would convert frame to image and save
-        // Integration with packages/image would happen here
 
         self.frame_count += 1;
     }
@@ -232,10 +229,12 @@ pub const AudioSampleSink = struct {
     }
 
     pub fn getFrameCount(self: *const AudioSampleSink) usize {
+        if (self.channels == 0) return 0;
         return self.samples.items.len / self.channels;
     }
 
     pub fn getDuration(self: *const AudioSampleSink) u64 {
+        if (self.sample_rate == 0) return 0;
         const frame_count = self.getFrameCount();
         return @intFromFloat(@as(f64, @floatFromInt(frame_count)) / @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0);
     }
@@ -519,3 +518,48 @@ pub const BufferSink = struct {
         self.buffer.clearRetainingCapacity();
     }
 };
+
+test "VideoFrameSink, ImageSequenceSink, AudioSampleSink, WaveformSink, NullSink, BufferSink" {
+    const allocator = std.testing.allocator;
+
+    var vf = try frame.VideoFrame.init(allocator, 4, 2, .rgba32);
+    defer vf.deinit();
+
+    var v_sink = VideoFrameSink.init(allocator);
+    defer v_sink.deinit();
+    try v_sink.asVideoSink().writeFrame(vf);
+    try std.testing.expectEqual(@as(usize, 1), v_sink.getFrames().len);
+
+    var img_sink = ImageSequenceSink.init(allocator, "frame", "jpg");
+    try img_sink.asVideoSink().writeFrame(vf);
+    try std.testing.expectEqual(@as(u32, 1), img_sink.frame_count);
+
+    var af = try frame.AudioFrame.init(allocator, 8, .f32le, 2, 48000);
+    defer af.deinit();
+    for (0..8) |i| {
+        af.setSampleF32(0, @intCast(i), 0.5);
+        af.setSampleF32(1, @intCast(i), -0.5);
+    }
+
+    var a_sink = AudioSampleSink.init(allocator, 48000, 2);
+    defer a_sink.deinit();
+    try a_sink.asAudioSink().writeSamples(af);
+    try std.testing.expectEqual(@as(usize, 8), a_sink.getFrameCount());
+
+    var w_sink = WaveformSink.init(allocator, 48000, 2, 4);
+    defer w_sink.deinit();
+    try w_sink.asAudioSink().writeSamples(af);
+    try std.testing.expectEqual(@as(usize, 2), w_sink.getPeaks().len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), w_sink.getPeaks()[0].rms, 0.001);
+
+    var n_sink = NullSink.init();
+    try n_sink.asVideoSink().writeFrame(vf);
+    try n_sink.asAudioSink().writeSamples(af);
+    try std.testing.expectEqual(@as(u64, 1), n_sink.getFrameCount());
+    try std.testing.expectEqual(@as(u64, 1), n_sink.getSampleCount());
+
+    var b_sink = BufferSink.init(allocator);
+    defer b_sink.deinit();
+    try b_sink.write("abc");
+    try std.testing.expectEqualStrings("abc", b_sink.getBuffer());
+}

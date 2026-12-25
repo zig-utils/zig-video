@@ -7,12 +7,17 @@ pub const VideoSource = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    pub const Resolution = struct {
+        width: u32,
+        height: u32,
+    };
+
     pub const VTable = struct {
         getNextFrame: *const fn (ptr: *anyopaque) anyerror!?frame.VideoFrame,
         reset: *const fn (ptr: *anyopaque) anyerror!void,
         getDuration: *const fn (ptr: *anyopaque) u64,
         getFrameRate: *const fn (ptr: *anyopaque) types.Rational,
-        getResolution: *const fn (ptr: *anyopaque) struct { width: u32, height: u32 },
+        getResolution: *const fn (ptr: *anyopaque) Resolution,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
@@ -32,7 +37,7 @@ pub const VideoSource = struct {
         return self.vtable.getFrameRate(self.ptr);
     }
 
-    pub fn getResolution(self: VideoSource) struct { width: u32, height: u32 } {
+    pub fn getResolution(self: VideoSource) Resolution {
         return self.vtable.getResolution(self.ptr);
     }
 
@@ -138,9 +143,9 @@ pub const ImageSequenceSource = struct {
         var video_frame = try frame.VideoFrame.init(self.allocator, self.width, self.height, .rgb24);
 
         // Set timestamp based on frame index and frame rate
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.den));
+        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_index)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
         video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
@@ -162,7 +167,7 @@ pub const ImageSequenceSource = struct {
     fn getDurationImpl(ptr: *anyopaque) u64 {
         const self: *ImageSequenceSource = @ptrCast(@alignCast(ptr));
         const frame_count = self.image_paths.len;
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.den));
+        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
         return @intFromFloat(@as(f64, @floatFromInt(frame_count)) / fps * 1_000_000.0);
     }
 
@@ -171,7 +176,7 @@ pub const ImageSequenceSource = struct {
         return self.frame_rate;
     }
 
-    fn getResolutionImpl(ptr: *anyopaque) struct { width: u32, height: u32 } {
+    fn getResolutionImpl(ptr: *anyopaque) VideoSource.Resolution {
         const self: *ImageSequenceSource = @ptrCast(@alignCast(ptr));
         return .{ .width = self.width, .height = self.height };
     }
@@ -235,7 +240,7 @@ pub const CanvasSource = struct {
     fn getNextFrameImpl(ptr: *anyopaque) !?frame.VideoFrame {
         const self: *CanvasSource = @ptrCast(@alignCast(ptr));
 
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.den));
+        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
         const total_frames = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.duration_us)) / 1_000_000.0 * fps));
 
         if (self.current_frame >= total_frames) return null;
@@ -249,7 +254,7 @@ pub const CanvasSource = struct {
 
         // Set frame metadata
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_frame)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
         video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
@@ -278,7 +283,7 @@ pub const CanvasSource = struct {
         return self.frame_rate;
     }
 
-    fn getResolutionImpl(ptr: *anyopaque) struct { width: u32, height: u32 } {
+    fn getResolutionImpl(ptr: *anyopaque) VideoSource.Resolution {
         const self: *CanvasSource = @ptrCast(@alignCast(ptr));
         return .{ .width = self.width, .height = self.height };
     }
@@ -364,7 +369,7 @@ pub const ToneGeneratorSource = struct {
         // Set timestamp
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples_generated)) /
             @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         self.samples_generated += samples_to_generate;
 
@@ -456,7 +461,7 @@ pub const SilenceSource = struct {
         // Just set timestamp
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples_generated)) /
             @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         self.samples_generated += samples_to_generate;
 
@@ -552,9 +557,9 @@ pub const RawVideoSource = struct {
         @memcpy(video_frame.data[0..copy_size], pixel_data[0..copy_size]);
 
         // Set frame metadata
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.den));
+        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_frame)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
         video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
@@ -575,7 +580,7 @@ pub const RawVideoSource = struct {
 
     fn getDurationImpl(ptr: *anyopaque) u64 {
         const self: *RawVideoSource = @ptrCast(@alignCast(ptr));
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.den));
+        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
         return @intFromFloat(@as(f64, @floatFromInt(self.frames.len)) / fps * 1_000_000.0);
     }
 
@@ -584,7 +589,7 @@ pub const RawVideoSource = struct {
         return self.frame_rate;
     }
 
-    fn getResolutionImpl(ptr: *anyopaque) struct { width: u32, height: u32 } {
+    fn getResolutionImpl(ptr: *anyopaque) VideoSource.Resolution {
         const self: *RawVideoSource = @ptrCast(@alignCast(ptr));
         return .{ .width = self.width, .height = self.height };
     }
@@ -663,7 +668,7 @@ pub const RawAudioSource = struct {
         // Set timestamp
         const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_sample)) /
             @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(timestamp_us);
+        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
 
         self.current_sample += frames_to_read;
 
@@ -696,3 +701,46 @@ pub const RawAudioSource = struct {
         self.deinit();
     }
 };
+
+test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudioSource" {
+    const allocator = std.testing.allocator;
+
+    const Cb = struct {
+        fn render(frame_num: u64, pixels: []u8, _: ?*anyopaque) !void {
+            @memset(pixels, @truncate(frame_num + 1));
+        }
+    };
+
+    var canvas = CanvasSource.init(allocator, 4, 2, types.Rational.FPS_30, 100_000, Cb.render, null);
+    const vsrc = canvas.asVideoSource();
+    var vf = (try vsrc.getNextFrame()).?;
+    defer vf.deinit();
+    try std.testing.expectEqual(@as(u8, 1), vf.data[0]);
+    try vsrc.reset();
+
+    var tone = ToneGeneratorSource.init(allocator, 440.0, 48000, 2, 10_000);
+    const asrc = tone.asAudioSource();
+    var af = (try asrc.getNextSamples(256)).?;
+    defer af.deinit();
+    try std.testing.expectEqual(@as(u32, 256), af.num_samples);
+    try std.testing.expect(af.getSampleF32(0, 10).? > 0.0);
+
+    var silence = SilenceSource.init(allocator, 48000, 1, 10_000);
+    const ssrc = silence.asAudioSource();
+    var sf = (try ssrc.getNextSamples(128)).?;
+    defer sf.deinit();
+    try std.testing.expectEqual(@as(f32, 0.0), sf.getSampleF32(0, 0).?);
+
+    const buf0 = [_]u8{ 10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30, 40 };
+    var raw_frames = [_][]const u8{&buf0};
+    var rv = RawVideoSource.init(allocator, 2, 2, .rgba32, types.Rational.FPS_30, &raw_frames);
+    var rvf = (try rv.asVideoSource().getNextFrame()).?;
+    defer rvf.deinit();
+    try std.testing.expectEqual(@as(u8, 10), rvf.data[0]);
+
+    var raw_pcm = [_]f32{ 0.25, -0.25, 0.5, -0.5 };
+    var ra = RawAudioSource.init(allocator, 48000, 2, &raw_pcm);
+    var raf = (try ra.asAudioSource().getNextSamples(2)).?;
+    defer raf.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), raf.getSampleF32(0, 1).?, 0.001);
+}

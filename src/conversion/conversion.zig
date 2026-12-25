@@ -195,6 +195,7 @@ pub const Converter = struct {
 
     /// Calculate optimal bitrate for target file size
     pub fn calculateBitrate(duration_us: u64, target_size_mb: u32, audio_bitrate_kbps: u32) u32 {
+        if (duration_us == 0) return 100;
         const duration_sec = @as(f64, @floatFromInt(duration_us)) / 1_000_000.0;
         const target_size_bits = @as(f64, @floatFromInt(target_size_mb)) * 8.0 * 1024.0 * 1024.0;
         const audio_bits = @as(f64, @floatFromInt(audio_bitrate_kbps)) * 1000.0 * duration_sec;
@@ -350,3 +351,20 @@ pub const Presets = struct {
         };
     }
 };
+
+test "Conversion bitrate calculation, cancellation token, and presets" {
+    var token = CancellationToken.init();
+    try std.testing.expect(!token.isCancelled());
+    token.cancel();
+    try std.testing.expect(token.isCancelled());
+
+    // 10 MB over 10 seconds with 128 kbps audio -> ~8260 kbps video
+    const bps = Converter.calculateBitrate(10_000_000, 10, 128);
+    try std.testing.expect(bps > 7000 and bps < 9000);
+    try std.testing.expectEqual(@as(u32, 100), Converter.calculateBitrate(0, 10, 128));
+
+    const web = Presets.h264WebOptimized();
+    try std.testing.expectEqualStrings("h264", web.codec);
+    const aac_std = Presets.aacStandard();
+    try std.testing.expectEqual(@as(u32, 128), aac_std.bitrate_kbps.?);
+}

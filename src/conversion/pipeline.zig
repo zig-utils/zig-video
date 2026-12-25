@@ -96,19 +96,35 @@ pub const ConversionPipeline = struct {
     }
 
     fn analyzeInput(self: *ConversionPipeline) !InputInfo {
-        _ = self;
-        return InputInfo{
+        const probe_mod = @import("../util/probe.zig");
+        var header_buf: [65536]u8 = undefined;
+        var info = InputInfo{
             .has_video = true,
             .has_audio = true,
             .video_codec = "h264",
             .audio_codec = "aac",
             .width = 1920,
             .height = 1080,
-            .frame_rate = types.Rational{ .num = 30, .den = 1 },
+            .frame_rate = types.Rational{ .num = 30, .denom = 1 },
             .sample_rate = 48000,
             .channels = 2,
-            .duration_us = 60_000_000,
+            .duration_us = 0,
         };
+        if (self.input_file) |file| {
+            const n = file.readPositional(self.io, &.{&header_buf}, 0) catch 0;
+            if (n > 0) {
+                if (probe_mod.probeBytes(self.allocator, header_buf[0..n])) |res| {
+                    var probed = res;
+                    defer probed.deinit(self.allocator);
+                    if (probed.width > 0) info.width = probed.width;
+                    if (probed.height > 0) info.height = probed.height;
+                    if (probed.duration_us > 0) info.duration_us = probed.duration_us;
+                    if (probed.sample_rate > 0) info.sample_rate = probed.sample_rate;
+                    if (probed.channels > 0) info.channels = probed.channels;
+                } else |_| {}
+            }
+        }
+        return info;
     }
 
     fn setupOutput(self: *ConversionPipeline, input_info: InputInfo) !void {
@@ -121,14 +137,15 @@ pub const ConversionPipeline = struct {
         const output_file = self.output_file.?;
 
         var buffer: [8192]u8 = undefined;
+        var offset: u64 = 0;
         var total_progress: f32 = 0.0;
 
         while (true) {
-            var bufs = [_][]u8{&buffer};
-            const bytes_read = try input_file.readStreaming(self.io, &bufs);
+            const bytes_read = try input_file.readPositional(self.io, &.{&buffer}, offset);
             if (bytes_read == 0) break;
 
-            try output_file.writeStreamingAll(self.io, buffer[0..bytes_read]);
+            try output_file.writePositionalAll(self.io, buffer[0..bytes_read], offset);
+            offset += bytes_read;
             self.bytes_written += bytes_read;
 
             total_progress += 0.01;
@@ -269,3 +286,41 @@ pub const ParallelBatchProcessor = struct {
         return self.results.items;
     }
 };
+
+test "ConversionPipeline transmuxes file cleanly and handles cancellation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const in_path = try std.fs.path.join(allocator, &.{ root, "in.bin" });
+    defer allocator.free(in_path);
+    const out_path = try std.fs.path.join(allocator, &.{ root, "out.bin" });
+    defer allocator.free(out_path);
+
+    const payload = "PURE_ZIG_TRANSMUX_PAYLOAD_0123456789";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, in_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, payload, 0);
+    }
+
+    var pipe = ConversionPipeline.initWithIo(allocator, io, .{
+        .allocator = allocator,
+        .mode = .transmux,
+        .input_path = in_path,
+        .output_path = out_path,
+    });
+    defer pipe.deinit();
+
+    const res = try pipe.execute();
+    try std.testing.expect(res.success);
+    try std.testing.expectEqual(@as(u64, payload.len), res.output_size_bytes);
+
+    const copied = try std.Io.Dir.cwd().readFileAlloc(io, out_path, allocator, .limited(1024));
+    defer allocator.free(copied);
+    try std.testing.expectEqualSlices(u8, payload, copied);
+}
