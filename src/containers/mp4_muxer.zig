@@ -1130,8 +1130,8 @@ pub const FragmentedMp4Muxer = struct {
         var output: std.ArrayList(u8) = .empty;
         errdefer output.deinit(self.allocator);
 
-        // Write ftyp for fragmented MP4
-        try writeU32Be(&output, self.allocator, 24); // Size
+        // Write ftyp for fragmented MP4 (28 bytes: size+type+major+minor+3 brands)
+        try writeU32Be(&output, self.allocator, 28); // Size
         try output.appendSlice(self.allocator, "ftyp");
         try output.appendSlice(self.allocator, "iso5"); // Major brand for fMP4
         try writeU32Be(&output, self.allocator, 512); // Minor version
@@ -1196,20 +1196,21 @@ pub const FragmentedMp4Muxer = struct {
         try writeU32Be(&output, self.allocator, 0);
         try output.appendSlice(self.allocator, "traf");
 
-        // tfhd (track fragment header)
-        try writeU32Be(&output, self.allocator, 24);
+        // tfhd (track fragment header: 16 bytes)
+        try writeU32Be(&output, self.allocator, 16);
         try output.appendSlice(self.allocator, "tfhd");
         try writeU32Be(&output, self.allocator, 0x020000); // default-base-is-moof
         try writeU32Be(&output, self.allocator, track_id);
 
-        // tfdt (track fragment decode time)
+        // tfdt (track fragment decode time: 20 bytes)
+        const base_dts: u64 = if (samples.len > 0 and samples[0].dts > 0) @intCast(samples[0].dts) else 0;
         try writeU32Be(&output, self.allocator, 20);
         try output.appendSlice(self.allocator, "tfdt");
         try writeU32Be(&output, self.allocator, 0x01000000); // Version 1
-        try writeU64Be(&output, self.allocator, 0); // Base media decode time
+        try writeU64Be(&output, self.allocator, base_dts); // Base media decode time
 
         // trun (track fragment run)
-        try self.writeTrun(&output, samples);
+        const data_offset_pos = try self.writeTrun(&output, samples);
 
         // Update traf size
         const traf_size: u32 = @intCast(output.items.len - traf_start);
@@ -1218,6 +1219,10 @@ pub const FragmentedMp4Muxer = struct {
         // Update moof size
         const moof_size: u32 = @intCast(output.items.len - moof_start);
         std.mem.writeInt(u32, output.items[moof_start..][0..4], moof_size, .big);
+
+        // trun data_offset is relative to the start of moof (default-base-is-moof)
+        // and points to the first payload byte inside mdat (moof_size + 8).
+        std.mem.writeInt(u32, output.items[data_offset_pos..][0..4], moof_size + 8, .big);
 
         // mdat (media data)
         var mdat_size: u32 = 8;
@@ -1320,23 +1325,18 @@ pub const FragmentedMp4Muxer = struct {
     }
 
     fn writeMdia(self: *Self, output: *std.ArrayList(u8), track: TrackConfig) !void {
-        _ = track;
-        const mdia_start = output.items.len;
-        try writeU32Be(output, self.allocator, 0);
-        try output.appendSlice(self.allocator, "mdia");
-
-        // Simplified - just placeholder
-        try writeU32Be(output, self.allocator, 32);
-        try output.appendSlice(self.allocator, "mdhd");
-        try writeU32Be(output, self.allocator, 0);
-        try writeU32Be(output, self.allocator, 0);
-        try writeU32Be(output, self.allocator, 0);
-        try writeU32Be(output, self.allocator, 1000);
-        try writeU32Be(output, self.allocator, 0);
-        try writeU32Be(output, self.allocator, 0x55c40000);
-
-        const mdia_size: u32 = @intCast(output.items.len - mdia_start);
-        std.mem.writeInt(u32, output.items[mdia_start..][0..4], mdia_size, .big);
+        // Reuse Mp4Muxer's full ISO BMFF mdia writer (mdhd + hdlr + minf + vmhd/smhd + dinf + empty stbl/stsd)
+        var helper = Mp4Muxer.init(self.allocator);
+        defer helper.deinit();
+        var dummy_track = Mp4Muxer.TrackData{
+            .config = track,
+            .samples = .empty,
+            .chunk_offsets = .empty,
+            .current_chunk_samples = 0,
+            .current_chunk_offset = 0,
+            .duration = 0,
+        };
+        try helper.writeMdia(output, &dummy_track);
     }
 
     fn writeTrex(self: *Self, output: *std.ArrayList(u8), track_id: u32) !void {
@@ -1350,7 +1350,7 @@ pub const FragmentedMp4Muxer = struct {
         try writeU32Be(output, self.allocator, 0); // Default sample flags
     }
 
-    fn writeTrun(self: *Self, output: *std.ArrayList(u8), samples: []const Sample) !void {
+    fn writeTrun(self: *Self, output: *std.ArrayList(u8), samples: []const Sample) !usize {
         const flags: u32 = 0x00000F01; // data-offset, duration, size, flags, composition-offset
         const trun_start = output.items.len;
         try writeU32Be(output, self.allocator, 0);
@@ -1358,7 +1358,7 @@ pub const FragmentedMp4Muxer = struct {
         try writeU32Be(output, self.allocator, flags);
         try writeU32Be(output, self.allocator, @intCast(samples.len));
 
-        // Data offset (to be filled)
+        // Data offset (patched by caller once moof_size is finalized)
         const data_offset_pos = output.items.len;
         try writeU32Be(output, self.allocator, 0);
 
@@ -1374,9 +1374,7 @@ pub const FragmentedMp4Muxer = struct {
         const trun_size: u32 = @intCast(output.items.len - trun_start);
         std.mem.writeInt(u32, output.items[trun_start..][0..4], trun_size, .big);
 
-        // Calculate and write data offset
-        const data_offset: u32 = @intCast(output.items.len);
-        std.mem.writeInt(u32, output.items[data_offset_pos..][0..4], data_offset, .big);
+        return data_offset_pos;
     }
 };
 
@@ -1474,7 +1472,8 @@ pub const FastStartMp4Muxer = struct {
     }
 };
 
-test "FragmentedMp4Muxer writes initialization and media segments" {
+test "FragmentedMp4Muxer writes spec-valid initialization and media segments" {
+    const source_mod = @import("../io/source.zig");
     var muxer = FragmentedMp4Muxer.init(std.testing.allocator, 3000);
     defer muxer.deinit();
 
@@ -1487,20 +1486,33 @@ test "FragmentedMp4Muxer writes initialization and media segments" {
     const init_segment = try muxer.writeInitSegment();
     defer std.testing.allocator.free(init_segment);
     try std.testing.expectEqualSlices(u8, "ftyp", init_segment[4..8]);
+    try std.testing.expectEqual(@as(u32, 28), std.mem.readInt(u32, init_segment[0..4], .big));
     try std.testing.expect(std.mem.indexOf(u8, init_segment, "mvex") != null);
+
+    // Verify Mp4Reader parses the initialization segment cleanly
+    var buf_src = source_mod.BufferSource.init(init_segment);
+    var src = buf_src.source();
+    var reader = mp4.Mp4Reader.init(std.testing.allocator, &src);
+    defer reader.deinit();
+    try reader.parse();
+    try std.testing.expectEqual(@as(usize, 1), reader.tracks.items.len);
+    try std.testing.expectEqual(@as(u16, 640), reader.tracks.items[0].info.width);
+    try std.testing.expectEqual(@as(u16, 360), reader.tracks.items[0].info.height);
 
     const samples = [_]Sample{.{
         .data = "frame",
         .duration = 3000,
-        .pts = 0,
-        .dts = 0,
+        .pts = 9000,
+        .dts = 9000,
         .is_keyframe = true,
         .composition_offset = 0,
     }};
     const fragment = try muxer.writeFragment(track_id, &samples);
     defer std.testing.allocator.free(fragment);
     try std.testing.expectEqualSlices(u8, "moof", fragment[4..8]);
-    try std.testing.expect(std.mem.indexOf(u8, fragment, "mdat") != null);
+    const moof_size = std.mem.readInt(u32, fragment[0..4], .big);
+    try std.testing.expectEqualSlices(u8, "mdat", fragment[moof_size + 4 .. moof_size + 8]);
+    try std.testing.expectEqualSlices(u8, "frame", fragment[moof_size + 8 .. moof_size + 13]);
     try std.testing.expectEqual(@as(u32, 2), muxer.sequence_number);
 }
 
