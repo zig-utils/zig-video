@@ -1,0 +1,85 @@
+#ifndef ZIG_VIDEO_H
+#define ZIG_VIDEO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum zig_video_status {
+    ZIG_VIDEO_OK = 0,
+    ZIG_VIDEO_INVALID_ARGUMENT = 1,
+    ZIG_VIDEO_IO_ERROR = 2,
+    ZIG_VIDEO_INVALID_FORMAT = 3,
+    ZIG_VIDEO_UNSUPPORTED_FORMAT = 4,
+    ZIG_VIDEO_OUT_OF_MEMORY = 5,
+    ZIG_VIDEO_BUFFER_TOO_SMALL = 6,
+} zig_video_status;
+
+typedef enum zig_video_format {
+    ZIG_VIDEO_FORMAT_UNKNOWN = 0,
+    ZIG_VIDEO_FORMAT_MP4 = 1,
+    ZIG_VIDEO_FORMAT_MOV = 2,
+    ZIG_VIDEO_FORMAT_WEBM = 3,
+    ZIG_VIDEO_FORMAT_MATROSKA = 4,
+    ZIG_VIDEO_FORMAT_FLV = 5,
+    ZIG_VIDEO_FORMAT_MPEGTS = 6,
+    ZIG_VIDEO_FORMAT_OGG = 7,
+    ZIG_VIDEO_FORMAT_WAV = 8,
+    ZIG_VIDEO_FORMAT_AVI = 9,
+    ZIG_VIDEO_FORMAT_GIF = 10,
+    ZIG_VIDEO_FORMAT_MXF = 11,
+    ZIG_VIDEO_FORMAT_MJPEG = 12,
+} zig_video_format;
+
+typedef struct zig_video_probe_info {
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t sample_rate;
+    uint64_t duration_us;
+    uint16_t audio_channels;
+    uint16_t video_tracks;
+    uint16_t audio_tracks;
+    uint16_t subtitle_tracks;
+} zig_video_probe_info;
+
+uint32_t zig_video_version_v1(void);
+const char *zig_video_last_error_v1(void);
+
+uint32_t zig_video_detect_format_v1(const uint8_t *bytes, size_t len);
+
+zig_video_status zig_video_probe_bytes_v1(
+    const uint8_t *bytes,
+    size_t len,
+    zig_video_probe_info *out_info
+);
+
+zig_video_status zig_video_yuv420p_to_rgba_v1(
+    const uint8_t *y_plane,
+    const uint8_t *u_plane,
+    const uint8_t *v_plane,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_rgba,
+    size_t out_len
+);
+
+zig_video_status zig_video_rgba_to_yuv420p_v1(
+    const uint8_t *rgba,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_y,
+    uint8_t *out_u,
+    uint8_t *out_v
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZIG_VIDEO_H */
