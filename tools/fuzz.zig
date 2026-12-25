@@ -67,6 +67,8 @@ pub fn main(init: std.process.Init) !void {
                 var hevc_it = video.HevcNalIterator.init(slice);
                 while (hevc_it.next()) |_| {}
                 _ = video.MjpegParser.parseFrameInfo(slice) catch {};
+                var mjpeg_dec = video.MjpegDecoder.init(a);
+                if (mjpeg_dec.decodeFrame(slice)) |px| a.free(px) else |_| {}
             },
             7 => {
                 var obu_it = video.Av1ObuIterator.init(slice);

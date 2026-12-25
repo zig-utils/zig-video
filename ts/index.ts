@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { arch, platform } from 'node:os'
 import { join } from 'node:path'
-import { CString, dlopen, FFIType, ptr, suffix } from 'bun:ffi'
+import { CString, dlopen, FFIType, ptr, read, suffix } from 'bun:ffi'
 
 const NAME = 'zig-video'
 const LIB_FILE = suffix === 'dll' ? `${NAME}.dll` : `lib${NAME}.${suffix}`
@@ -72,6 +72,16 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_encode_mjpeg_v1: {
+    args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_decode_mjpeg_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
+  zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
 } as const
 
 function load() {
@@ -172,4 +182,46 @@ export function rgbaToYuv420p(
     throw new Error(`zig-video rgbaToYuv420p failed (status ${status})${detail ? `: ${detail}` : ''}`)
   }
   return { y, u, v }
+}
+
+export function encodeMjpeg(rgb24: Uint8Array, width: number, height: number, quality = 85): Uint8Array {
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_mjpeg_v1(ptr(rgb24), width, height, quality, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodeMjpeg failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    const out = new Uint8Array(len)
+    for (let i = 0; i < len; i++) out[i] = read.u8(dataPtr as any, i)
+    return out
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodeMjpeg(jpegBytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_mjpeg_v1(ptr(jpegBytes), jpegBytes.length, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodeMjpeg failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const pixelsPtr = Number(view.getBigUint64(0, true))
+  const byteLen = Number(view.getBigUint64(8, true))
+  const width = view.getUint32(16, true)
+  const height = view.getUint32(20, true)
+  try {
+    const pixels = new Uint8Array(byteLen)
+    for (let i = 0; i < byteLen; i++) pixels[i] = read.u8(pixelsPtr as any, i)
+    return { width, height, pixels }
+  }
+  finally {
+    lib.symbols.zig_video_image_free_v1(ptr(outBuf))
+  }
 }

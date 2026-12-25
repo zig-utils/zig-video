@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { detectFormat, Format, probe, rgbaToYuv420p, version, yuv420pToRgba } from './index.ts'
+import { decodeMjpeg, detectFormat, encodeMjpeg, Format, probe, rgbaToYuv420p, version, yuv420pToRgba } from './index.ts'
 
 describe('zig-video FFI', () => {
   it('returns version >= 100', () => {
@@ -36,5 +36,32 @@ describe('zig-video FFI', () => {
     expect(Math.abs(back[1]! - 110)).toBeLessThanOrEqual(4)
     expect(Math.abs(back[2]! - 60)).toBeLessThanOrEqual(4)
     expect(back[3]).toBe(255)
+  })
+
+  it('encodes and decodes Baseline MJPEG frames via C ABI', () => {
+    const w = 16
+    const h = 16
+    const rgb = new Uint8Array(w * h * 3)
+    for (let i = 0; i < w * h; i++) {
+      rgb[i * 3] = 210
+      rgb[i * 3 + 1] = 120
+      rgb[i * 3 + 2] = 70
+    }
+    const jpeg = encodeMjpeg(rgb, w, h, 95)
+    expect(jpeg[0]).toBe(0xff)
+    expect(jpeg[1]).toBe(0xd8)
+    expect(detectFormat(jpeg)).toBe(Format.Mjpeg)
+
+    const probed = probe(jpeg)
+    expect(probed.width).toBe(w)
+    expect(probed.height).toBe(h)
+
+    const decoded = decodeMjpeg(jpeg)
+    expect(decoded.width).toBe(w)
+    expect(decoded.height).toBe(h)
+    expect(decoded.pixels.length).toBe(w * h * 3)
+    expect(Math.abs(decoded.pixels[0]! - 210)).toBeLessThanOrEqual(5)
+    expect(Math.abs(decoded.pixels[1]! - 120)).toBeLessThanOrEqual(5)
+    expect(Math.abs(decoded.pixels[2]! - 70)).toBeLessThanOrEqual(5)
   })
 })
