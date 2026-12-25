@@ -187,7 +187,7 @@ pub const DolbyVisionConfiguration = struct {
 
     pub fn getLevel(self: *const DolbyVisionConfiguration) DolbyVisionLevel {
         return switch (self.dv_level) {
-            1...13 => @enumFromInt(self.dv_level),
+            1...13 => @fromBackingInt(@intCast(self.dv_level)),
             else => .unknown,
         };
     }

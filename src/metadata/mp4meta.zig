@@ -263,7 +263,7 @@ pub const Mp4MetadataParser = struct {
                 const data_size = std.mem.readInt(u32, self.data[data_offset..][0..4], .big);
                 if (data_size >= 16 and data_offset + data_size <= self.data.len) {
                     const data_type_raw = std.mem.readInt(u32, self.data[data_offset + 8 ..][0..4], .big);
-                    const data_type: DataType = @enumFromInt(data_type_raw & 0xFF);
+                    const data_type: DataType = @fromBackingInt(@intCast(data_type_raw & 0xFF));
 
                     const value_start = data_offset + 16;
                     const value_end = data_offset + data_size;
@@ -368,7 +368,7 @@ test "Track number parsing" {
 test "DataType values" {
     const testing = std.testing;
 
-    try testing.expectEqual(@as(u32, 1), @intFromEnum(DataType.utf8));
-    try testing.expectEqual(@as(u32, 13), @intFromEnum(DataType.jpeg));
-    try testing.expectEqual(@as(u32, 14), @intFromEnum(DataType.png));
+    try testing.expectEqual(@as(u32, 1), @backingInt(DataType.utf8));
+    try testing.expectEqual(@as(u32, 13), @backingInt(DataType.jpeg));
+    try testing.expectEqual(@as(u32, 14), @backingInt(DataType.png));
 }

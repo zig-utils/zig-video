@@ -82,11 +82,11 @@ pub const Kernels = struct {
 
     /// Gaussian blur 5x5
     pub const gaussian_blur_5x5 = Kernel.initWithDivisor(&[_]f32{
-        1,  4,  6,  4,  1,
-        4,  16, 24, 16, 4,
-        6,  24, 36, 24, 6,
-        4,  16, 24, 16, 4,
-        1,  4,  6,  4,  1,
+        1, 4,  6,  4,  1,
+        4, 16, 24, 16, 4,
+        6, 24, 36, 24, 6,
+        4, 16, 24, 16, 4,
+        1, 4,  6,  4,  1,
     }, 5, 5, 256, 0);
 
     /// Sharpen
@@ -119,9 +119,9 @@ pub const Kernels = struct {
 
     /// Edge detection (Laplacian)
     pub const laplacian = Kernel.initWithDivisor(&[_]f32{
-        0,  1,  0,
-        1,  -4, 1,
-        0,  1,  0,
+        0, 1,  0,
+        1, -4, 1,
+        0, 1,  0,
     }, 3, 3, 1, 128);
 
     /// Emboss
@@ -133,11 +133,11 @@ pub const Kernels = struct {
 
     /// Unsharp mask
     pub const unsharp_mask = Kernel.initWithDivisor(&[_]f32{
-        1,  4,  6,    4,  1,
-        4,  16, 24,   16, 4,
-        6,  24, -476, 24, 6,
-        4,  16, 24,   16, 4,
-        1,  4,  6,    4,  1,
+        1, 4,  6,    4,  1,
+        4, 16, 24,   16, 4,
+        6, 24, -476, 24, 6,
+        4, 16, 24,   16, 4,
+        1, 4,  6,    4,  1,
     }, 5, 5, -256, 0);
 };
 

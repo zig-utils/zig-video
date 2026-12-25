@@ -229,9 +229,9 @@ pub const MatroskaTagsParser = struct {
         while (self.offset < self.data.len) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(ElementId.tags)) {
+            if (element.id == @backingInt(ElementId.tags)) {
                 try self.parseTags(element.data_offset, element.data_offset + element.size);
-            } else if (element.id == @intFromEnum(ElementId.segment)) {
+            } else if (element.id == @backingInt(ElementId.segment)) {
                 // Continue into segment
                 continue;
             }
@@ -246,7 +246,7 @@ pub const MatroskaTagsParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(ElementId.tag)) {
+            if (element.id == @backingInt(ElementId.tag)) {
                 const tag = try self.parseTag(element.data_offset, element.data_offset + element.size);
                 try self.tags.append(self.allocator, tag);
             }
@@ -262,9 +262,9 @@ pub const MatroskaTagsParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(ElementId.targets)) {
+            if (element.id == @backingInt(ElementId.targets)) {
                 tag.targets = try self.parseTargets(element.data_offset, element.data_offset + element.size);
-            } else if (element.id == @intFromEnum(ElementId.simple_tag)) {
+            } else if (element.id == @backingInt(ElementId.simple_tag)) {
                 const st = try self.parseSimpleTag(element.data_offset, element.data_offset + element.size);
                 try tag.simple_tags.append(self.allocator, st);
             }
@@ -282,13 +282,13 @@ pub const MatroskaTagsParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(ElementId.target_type_value)) {
+            if (element.id == @backingInt(ElementId.target_type_value)) {
                 targets.target_type_value = self.readUint(element.data_offset, element.size);
-            } else if (element.id == @intFromEnum(ElementId.target_type)) {
+            } else if (element.id == @backingInt(ElementId.target_type)) {
                 targets.target_type = self.data[element.data_offset..][0..element.size];
-            } else if (element.id == @intFromEnum(ElementId.tag_track_uid)) {
+            } else if (element.id == @backingInt(ElementId.tag_track_uid)) {
                 try targets.track_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
-            } else if (element.id == @intFromEnum(ElementId.tag_chapter_uid)) {
+            } else if (element.id == @backingInt(ElementId.tag_chapter_uid)) {
                 try targets.chapter_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
             }
 
@@ -305,17 +305,17 @@ pub const MatroskaTagsParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(ElementId.tag_name)) {
+            if (element.id == @backingInt(ElementId.tag_name)) {
                 st.name = self.data[element.data_offset..][0..element.size];
-            } else if (element.id == @intFromEnum(ElementId.tag_string)) {
+            } else if (element.id == @backingInt(ElementId.tag_string)) {
                 st.value = self.data[element.data_offset..][0..element.size];
-            } else if (element.id == @intFromEnum(ElementId.tag_binary)) {
+            } else if (element.id == @backingInt(ElementId.tag_binary)) {
                 st.binary = self.data[element.data_offset..][0..element.size];
-            } else if (element.id == @intFromEnum(ElementId.tag_language)) {
+            } else if (element.id == @backingInt(ElementId.tag_language)) {
                 st.language = self.data[element.data_offset..][0..element.size];
-            } else if (element.id == @intFromEnum(ElementId.tag_default)) {
+            } else if (element.id == @backingInt(ElementId.tag_default)) {
                 st.is_default = self.readUint(element.data_offset, element.size) != 0;
-            } else if (element.id == @intFromEnum(ElementId.simple_tag)) {
+            } else if (element.id == @backingInt(ElementId.simple_tag)) {
                 const nested = try self.parseSimpleTag(element.data_offset, element.data_offset + element.size);
                 try st.nested_tags.append(self.allocator, nested);
             }

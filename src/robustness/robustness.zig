@@ -111,7 +111,7 @@ pub const CorruptionHandler = struct {
     pub fn getSummary(self: *const Self) CorruptionSummary {
         var max_severity: Severity = .minor;
         for (self.corruption_regions.items) |region| {
-            if (@intFromEnum(region.severity) > @intFromEnum(max_severity)) {
+            if (@backingInt(region.severity) > @backingInt(max_severity)) {
                 max_severity = region.severity;
             }
         }
