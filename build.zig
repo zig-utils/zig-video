@@ -119,6 +119,9 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "src/capi.zig",
         "src/main.zig",
+        "tests/integration_tests.zig",
+        "tests/conformance_tests.zig",
+        "tests/sink_tests.zig",
     }) |path| {
         const mod = b.createModule(.{
             .root_source_file = b.path(path),
