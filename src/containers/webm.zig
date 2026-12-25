@@ -671,6 +671,7 @@ pub const WebmReader = struct {
     // EBML reading helpers
     fn readElement(self: *Self) !Element {
         const id = try self.readVint();
+        if (id > std.math.maxInt(u32)) return VideoError.InvalidHeader;
         const size_vint = try self.readVintWithUnknown();
 
         return Element{
@@ -687,7 +688,9 @@ pub const WebmReader = struct {
         }
 
         const first_byte = self.data[self.pos];
-        const length = @clz(first_byte) + 1;
+        if (first_byte == 0) return VideoError.InvalidHeader;
+        const length: usize = @as(usize, @clz(first_byte)) + 1;
+        if (length > 4) return VideoError.InvalidHeader;
 
         if (self.pos + length > self.data.len) {
             return VideoError.TruncatedData;
@@ -713,14 +716,16 @@ pub const WebmReader = struct {
         }
 
         const first_byte = self.data[self.pos];
+        if (first_byte == 0) return VideoError.InvalidHeader;
         const length: u8 = @as(u8, @clz(first_byte)) + 1;
+        if (length > 8) return VideoError.InvalidHeader;
 
         if (self.pos + length > self.data.len) {
             return VideoError.TruncatedData;
         }
 
         // Mask for the first byte (removes length indicator bits)
-        const mask: u8 = @as(u8, 0xFF) >> @intCast(length);
+        const mask: u8 = if (length == 8) 0 else @as(u8, 0xFF) >> @intCast(length);
         var value: u64 = first_byte & mask;
 
         for (1..length) |i| {
@@ -730,7 +735,7 @@ pub const WebmReader = struct {
         self.pos += length;
 
         // Check for unknown size (all bits set after masking)
-        const unknown_value: u64 = (@as(u64, 1) << @intCast(7 * length)) - 1;
+        const unknown_value: u64 = (@as(u64, 1) << @intCast(7 * @as(u6, @intCast(length)))) - 1;
         const is_unknown = value == unknown_value;
 
         return .{
@@ -740,6 +745,7 @@ pub const WebmReader = struct {
     }
 
     fn readUint(self: *Self, size: u64) !u64 {
+        if (size > 8) return VideoError.InvalidHeader;
         const len: usize = @intCast(size);
         if (self.pos + len > self.data.len) {
             return VideoError.TruncatedData;

@@ -439,7 +439,7 @@ pub const Mp4Reader = struct {
     /// Parse the MP4 file structure
     pub fn parse(self: *Self) !void {
         // Get file size
-        self.file_size = try self.source.getSize();
+        self.file_size = self.source.size() orelse return VideoError.NotSeekable;
 
         // Parse top-level boxes
         var offset: u64 = 0;

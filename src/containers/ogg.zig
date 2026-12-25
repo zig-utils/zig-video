@@ -392,7 +392,7 @@ fn readPageHeader(data: []const u8) !PageHeader {
     }
 
     const version = data[4];
-    if (version != 0) return VideoError.UnsupportedVersion;
+    if (version != 0) return VideoError.UnsupportedFormat;
 
     const header_type: PageHeader.HeaderType = @bitCast(data[5]);
     const granule_position = std.mem.readInt(u64, data[6..14], .little);
