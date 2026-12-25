@@ -96,8 +96,8 @@ pub const DeinterlaceFilter = struct {
 
         // Copy all planes
         for (0..4) |i| {
-            if (input.data[i]) |src| {
-                if (output.data[i]) |dst| {
+            if (input.getPlane(@intCast(i))) |src| {
+                if (output.getPlane(@intCast(i))) |dst| {
                     const len = @min(src.len, dst.len);
                     @memcpy(dst[0..len], src[0..len]);
                 }
@@ -105,7 +105,6 @@ pub const DeinterlaceFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -125,10 +124,10 @@ pub const DeinterlaceFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     const is_field_line = if (top_field) (y % 2 == 0) else (y % 2 == 1);
@@ -167,12 +166,12 @@ pub const DeinterlaceFilter = struct {
         if (isYuvPlanar(input.format)) {
             const chroma_subsamp = getChromaSubsampling(input.format);
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const chroma_height = input.height / chroma_subsamp.y;
                         const chroma_width = input.width / chroma_subsamp.x;
-                        const src_stride = input.linesize[plane_idx];
-                        const dst_stride = output.linesize[plane_idx];
+                        const src_stride = @as(usize, input.strides[plane_idx]);
+                        const dst_stride = @as(usize, output.strides[plane_idx]);
 
                         for (0..chroma_height) |y| {
                             const is_field_line = if (top_field) (y % 2 == 0) else (y % 2 == 1);
@@ -206,7 +205,6 @@ pub const DeinterlaceFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -226,10 +224,10 @@ pub const DeinterlaceFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     const above_y = if (y > 0) y - 1 else y;
@@ -256,8 +254,8 @@ pub const DeinterlaceFilter = struct {
         // Copy chroma planes (less visible interlacing)
         if (isYuvPlanar(input.format)) {
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const len = @min(src_plane.len, dst_plane.len);
                         @memcpy(dst_plane[0..len], src_plane[0..len]);
                     }
@@ -266,7 +264,6 @@ pub const DeinterlaceFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -287,10 +284,10 @@ pub const DeinterlaceFilter = struct {
         const bytes_per_pixel = getBytesPerPixel(input.format);
         const top_field = self.field_order != .bottom_first;
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     const is_field_line = if (top_field) (y % 2 == 0) else (y % 2 == 1);
@@ -339,8 +336,8 @@ pub const DeinterlaceFilter = struct {
         // Handle chroma planes similarly
         if (isYuvPlanar(input.format)) {
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const len = @min(src_plane.len, dst_plane.len);
                         @memcpy(dst_plane[0..len], src_plane[0..len]);
                     }
@@ -349,7 +346,6 @@ pub const DeinterlaceFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -370,10 +366,10 @@ pub const DeinterlaceFilter = struct {
         const bytes_per_pixel = getBytesPerPixel(input.format);
         const top_field = self.field_order != .bottom_first;
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const width = input.width;
                 const height = input.height;
 
@@ -411,7 +407,7 @@ pub const DeinterlaceFilter = struct {
                                 const below: i32 = src[below_offset];
 
                                 // Calculate spatial prediction
-                                var spatial_pred: i32 = (above + below) / 2;
+                                var spatial_pred: i32 = @divTrunc(above + below, 2);
 
                                 // Edge detection - check diagonal neighbors
                                 if (px > 0 and px < width - 1) {
@@ -433,9 +429,9 @@ pub const DeinterlaceFilter = struct {
 
                                         // Use diagonal interpolation if it has less difference
                                         if (diag1_diff < vert_diff and diag1_diff <= diag2_diff) {
-                                            spatial_pred = (left_above + right_below) / 2;
+                                            spatial_pred = @divTrunc(left_above + right_below, 2);
                                         } else if (diag2_diff < vert_diff) {
-                                            spatial_pred = (right_above + left_below) / 2;
+                                            spatial_pred = @divTrunc(right_above + left_below, 2);
                                         }
                                     }
                                 }
@@ -452,8 +448,8 @@ pub const DeinterlaceFilter = struct {
         // Handle chroma planes
         if (isYuvPlanar(input.format)) {
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const len = @min(src_plane.len, dst_plane.len);
                         @memcpy(dst_plane[0..len], src_plane[0..len]);
                     }
@@ -462,7 +458,6 @@ pub const DeinterlaceFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -495,10 +490,10 @@ pub const FieldSeparator = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..new_height) |y| {
                     const src_y = y * 2 + (if (top_field) @as(usize, 0) else @as(usize, 1));
@@ -517,13 +512,13 @@ pub const FieldSeparator = struct {
         if (isYuvPlanar(input.format)) {
             const chroma_subsamp = getChromaSubsampling(input.format);
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const src_chroma_height = input.height / chroma_subsamp.y;
                         const new_chroma_height = new_height / chroma_subsamp.y;
                         const chroma_width = input.width / chroma_subsamp.x;
-                        const src_stride = input.linesize[plane_idx];
-                        const dst_stride = output.linesize[plane_idx];
+                        const src_stride = @as(usize, input.strides[plane_idx]);
+                        const dst_stride = @as(usize, output.strides[plane_idx]);
 
                         for (0..new_chroma_height) |y| {
                             const src_y = @min(y * 2 + (if (top_field) @as(usize, 0) else @as(usize, 1)), src_chroma_height - 1);
@@ -540,7 +535,6 @@ pub const FieldSeparator = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -560,12 +554,12 @@ pub const FieldSeparator = struct {
         const bytes_per_pixel = getBytesPerPixel(top_field.format);
 
         // Interleave top and bottom fields
-        if (top_field.data[0]) |top_src| {
-            if (bottom_field.data[0]) |bottom_src| {
-                if (output.data[0]) |dst| {
-                    const top_stride = top_field.linesize[0];
-                    const bottom_stride = bottom_field.linesize[0];
-                    const dst_stride = output.linesize[0];
+        if (top_field.getPlane(0)) |top_src| {
+            if (bottom_field.getPlane(0)) |bottom_src| {
+                if (output.getPlane(0)) |dst| {
+                    const top_stride = @as(usize, top_field.strides[0]);
+                    const bottom_stride = @as(usize, bottom_field.strides[0]);
+                    const dst_stride = @as(usize, output.strides[0]);
 
                     for (0..top_field.height) |y| {
                         // Top field line
@@ -590,7 +584,6 @@ pub const FieldSeparator = struct {
         }
 
         output.pts = top_field.pts;
-        output.dts = top_field.dts;
         output.duration = top_field.duration;
         return output;
     }

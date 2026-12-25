@@ -69,10 +69,10 @@ pub const RotateFilter = struct {
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
         // Rotate Y/RGB plane
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     for (0..input.width) |x| {
@@ -99,7 +99,6 @@ pub const RotateFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -115,10 +114,10 @@ pub const RotateFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     for (0..input.width) |x| {
@@ -143,7 +142,6 @@ pub const RotateFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -159,10 +157,10 @@ pub const RotateFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     for (0..input.width) |x| {
@@ -188,7 +186,6 @@ pub const RotateFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -199,10 +196,10 @@ pub const RotateFilter = struct {
         const chroma_height_in = getChromaHeight(input.format, input.height);
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height_in) |y| {
                         for (0..chroma_width_in) |x| {
@@ -228,10 +225,10 @@ pub const RotateFilter = struct {
         const chroma_height = getChromaHeight(input.format, input.height);
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height) |y| {
                         for (0..chroma_width) |x| {
@@ -257,10 +254,10 @@ pub const RotateFilter = struct {
         const chroma_height_in = getChromaHeight(input.format, input.height);
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height_in) |y| {
                         for (0..chroma_width_in) |x| {
@@ -310,10 +307,10 @@ pub const FlipFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     for (0..input.width) |x| {
@@ -344,7 +341,6 @@ pub const FlipFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -354,10 +350,10 @@ pub const FlipFilter = struct {
         const chroma_height = getChromaHeight(input.format, input.height);
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height) |y| {
                         for (0..chroma_width) |x| {
@@ -409,10 +405,10 @@ pub const TransposeFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..input.height) |y| {
                     for (0..input.width) |x| {
@@ -434,7 +430,6 @@ pub const TransposeFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -445,10 +440,10 @@ pub const TransposeFilter = struct {
         const chroma_height_in = getChromaHeight(input.format, input.height);
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height_in) |y| {
                         for (0..chroma_width_in) |x| {

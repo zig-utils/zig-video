@@ -95,10 +95,10 @@ pub const DenoiseFilter = struct {
         const radius: i32 = @intCast(self.radius);
         const kernel_size = (radius * 2 + 1) * (radius * 2 + 1);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const width: i32 = @intCast(input.width);
                 const height: i32 = @intCast(input.height);
 
@@ -156,7 +156,6 @@ pub const DenoiseFilter = struct {
 
         copyChromaPlanes(input, &output);
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -181,10 +180,10 @@ pub const DenoiseFilter = struct {
         // Buffer for sorting
         var values: [121]u8 = undefined; // Max 5x5 kernel = 25, but 11x11 = 121 just in case
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const width: i32 = @intCast(input.width);
                 const height: i32 = @intCast(input.height);
 
@@ -248,7 +247,6 @@ pub const DenoiseFilter = struct {
 
         copyChromaPlanes(input, &output);
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -273,10 +271,10 @@ pub const DenoiseFilter = struct {
         const sigma_space: f32 = @max(@as(f32, @floatFromInt(self.radius)), 0.5);
         const sigma_color: f32 = @max(30.0 * self.strength, 0.5);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const width: i32 = @intCast(input.width);
                 const height: i32 = @intCast(input.height);
 
@@ -345,7 +343,6 @@ pub const DenoiseFilter = struct {
 
         copyChromaPlanes(input, &output);
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -368,10 +365,10 @@ pub const DenoiseFilter = struct {
         const patch_radius: i32 = 1; // Patch size for comparison
         const h: f32 = 10.0 * self.strength; // Filtering parameter
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const width: i32 = @intCast(input.width);
                 const height: i32 = @intCast(input.height);
 
@@ -458,7 +455,6 @@ pub const DenoiseFilter = struct {
 
         copyChromaPlanes(input, &output);
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -479,12 +475,12 @@ pub const DenoiseFilter = struct {
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
         if (self.prev_frame) |prev| {
-            if (input.data[0]) |src| {
-                if (prev.data[0]) |prev_src| {
-                    if (output.data[0]) |dst| {
-                        const src_stride = input.linesize[0];
-                        const prev_stride = prev.linesize[0];
-                        const dst_stride = output.linesize[0];
+            if (input.getPlane(0)) |src| {
+                if (prev.getPlane(0)) |prev_src| {
+                    if (output.getPlane(0)) |dst| {
+                        const src_stride = @as(usize, input.strides[0]);
+                        const prev_stride = @as(usize, prev.strides[0]);
+                        const dst_stride = @as(usize, output.strides[0]);
 
                         // Temporal blend with motion detection
                         for (0..input.height) |y| {
@@ -520,8 +516,8 @@ pub const DenoiseFilter = struct {
             }
         } else {
             // No previous frame, just copy
-            if (input.data[0]) |src| {
-                if (output.data[0]) |dst| {
+            if (input.getPlane(0)) |src| {
+                if (output.getPlane(0)) |dst| {
                     const len = @min(src.len, dst.len);
                     @memcpy(dst[0..len], src[0..len]);
                 }
@@ -537,7 +533,6 @@ pub const DenoiseFilter = struct {
         self.prev_frame = try copyFrame(self.allocator, input);
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -565,8 +560,8 @@ fn isYuvPlanar(format: PixelFormat) bool {
 fn copyChromaPlanes(input: *const VideoFrame, output: *VideoFrame) void {
     if (isYuvPlanar(input.format)) {
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src_plane| {
-                if (output.data[plane_idx]) |dst_plane| {
+            if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                     const len = @min(src_plane.len, dst_plane.len);
                     @memcpy(dst_plane[0..len], src_plane[0..len]);
                 }
@@ -580,8 +575,8 @@ fn copyFrame(allocator: std.mem.Allocator, input: *const VideoFrame) !VideoFrame
     errdefer output.deinit();
 
     for (0..4) |i| {
-        if (input.data[i]) |src| {
-            if (output.data[i]) |dst| {
+        if (input.getPlane(@intCast(i))) |src| {
+            if (output.getPlane(@intCast(i))) |dst| {
                 const len = @min(src.len, dst.len);
                 @memcpy(dst[0..len], src[0..len]);
             }
@@ -589,7 +584,6 @@ fn copyFrame(allocator: std.mem.Allocator, input: *const VideoFrame) !VideoFrame
     }
 
     output.pts = input.pts;
-    output.dts = input.dts;
     output.duration = input.duration;
     return output;
 }

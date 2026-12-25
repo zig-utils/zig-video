@@ -175,10 +175,10 @@ pub const ConvolutionFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 const kw = self.kernel.width;
                 const kh = self.kernel.height;
@@ -231,8 +231,8 @@ pub const ConvolutionFilter = struct {
         // Copy chroma planes unchanged for YUV formats
         if (isYuvPlanar(input.format)) {
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
                         const len = @min(src_plane.len, dst_plane.len);
                         @memcpy(dst_plane[0..len], src_plane[0..len]);
                     }
@@ -241,7 +241,6 @@ pub const ConvolutionFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -376,9 +375,9 @@ pub const EdgeDetectionFilter = struct {
         );
         errdefer output.deinit();
 
-        if (frame_x.data[0]) |src_x| {
-            if (frame_y.data[0]) |src_y| {
-                if (output.data[0]) |dst| {
+        if (frame_x.getPlane(0)) |src_x| {
+            if (frame_y.getPlane(0)) |src_y| {
+                if (output.getPlane(0)) |dst| {
                     for (0..@min(src_x.len, @min(src_y.len, dst.len))) |i| {
                         const vx = @as(f32, @floatFromInt(src_x[i])) - 128;
                         const vy = @as(f32, @floatFromInt(src_y[i])) - 128;
@@ -390,7 +389,6 @@ pub const EdgeDetectionFilter = struct {
         }
 
         output.pts = frame_x.pts;
-        output.dts = frame_x.dts;
         output.duration = frame_x.duration;
         return output;
     }

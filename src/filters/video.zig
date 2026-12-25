@@ -60,13 +60,88 @@ pub const DenoiseMethod = denoise.DenoiseMethod;
 // Tests
 // ============================================================================
 
-test "Video filters imports" {
-    _ = scale;
-    _ = crop;
-    _ = color;
-    _ = colorspace;
-    _ = transform;
-    _ = convolution;
-    _ = deinterlace;
-    _ = denoise;
+test "Video filters execute on real VideoFrame buffers" {
+    const std = @import("std");
+    const VideoFrame = @import("../core/frame.zig").VideoFrame;
+    const allocator = std.testing.allocator;
+
+    var rgb = try VideoFrame.init(allocator, 8, 8, .rgb24);
+    defer rgb.deinit();
+    for (0..8) |y| {
+        for (0..8) |x| {
+            rgb.setPixelRGBA(@intCast(x), @intCast(y), .{
+                @intCast(x * 30),
+                @intCast(y * 30),
+                128,
+                255,
+            });
+        }
+    }
+
+    // Scale (nearest & bilinear)
+    const scaler = ScaleFilter.init(allocator, 4, 4, .bilinear);
+    var scaled = try scaler.apply(&rgb);
+    defer scaled.deinit();
+    try std.testing.expectEqual(@as(u32, 4), scaled.width);
+    try std.testing.expectEqual(@as(u32, 4), scaled.height);
+
+    // Crop
+    const cropper = CropFilter.init(allocator, 2, 2, 4, 4);
+    var cropped = try cropper.apply(&rgb);
+    defer cropped.deinit();
+    try std.testing.expectEqual(@as(u32, 4), cropped.width);
+    const p = cropped.getPixelRGBA(0, 0).?;
+    try std.testing.expectEqual(@as(u8, 60), p[0]);
+    try std.testing.expectEqual(@as(u8, 60), p[1]);
+
+    // Invert
+    const inverter = InvertFilter.init(allocator);
+    var inverted = try inverter.apply(&rgb);
+    defer inverted.deinit();
+    try std.testing.expectEqual(@as(u8, 255), inverted.getPixelRGBA(0, 0).?[0]);
+    try std.testing.expectEqual(@as(u8, 127), inverted.getPixelRGBA(0, 0).?[2]);
+
+    // Color adjustment
+    const color_filter = ColorFilter.init(allocator, .{ .brightness = 0.1, .contrast = 1.0, .saturation = 1.0 });
+    var brightened = try color_filter.apply(&rgb);
+    defer brightened.deinit();
+    try std.testing.expect(brightened.getPixelRGBA(0, 0).?[0] > 0);
+
+    // Rotate & Flip
+    const rotator = RotateFilter.init(allocator, .rotate_90);
+    var rotated = try rotator.apply(&rgb);
+    defer rotated.deinit();
+    try std.testing.expectEqual(@as(u32, 8), rotated.width);
+
+    const flipper = FlipFilter.init(allocator, .horizontal);
+    var flipped = try flipper.apply(&rgb);
+    defer flipped.deinit();
+    try std.testing.expectEqual(@as(u8, 210), flipped.getPixelRGBA(0, 0).?[0]);
+
+    // Convolution blur
+    const blur = BlurFilter.init(allocator, 1);
+    var blurred = try blur.apply(&rgb);
+    defer blurred.deinit();
+    try std.testing.expectEqual(@as(u32, 8), blurred.width);
+
+    // Deinterlace
+    const deint = DeinterlaceFilter.initWithFieldOrder(allocator, .bob, .top_first);
+    var deinterlaced = try deint.apply(&rgb);
+    defer deinterlaced.deinit();
+    try std.testing.expectEqual(@as(u32, 8), deinterlaced.height);
+
+    // Denoise
+    var denoiser = DenoiseFilter.init(allocator, .median, 0.5);
+    defer denoiser.deinit();
+    var denoised = try denoiser.apply(&rgb);
+    defer denoised.deinit();
+    try std.testing.expectEqual(@as(u32, 8), denoised.width);
+
+    // Colorspace RGB -> YUV420p -> RGB
+    var yuv = try rgb24ToYuv420p(allocator, &rgb);
+    defer yuv.deinit();
+    try std.testing.expectEqual(@as(u32, 8), yuv.width);
+    var back_rgb = try yuv420pToRgb24(allocator, &yuv);
+    defer back_rgb.deinit();
+    try std.testing.expectEqual(@as(u32, 8), back_rgb.width);
 }
