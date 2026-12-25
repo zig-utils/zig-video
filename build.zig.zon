@@ -1,0 +1,23 @@
+.{
+    .name = .zig_video,
+    .version = "0.1.0",
+    .fingerprint = 0x450c030d37290533,
+    .minimum_zig_version = "0.17.1",
+
+    .dependencies = .{
+        .bench = .{
+            .lazy = true,
+            .url = "https://registry.pantry.dev/zig/packages/zig-bench/0.2.2/tarball",
+            .hash = "zig_bench-0.2.2-FoCM-1bIAwB0KZkJao6Y2lkFFK82_jQbtZ7uGRSYewHC",
+        },
+    },
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}
