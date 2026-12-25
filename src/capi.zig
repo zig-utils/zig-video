@@ -82,7 +82,7 @@ export fn zig_video_last_error_v1() [*:0]const u8 {
 export fn zig_video_detect_format_v1(bytes: ?[*]const u8, len: usize) u32 {
     const b = bytes orelse return 0;
     if (len == 0) return 0;
-    return @intFromEnum(video.probe.detectFormat(b[0..len]));
+    return @backingInt(video.probe.detectFormat(b[0..len]));
 }
 
 export fn zig_video_probe_bytes_v1(
@@ -97,7 +97,7 @@ export fn zig_video_probe_bytes_v1(
 
     const info = video.probe.probeMemory(capiAllocator(), b[0..len]) catch |e| return mapError(e);
     out.* = .{
-        .format = @intFromEnum(info.format),
+        .format = @backingInt(info.format),
         .width = info.width,
         .height = info.height,
         .fps_num = info.fps_num,

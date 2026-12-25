@@ -13,7 +13,7 @@ pub fn encode(value: Message) ![size]u8 {
         (value.kind == .problem and (value.status == 0 or value.status > 65535))) return error.InvalidMessage;
     var out: [size]u8 = @splat(0);
     @memcpy(out[0..4], "ZCO1");
-    std.mem.writeInt(u32, out[4..8], @intFromEnum(value.kind), .little);
+    std.mem.writeInt(u32, out[4..8], @backingInt(value.kind), .little);
     std.mem.writeInt(u32, out[8..12], value.status, .little);
     std.mem.writeInt(u64, out[16..24], value.supervisor, .little);
     std.mem.writeInt(u64, out[24..32], value.consumer, .little);

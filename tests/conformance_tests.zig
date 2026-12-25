@@ -4,17 +4,17 @@ const std = @import("std");
 const video = @import("video");
 
 test "H.264 profiles, NAL unit types, and headers conform to spec" {
-    try std.testing.expectEqual(@as(u8, 66), @intFromEnum(video.h264.Profile.baseline));
-    try std.testing.expectEqual(@as(u8, 77), @intFromEnum(video.h264.Profile.main));
-    try std.testing.expectEqual(@as(u8, 100), @intFromEnum(video.h264.Profile.high));
-    try std.testing.expectEqual(@as(u8, 110), @intFromEnum(video.h264.Profile.high_10));
+    try std.testing.expectEqual(@as(u8, 66), @backingInt(video.h264.Profile.baseline));
+    try std.testing.expectEqual(@as(u8, 77), @backingInt(video.h264.Profile.main));
+    try std.testing.expectEqual(@as(u8, 100), @backingInt(video.h264.Profile.high));
+    try std.testing.expectEqual(@as(u8, 110), @backingInt(video.h264.Profile.high_10));
 
     const nal = video.h264.NalUnitType;
-    try std.testing.expectEqual(@as(u5, 1), @intFromEnum(nal.slice_non_idr));
-    try std.testing.expectEqual(@as(u5, 5), @intFromEnum(nal.slice_idr));
-    try std.testing.expectEqual(@as(u5, 6), @intFromEnum(nal.sei));
-    try std.testing.expectEqual(@as(u5, 7), @intFromEnum(nal.sps));
-    try std.testing.expectEqual(@as(u5, 8), @intFromEnum(nal.pps));
+    try std.testing.expectEqual(@as(u5, 1), @backingInt(nal.slice_non_idr));
+    try std.testing.expectEqual(@as(u5, 5), @backingInt(nal.slice_idr));
+    try std.testing.expectEqual(@as(u5, 6), @backingInt(nal.sei));
+    try std.testing.expectEqual(@as(u5, 7), @backingInt(nal.sps));
+    try std.testing.expectEqual(@as(u5, 8), @backingInt(nal.pps));
     try std.testing.expect(nal.slice_idr.isKeyframe());
     try std.testing.expect(!nal.sps.isVcl());
 
@@ -27,16 +27,16 @@ test "H.264 profiles, NAL unit types, and headers conform to spec" {
 }
 
 test "HEVC profiles, NAL unit types, and headers conform to spec" {
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(video.hevc.Profile.main));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(video.hevc.Profile.main_10));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(video.hevc.Profile.main_still_picture));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(video.hevc.Profile.main));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(video.hevc.Profile.main_10));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(video.hevc.Profile.main_still_picture));
 
     const nal = video.hevc.NalUnitType;
-    try std.testing.expectEqual(@as(u6, 19), @intFromEnum(nal.idr_w_radl));
-    try std.testing.expectEqual(@as(u6, 20), @intFromEnum(nal.idr_n_lp));
-    try std.testing.expectEqual(@as(u6, 32), @intFromEnum(nal.vps));
-    try std.testing.expectEqual(@as(u6, 33), @intFromEnum(nal.sps));
-    try std.testing.expectEqual(@as(u6, 34), @intFromEnum(nal.pps));
+    try std.testing.expectEqual(@as(u6, 19), @backingInt(nal.idr_w_radl));
+    try std.testing.expectEqual(@as(u6, 20), @backingInt(nal.idr_n_lp));
+    try std.testing.expectEqual(@as(u6, 32), @backingInt(nal.vps));
+    try std.testing.expectEqual(@as(u6, 33), @backingInt(nal.sps));
+    try std.testing.expectEqual(@as(u6, 34), @backingInt(nal.pps));
     try std.testing.expect(nal.idr_w_radl.isKeyframe());
     try std.testing.expect(!nal.sps.isVcl());
 
@@ -59,21 +59,21 @@ test "container identifiers conform to ISO BMFF, EBML, Matroska, and MPEG-TS" {
     try std.testing.expectEqualStrings("ftyp", &ftyp);
 
     const element = video.webm.ElementId;
-    try std.testing.expectEqual(@as(u32, 0x1A45DFA3), @intFromEnum(element.ebml));
-    try std.testing.expectEqual(@as(u32, 0x18538067), @intFromEnum(element.segment));
-    try std.testing.expectEqual(@as(u32, 0x1654AE6B), @intFromEnum(element.tracks));
-    try std.testing.expectEqual(@as(u32, 0xAE), @intFromEnum(element.track_entry));
+    try std.testing.expectEqual(@as(u32, 0x1A45DFA3), @backingInt(element.ebml));
+    try std.testing.expectEqual(@as(u32, 0x18538067), @backingInt(element.segment));
+    try std.testing.expectEqual(@as(u32, 0x1654AE6B), @backingInt(element.tracks));
+    try std.testing.expectEqual(@as(u32, 0xAE), @backingInt(element.track_entry));
 
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(video.webm.TrackType.video));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(video.webm.TrackType.audio));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(video.webm.TrackType.video));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(video.webm.TrackType.audio));
     try std.testing.expectEqualStrings("V_VP9", video.webm.CodecId.V_VP9);
     try std.testing.expectEqualStrings("A_OPUS", video.webm.CodecId.A_OPUS);
 
     try std.testing.expectEqual(@as(u8, 0x47), video.mpegts.TS_SYNC_BYTE);
     try std.testing.expectEqual(@as(usize, 188), video.mpegts.TS_PACKET_SIZE);
-    try std.testing.expectEqual(@as(u8, 0x1B), @intFromEnum(video.mpegts.StreamType.h264));
-    try std.testing.expectEqual(@as(u8, 0x24), @intFromEnum(video.mpegts.StreamType.h265));
-    try std.testing.expectEqual(@as(u8, 0x0F), @intFromEnum(video.mpegts.StreamType.aac));
+    try std.testing.expectEqual(@as(u8, 0x1B), @backingInt(video.mpegts.StreamType.h264));
+    try std.testing.expectEqual(@as(u8, 0x24), @backingInt(video.mpegts.StreamType.h265));
+    try std.testing.expectEqual(@as(u8, 0x0F), @backingInt(video.mpegts.StreamType.aac));
 }
 
 test "color spaces and HDR10/HLG metadata detection conform to spec" {

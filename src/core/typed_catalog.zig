@@ -128,7 +128,7 @@ pub const Writer = struct {
         const total = std.math.add(usize, length, info.vendor.len) catch return error.CatalogFull;
         const offset = w.bytes.items.len;
         const dest = try w.extend(total);
-        const fields = [_]u32{ @intCast(total), info.group, info.id, info.app_id, info.native_type, info.flags, info.extent, @intFromEnum(info.kind), @intCast(info.name.len), @intCast(info.vendor.len), 0 };
+        const fields = [_]u32{ @intCast(total), info.group, info.id, info.app_id, info.native_type, info.flags, info.extent, @backingInt(info.kind), @intCast(info.name.len), @intCast(info.vendor.len), 0 };
         for (fields, 0..) |field, i| put(dest, i * 4, field);
         @memcpy(dest[record_size..][0..info.name.len], info.name);
         @memcpy(dest[record_size + info.name.len ..], info.vendor);
@@ -142,7 +142,7 @@ pub const Writer = struct {
         const count = get(w.bytes.items, offset + 40);
         if (count == std.math.maxInt(u32)) return error.CatalogFull;
         const dest = try w.extend(total);
-        const fields = [_]u32{ @intCast(total), value.role, @intFromEnum(value.kind), value.native_type, value.flags, value.count, @intCast(value.label.len) };
+        const fields = [_]u32{ @intCast(total), value.role, @backingInt(value.kind), value.native_type, value.flags, value.count, @intCast(value.label.len) };
         for (fields, 0..) |field, i| put(dest, i * 4, field);
         @memcpy(dest[value_size..][0..value.label.len], value.label);
         @memcpy(dest[value_size + value.label.len ..], value.data);

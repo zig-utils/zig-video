@@ -167,6 +167,6 @@ test "portable code parsing rejects unknown values before a description escapes"
     try t.expectError(error.InvalidColorSpace, Description.fromCodes(3, 2, 2, 3));
     for (std.enums.values(Preset)) |value| {
         const color = preset(value);
-        try t.expect(color.eql(try Description.fromCodes(@intFromEnum(color.primaries), @intFromEnum(color.transfer), @intFromEnum(color.matrix), @intFromEnum(color.range))));
+        try t.expect(color.eql(try Description.fromCodes(@backingInt(color.primaries), @backingInt(color.transfer), @backingInt(color.matrix), @backingInt(color.range))));
     }
 }
