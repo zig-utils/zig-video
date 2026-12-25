@@ -378,8 +378,8 @@ pub const Sps = struct {
             .profile_idc = profile_idc,
             .level_idc = level_idc,
             .tier_flag = tier_flag,
-            .sps_pic_width_max_in_luma_samples = @intCast(width),
-            .sps_pic_height_max_in_luma_samples = @intCast(height),
+            .sps_pic_width_max_in_luma_samples = @intCast(@min(width, std.math.maxInt(u16))),
+            .sps_pic_height_max_in_luma_samples = @intCast(@min(height, std.math.maxInt(u16))),
             .sps_bitdepth_minus8 = @intCast(bitdepth_minus8),
         };
     }
@@ -432,8 +432,8 @@ pub const Pps = struct {
             .pps_pic_parameter_set_id = @intCast(pps_id),
             .pps_seq_parameter_set_id = @intCast(sps_id),
             .pps_mixed_nalu_types_in_pic_flag = mixed_nalu,
-            .pps_pic_width_in_luma_samples = @intCast(width),
-            .pps_pic_height_in_luma_samples = @intCast(height),
+            .pps_pic_width_in_luma_samples = @intCast(@min(width, std.math.maxInt(u16))),
+            .pps_pic_height_in_luma_samples = @intCast(@min(height, std.math.maxInt(u16))),
             .pps_output_flag_present_flag = false,
             .pps_cabac_init_present_flag = false,
         };
@@ -511,7 +511,7 @@ pub const VvcCRecord = struct {
         var pos: usize = 1;
 
         if (record.ptl_present_flag) {
-            if (data.len < pos + 4) return VideoError.TruncatedData;
+            if (data.len - pos < 4) return VideoError.TruncatedData;
 
             record.ols_idx = (@as(u9, data[pos]) << 1) | ((data[pos + 1] >> 7) & 0x01);
             record.num_sublayers = @truncate((data[pos + 1] >> 4) & 0x07);
@@ -522,9 +522,10 @@ pub const VvcCRecord = struct {
             record.num_bytes_constraint_info = @truncate(data[pos + 2] & 0x3F);
 
             pos += 3;
+            if (record.num_bytes_constraint_info > data.len - pos) return VideoError.TruncatedData;
             pos += record.num_bytes_constraint_info; // Skip constraint info bytes
 
-            if (data.len < pos + 2) return VideoError.TruncatedData;
+            if (data.len - pos < 3) return VideoError.TruncatedData;
 
             record.general_profile_idc = @truncate((data[pos] >> 1) & 0x7F);
             record.general_tier_flag = (data[pos] & 0x01) != 0;
@@ -536,13 +537,13 @@ pub const VvcCRecord = struct {
         }
 
         // Parse NAL unit arrays
-        if (data.len < pos + 1) return record;
+        if (data.len - pos < 1) return record;
 
         const num_arrays = data[pos];
         pos += 1;
 
         for (0..num_arrays) |_| {
-            if (data.len < pos + 3) break;
+            if (data.len - pos < 3) break;
 
             const array_completeness = (data[pos] & 0x80) != 0;
             const nal_type: NalUnitType = @fromBackingInt(@intCast(@as(u6, @truncate(data[pos] & 0x1F))));
@@ -557,16 +558,18 @@ pub const VvcCRecord = struct {
                 .nalus = .empty,
                 .allocator = allocator,
             };
+            errdefer array.deinit();
 
             for (0..num_nalus) |_| {
-                if (data.len < pos + 2) break;
+                if (data.len - pos < 2) break;
 
                 const nalu_len = (@as(u16, data[pos]) << 8) | data[pos + 1];
                 pos += 2;
 
-                if (data.len < pos + nalu_len) break;
+                if (nalu_len > data.len - pos) break;
 
                 const nalu_data = try allocator.dupe(u8, data[pos .. pos + nalu_len]);
+                errdefer allocator.free(nalu_data);
                 try array.nalus.append(allocator, nalu_data);
                 pos += nalu_len;
             }
@@ -582,11 +585,11 @@ pub const VvcCRecord = struct {
     }
 
     pub fn getProfile(self: *const VvcCRecord) ?Profile {
-        return std.meta.intToEnum(Profile, self.general_profile_idc) catch null;
+        return std.enums.fromInt(Profile, self.general_profile_idc);
     }
 
     pub fn getLevel(self: *const VvcCRecord) ?Level {
-        return std.meta.intToEnum(Level, self.general_level_idc) catch null;
+        return std.enums.fromInt(Level, self.general_level_idc);
     }
 
     pub fn bitDepth(self: *const VvcCRecord) u8 {
@@ -599,7 +602,7 @@ pub const VvcCRecord = struct {
 // ============================================================================
 
 fn readUe(reader: *BitstreamReader) !u32 {
-    // Count leading zeros
+    // Count leading zeros (max 31 so (1 << leading_zeros) fits in u32)
     var leading_zeros: u32 = 0;
     while (leading_zeros < 32) {
         const bit = reader.readBits(1) catch return 0;
@@ -611,7 +614,9 @@ fn readUe(reader: *BitstreamReader) !u32 {
     if (leading_zeros >= 32) return 0;
 
     const suffix = reader.readBits(@intCast(leading_zeros)) catch return 0;
-    return (@as(u32, 1) << @intCast(leading_zeros)) - 1 + suffix;
+    const base: u64 = (@as(u64, 1) << @intCast(leading_zeros)) - 1;
+    const val: u64 = base + suffix;
+    return @intCast(@min(val, std.math.maxInt(u32)));
 }
 
 // ============================================================================

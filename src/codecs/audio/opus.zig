@@ -83,7 +83,7 @@ pub const FrameDuration = enum {
     }
 
     pub fn toSamples(self: FrameDuration, sample_rate: u32) u32 {
-        return self.toMicroseconds() * sample_rate / 1_000_000;
+        return @intCast(@as(u64, self.toMicroseconds()) * @as(u64, sample_rate) / 1_000_000);
     }
 };
 
@@ -145,7 +145,7 @@ pub const IdHeader = struct {
 
         // Parse channel mapping if family != 0
         if (@backingInt(mapping_family) != 0) {
-            if (data.len < 21 + channels) {
+            if (data.len < 21 + @as(usize, channels)) {
                 return VideoError.TruncatedData;
             }
 
@@ -198,17 +198,17 @@ pub const CommentHeader = struct {
         var pos: usize = 8;
 
         // Vendor string length
-        if (pos + 4 > data.len) return VideoError.TruncatedData;
+        if (data.len - pos < 4) return VideoError.TruncatedData;
         const vendor_len = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
 
-        if (pos + vendor_len > data.len) return VideoError.TruncatedData;
+        if (vendor_len > data.len - pos) return VideoError.TruncatedData;
         const vendor_string = try allocator.dupe(u8, data[pos..][0..vendor_len]);
+        errdefer allocator.free(vendor_string);
         pos += vendor_len;
 
         // User comment list length
-        if (pos + 4 > data.len) {
-            allocator.free(vendor_string);
+        if (data.len - pos < 4) {
             return VideoError.TruncatedData;
         }
         const comment_count = std.mem.readInt(u32, data[pos..][0..4], .little);
@@ -218,16 +218,16 @@ pub const CommentHeader = struct {
         errdefer {
             for (comments.items) |c| allocator.free(c);
             comments.deinit(allocator);
-            allocator.free(vendor_string);
         }
 
         for (0..comment_count) |_| {
-            if (pos + 4 > data.len) return VideoError.TruncatedData;
+            if (data.len - pos < 4) return VideoError.TruncatedData;
             const comment_len = std.mem.readInt(u32, data[pos..][0..4], .little);
             pos += 4;
 
-            if (pos + comment_len > data.len) return VideoError.TruncatedData;
+            if (comment_len > data.len - pos) return VideoError.TruncatedData;
             const comment = try allocator.dupe(u8, data[pos..][0..comment_len]);
+            errdefer allocator.free(comment);
             try comments.append(allocator, comment);
             pos += comment_len;
         }
@@ -382,7 +382,7 @@ pub const DOpsBox = struct {
         };
 
         if (@backingInt(mapping_family) != 0) {
-            if (data.len < 13 + output_channel_count) {
+            if (data.len < 13 + @as(usize, output_channel_count)) {
                 return VideoError.TruncatedData;
             }
             dops.stream_count = data[11];

@@ -50,6 +50,7 @@ pub const Dcp = struct {
         denominator: u32,
 
         pub fn toFloat(self: EditRate) f32 {
+            if (self.denominator == 0) return 0.0;
             return @as(f32, @floatFromInt(self.numerator)) / @as(f32, @floatFromInt(self.denominator));
         }
 
@@ -115,6 +116,7 @@ pub const Dcp = struct {
         height: u32,
 
         pub fn toFloat(self: AspectRatio) f32 {
+            if (self.height == 0) return 0.0;
             return @as(f32, @floatFromInt(self.width)) / @as(f32, @floatFromInt(self.height));
         }
 
@@ -208,6 +210,7 @@ pub const DcpPackage = struct {
             .errors = .empty,
             .warnings = .empty,
         };
+        errdefer result.deinit();
 
         // Check for required files
         if (self.asset_map == null) {

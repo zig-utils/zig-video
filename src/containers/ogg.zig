@@ -97,7 +97,7 @@ pub const VorbisInfo = struct {
     blocksize_1: u8,
 
     pub fn parse(data: []const u8) !VorbisInfo {
-        if (data.len < 23) return VideoError.TruncatedData;
+        if (data.len < 29) return VideoError.TruncatedData;
         if (data[0] != 1 or !std.mem.eql(u8, data[1..7], "vorbis")) {
             return VideoError.InvalidHeader;
         }
@@ -138,6 +138,7 @@ pub const OggReader = struct {
             .streams = .empty,
             .allocator = allocator,
         };
+        errdefer self.deinit();
 
         // Scan for streams
         try self.scanStreams();
@@ -154,24 +155,21 @@ pub const OggReader = struct {
 
         while (pos < self.data.len) {
             const page = readPageHeader(self.data[pos..]) catch break;
-            const page_data = self.data[pos + page.header_size ..];
+            const total_page = std.math.add(usize, page.header_size, page.body_size) catch break;
+            if (total_page > self.data.len - pos) break;
 
             if (page.header_type.bos) {
                 // New stream - identify type
-                const body_start = page.header_size;
-                const body_end = body_start + page.body_size;
-                if (body_end <= self.data.len - pos) {
-                    const body = self.data[pos + body_start .. pos + body_end];
-                    const stream_type = StreamType.fromMagic(body);
+                const body = self.data[pos + page.header_size .. pos + total_page];
+                const stream_type = StreamType.fromMagic(body);
 
-                    try self.streams.append(self.allocator, StreamInfo{
-                        .serial_number = page.serial_number,
-                        .stream_type = stream_type,
-                        .start_granule = page.granule_position,
-                        .end_granule = page.granule_position,
-                        .page_count = 1,
-                    });
-                }
+                try self.streams.append(self.allocator, StreamInfo{
+                    .serial_number = page.serial_number,
+                    .stream_type = stream_type,
+                    .start_granule = page.granule_position,
+                    .end_granule = page.granule_position,
+                    .page_count = 1,
+                });
             } else {
                 // Update existing stream info
                 for (self.streams.items) |*stream| {
@@ -183,8 +181,7 @@ pub const OggReader = struct {
                 }
             }
 
-            pos += page.header_size + page.body_size;
-            _ = page_data;
+            pos += total_page;
         }
     }
 
@@ -201,17 +198,26 @@ pub const OggReader = struct {
         if (self.pos >= self.data.len) return false;
 
         const page = readPageHeader(self.data[self.pos..]) catch return false;
-        self.pos += page.header_size + page.body_size;
+        const step = std.math.add(usize, page.header_size, page.body_size) catch {
+            self.pos = self.data.len;
+            return false;
+        };
+        if (step > self.data.len - self.pos) {
+            self.pos = self.data.len;
+            return false;
+        }
+        self.pos += step;
         return self.pos < self.data.len;
     }
 
     /// Get page body data
     pub fn getPageBody(self: *const Self) ?[]const u8 {
+        if (self.pos >= self.data.len) return null;
         const page = readPageHeader(self.data[self.pos..]) catch return null;
+        const step = std.math.add(usize, page.header_size, page.body_size) catch return null;
+        if (step > self.data.len - self.pos) return null;
         const body_start = self.pos + page.header_size;
-        const body_end = body_start + page.body_size;
-        if (body_end > self.data.len) return null;
-        return self.data[body_start..body_end];
+        return self.data[body_start .. self.pos + step];
     }
 
     /// Reset to beginning
@@ -298,9 +304,12 @@ pub const OggWriter = struct {
 
     /// Write a page
     pub fn writePage(self: *Self, serial: u32, granule: u64, data: []const u8, flags: PageHeader.HeaderType) !void {
+        // Max Ogg page body is 255 segments * 255 bytes = 65025 bytes.
+        if (data.len > 255 * 255) return VideoError.InvalidHeader;
+
         // Calculate segment table
         var segment_count: u8 = 0;
-        var segment_table: [255]u8 = undefined;
+        var segment_table: [255]u8 = @splat(0);
         var remaining = data.len;
 
         while (remaining > 0 and segment_count < 255) {

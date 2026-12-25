@@ -82,10 +82,10 @@ pub const DnxHd = struct {
                 };
             } else {
                 // DNxHR - calculate based on profile
+                if (!std.math.isFinite(framerate) or framerate <= 0.0) return 0;
                 const pixels = @as(u64, self.width) * @as(u64, self.height);
-                const fps: u64 = @intFromFloat(framerate);
 
-                const bits_per_pixel: f32 = switch (self.compression_id) {
+                const bits_per_pixel: f64 = switch (self.compression_id) {
                     0 => 0.5, // LB
                     1 => 1.5, // SQ
                     2 => 2.5, // HQ
@@ -94,7 +94,10 @@ pub const DnxHd = struct {
                     else => 2.0,
                 };
 
-                return @intFromFloat(@as(f64, @floatFromInt(pixels)) * bits_per_pixel * @as(f64, @floatFromInt(fps)));
+                const bps = @as(f64, @floatFromInt(pixels)) * bits_per_pixel * @as(f64, framerate);
+                if (!std.math.isFinite(bps) or bps <= 0.0) return 0;
+                if (bps >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+                return @intFromFloat(bps);
             }
         }
 

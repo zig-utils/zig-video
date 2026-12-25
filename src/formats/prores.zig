@@ -60,11 +60,11 @@ pub const ProRes = struct {
 
         /// Get approximate target bitrate for resolution
         pub fn getTargetBitrate(self: *const FrameHeader, framerate: f32) u64 {
+            if (!std.math.isFinite(framerate) or framerate <= 0.0) return 0;
             const pixels = @as(u64, self.width) * @as(u64, self.height);
-            const fps: u64 = @intFromFloat(framerate);
 
             // Approximate bitrates per pixel for each codec
-            const bits_per_pixel: f32 = switch (self.codec_tag) {
+            const bits_per_pixel: f64 = switch (self.codec_tag) {
                 .proxy => 0.75,
                 .lt => 1.25,
                 .standard => 2.0,
@@ -74,7 +74,10 @@ pub const ProRes = struct {
                 .raw, .raw_hq => 12.0,
             };
 
-            return @intFromFloat(@as(f64, @floatFromInt(pixels)) * bits_per_pixel * @as(f64, @floatFromInt(fps)));
+            const bps = @as(f64, @floatFromInt(pixels)) * bits_per_pixel * @as(f64, framerate);
+            if (!std.math.isFinite(bps) or bps <= 0.0) return 0;
+            if (bps >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+            return @intFromFloat(bps);
         }
     };
 
@@ -126,7 +129,7 @@ pub const ProResParser = struct {
 
         // Codec tag (4 bytes)
         const codec_tag = std.mem.readInt(u32, data[4..8], .big);
-        header.codec_tag = @fromBackingInt(@intCast(codec_tag));
+        header.codec_tag = std.enums.fromInt(ProRes.CodecType, codec_tag) orelse return error.InvalidCodecTag;
 
         if (header.frame_size < 20 or data.len < header.frame_size) return error.InsufficientData;
 

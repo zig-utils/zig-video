@@ -163,7 +163,7 @@ pub const WebmMuxer = struct {
             cluster.keyframe_track = track_number;
         }
 
-        const rel_ms: i16 = @intCast(@as(i64, @intCast(timestamp_ms)) - @as(i64, @intCast(cluster.timecode_ms)));
+        const rel_ms: i16 = @intCast(timestamp_ms - cluster.timecode_ms);
         const payload = try self.allocator.dupe(u8, data);
         errdefer self.allocator.free(payload);
 
@@ -344,7 +344,7 @@ fn writeVintSize(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: u64
             @truncate(val >> 8),
             @truncate(val),
         });
-    } else {
+    } else if (val < (@as(u64, 1) << 56) - 1) {
         try out.appendSlice(allocator, &.{
             0x01,
             @truncate(val >> 48),
@@ -355,6 +355,8 @@ fn writeVintSize(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: u64
             @truncate(val >> 8),
             @truncate(val),
         });
+    } else {
+        return error.ValueTooLarge;
     }
 }
 

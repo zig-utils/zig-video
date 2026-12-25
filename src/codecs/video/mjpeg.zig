@@ -352,14 +352,23 @@ const JpegBitReader = struct {
     bit_buf: u32 = 0,
     bit_count: u6 = 0,
     hit_marker: bool = false,
+    eof_pad_bytes: u8 = 0,
 
     fn nextByte(self: *JpegBitReader) !u8 {
-        if (self.hit_marker or self.pos >= self.data.len) return 0;
+        if (self.hit_marker or self.pos >= self.data.len) {
+            // Allow up to 4 trailing zero-pad bytes so valid Huffman codes at the
+            // end of a scan finish, then fail fast on truncated scans instead of
+            // spinning through millions of MCUs.
+            if (self.eof_pad_bytes >= 4) return error.InsufficientData;
+            self.eof_pad_bytes += 1;
+            return 0;
+        }
         const b = self.data[self.pos];
         self.pos += 1;
         if (b == 0xFF) {
             if (self.pos >= self.data.len) {
                 self.hit_marker = true;
+                self.eof_pad_bytes += 1;
                 return 0;
             }
             const next = self.data[self.pos];
@@ -371,6 +380,7 @@ const JpegBitReader = struct {
             // Marker encountered; rewind so caller can inspect it
             self.pos -= 1;
             self.hit_marker = true;
+            self.eof_pad_bytes += 1;
             return 0;
         }
         return b;
@@ -427,6 +437,7 @@ const JpegBitReader = struct {
         self.bit_buf = 0;
         self.bit_count = 0;
         self.hit_marker = false;
+        self.eof_pad_bytes = 0;
         while (self.pos + 1 < self.data.len) {
             if (self.data[self.pos] == 0xFF) {
                 const m = self.data[self.pos + 1];
@@ -602,9 +613,12 @@ pub const MjpegDecoder = struct {
         if (info.component_count != 1 and info.component_count != 3) {
             return error.UnsupportedComponentCount;
         }
-        // Guard against absurd fuzz allocations (> 16K x 16K)
-        if (@as(u64, info.width) * @as(u64, info.height) > 16384 * 16384) {
+        // Guard against absurd fuzz allocations (> 8K x 8K)
+        if (@as(u64, info.width) * @as(u64, info.height) > 8192 * 8192) {
             return error.DimensionsTooLarge;
+        }
+        if (sos_data_offset >= data.len) {
+            return error.InsufficientData;
         }
 
         // Validate quantization tables exist for each component
@@ -659,7 +673,7 @@ pub const MjpegDecoder = struct {
                             if (dc_cat > 15) return error.InvalidHuffmanCode;
                             const dc_bits = try br.readBits(@intCast(dc_cat));
                             const dc_diff = JpegBitReader.extendSign(dc_bits, @intCast(dc_cat));
-                            dc_pred[c] += dc_diff;
+                            dc_pred[c] = std.math.add(i32, dc_pred[c], dc_diff) catch return error.InvalidHuffmanCode;
                             coeffs[0] = @as(f32, @floatFromInt(dc_pred[c])) * @as(f32, @floatFromInt(qt[0]));
 
                             // AC coefficients

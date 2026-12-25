@@ -234,6 +234,9 @@ pub const AudioSpecificConfig = struct {
         errdefer writer.deinit();
 
         const aot = @backingInt(self.audio_object_type);
+        if (aot == 31 or aot > 95) {
+            return VideoError.UnsupportedCodec;
+        }
         if (aot < 31) {
             try writer.writeBits(aot, 5);
         } else {
@@ -297,7 +300,7 @@ pub const AdtsHeader = struct {
             return VideoError.InvalidMagicBytes;
         }
 
-        return Self{
+        const header = Self{
             .syncword = 0xFFF,
             .id = @intCast((data[1] >> 3) & 0x01),
             .layer = @intCast((data[1] >> 1) & 0x03),
@@ -316,6 +319,10 @@ pub const AdtsHeader = struct {
             .buffer_fullness = @intCast((@as(u16, data[5] & 0x1F) << 6) | ((data[6] >> 2) & 0x3F)),
             .num_raw_data_blocks = @intCast(data[6] & 0x03),
         };
+        if (header.frame_length < header.headerSize()) {
+            return VideoError.InvalidHeader;
+        }
+        return header;
     }
 
     /// Get header size (7 or 9 bytes depending on CRC)
@@ -325,7 +332,9 @@ pub const AdtsHeader = struct {
 
     /// Get payload size (frame_length - header)
     pub fn payloadSize(self: *const Self) usize {
-        return self.frame_length - self.headerSize();
+        const hdr = self.headerSize();
+        if (self.frame_length < hdr) return 0;
+        return self.frame_length - hdr;
     }
 
     /// Get sample rate
@@ -431,7 +440,7 @@ pub const AacDecoder = struct {
 
             if (tag == 0x05) {
                 // DecoderSpecificInfo - this is the AudioSpecificConfig
-                if (offset + length <= esds_data.len) {
+                if (length <= esds_data.len - offset) {
                     const asc = try AudioSpecificConfig.parse(esds_data[offset .. offset + length]);
                     return Self.init(allocator, asc);
                 }
@@ -440,11 +449,14 @@ pub const AacDecoder = struct {
             // Skip to next descriptor based on tag type
             if (tag == 0x03) {
                 // ES_Descriptor: skip ES_ID (2) + flags (1)
+                if (esds_data.len - offset < 3) break;
                 offset += 3;
             } else if (tag == 0x04) {
-                // DecoderConfigDescriptor: skip objectTypeIndication (1) + streamType/flags (1) + bufferSize (3) + maxBitrate (4) + avgBitrate (4)
+                // DecoderConfigDescriptor: skip 13 header bytes
+                if (esds_data.len - offset < 13) break;
                 offset += 13;
             } else {
+                if (length > esds_data.len - offset) break;
                 offset += length;
             }
         }

@@ -51,8 +51,12 @@ pub const PcmDecoder = struct {
 
     /// Decode raw PCM data to audio frame
     pub fn decode(self: *Self, data: []const u8) !AudioFrame {
+        if (self.channels == 0) return VideoError.InvalidChannelLayout;
         const input_bps = self.input_format.bytesPerSample();
-        const samples_per_channel = @as(u32, @intCast(data.len / (input_bps * self.channels)));
+        const frame_bytes = @as(usize, input_bps) * @as(usize, self.channels);
+        if (frame_bytes == 0) return VideoError.UnsupportedSampleFormat;
+        const samples_per_channel = std.math.cast(u32, data.len / frame_bytes) orelse return VideoError.BufferTooSmall;
+        const valid_bytes = @as(usize, samples_per_channel) * frame_bytes;
 
         var output = try AudioFrame.init(
             self.allocator,
@@ -65,12 +69,12 @@ pub const PcmDecoder = struct {
 
         // Convert samples
         if (self.input_format == self.output_format) {
-            // Direct copy
-            @memcpy(output.data[0..data.len], data);
+            // Direct copy of complete sample frames only
+            @memcpy(output.data[0..valid_bytes], data[0..valid_bytes]);
         } else {
             // Convert format
             try convertSamples(
-                data,
+                data[0..valid_bytes],
                 self.input_format,
                 output.data,
                 self.output_format,
@@ -84,18 +88,22 @@ pub const PcmDecoder = struct {
 
     /// Decode into existing frame
     pub fn decodeInto(self: *Self, data: []const u8, output: *AudioFrame) !void {
-        if (output.channels != self.channels) return VideoError.InvalidChannelLayout;
+        if (self.channels == 0 or output.channels != self.channels) return VideoError.InvalidChannelLayout;
 
         const input_bps = self.input_format.bytesPerSample();
-        const samples = @as(u32, @intCast(data.len / (input_bps * self.channels)));
+        const frame_bytes = @as(usize, input_bps) * @as(usize, self.channels);
+        if (frame_bytes == 0) return VideoError.UnsupportedSampleFormat;
+        const samples = std.math.cast(u32, data.len / frame_bytes) orelse return VideoError.BufferTooSmall;
+        const valid_bytes = @as(usize, samples) * frame_bytes;
 
         if (samples > output.num_samples) return VideoError.BufferTooSmall;
 
         if (self.input_format == self.output_format) {
-            @memcpy(output.data[0..data.len], data);
+            if (valid_bytes > output.data.len) return VideoError.BufferTooSmall;
+            @memcpy(output.data[0..valid_bytes], data[0..valid_bytes]);
         } else {
             try convertSamples(
-                data,
+                data[0..valid_bytes],
                 self.input_format,
                 output.data,
                 self.output_format,
@@ -291,7 +299,8 @@ fn writeSampleF64(data: []u8, format: SampleFormat, index: usize, value: f64) vo
 
     if (offset + bps > data.len) return;
 
-    const clamped = std.math.clamp(value, -1.0, 1.0);
+    const safe_value: f64 = if (std.math.isFinite(value)) value else 0.0;
+    const clamped = std.math.clamp(safe_value, -1.0, 1.0);
 
     switch (format) {
         .u8 => {
@@ -410,7 +419,7 @@ pub fn decodeUlaw(input: []const u8, output: []i16) void {
     }
 }
 
-/// Encode linear PCM (s16) to A-law
+/// Encode linear PCM (s16) to A-law (ITU-T G.711)
 pub fn encodeAlaw(input: []const i16, output: []u8) void {
     for (input, 0..) |sample, i| {
         if (i >= output.len) break;
@@ -418,25 +427,28 @@ pub fn encodeAlaw(input: []const i16, output: []u8) void {
         var val: i32 = sample;
         const sign: u8 = if (val < 0) 0x80 else 0;
         if (val < 0) val = -val;
-        if (val > 32635) val = 32635;
+        if (val > 32767) val = 32767;
 
-        var segment: u8 = 0;
-        var mask: i32 = 0x4000;
-        while (segment < 8 and (val & mask) == 0) {
-            segment += 1;
-            mask >>= 1;
-        }
-
-        const encoded: u8 = if (segment >= 8)
-            sign | 0x00
-        else
-            sign | ((7 - segment) << 4) | @as(u8, @truncate(@as(u32, @intCast(val >> @as(u5, @intCast(segment + 3)))) & 0x0F));
+        const encoded: u8 = if (val < 256) blk: {
+            const quant: u8 = @intCast((val >> 4) & 0x0F);
+            break :blk sign | quant;
+        } else blk: {
+            var exp: u8 = 1;
+            var shifted = val >> 8;
+            while (shifted > 1 and exp < 7) {
+                exp += 1;
+                shifted >>= 1;
+            }
+            const shift_amt: u5 = @intCast(exp + 3);
+            const quant: u8 = @intCast((val >> shift_amt) & 0x0F);
+            break :blk sign | (exp << 4) | quant;
+        };
 
         output[i] = encoded ^ 0x55;
     }
 }
 
-/// Encode linear PCM (s16) to μ-law
+/// Encode linear PCM (s16) to μ-law (ITU-T G.711)
 pub fn encodeUlaw(input: []const i16, output: []u8) void {
     for (input, 0..) |sample, i| {
         if (i >= output.len) break;
@@ -444,17 +456,18 @@ pub fn encodeUlaw(input: []const i16, output: []u8) void {
         var val: i32 = sample;
         const sign: u8 = if (val < 0) 0x80 else 0;
         if (val < 0) val = -val;
+        if (val > 32635) val = 32635;
         val += 0x84; // Bias
-        if (val > 32767) val = 32767;
 
         var segment: u8 = 0;
         var shifted = val >> 7;
-        while (shifted > 0 and segment < 8) {
+        while (shifted > 1 and segment < 7) {
             segment += 1;
             shifted >>= 1;
         }
 
-        const quant: u8 = @truncate(@as(u32, @intCast(val >> @as(u5, @intCast(segment + 3)))) & 0x0F);
+        const shift_amt: u5 = @intCast(segment + 3);
+        const quant: u8 = @intCast((val >> shift_amt) & 0x0F);
         const encoded: u8 = ~(sign | (segment << 4) | quant);
 
         output[i] = encoded;
@@ -473,11 +486,13 @@ pub fn interleavedToPlanar(
     channels: u8,
     num_samples: u32,
 ) !void {
-    if (output.len < channels) return VideoError.InvalidArgument;
+    if (channels == 0 or output.len < channels) return VideoError.InvalidArgument;
 
     const bps = format.bytesPerSample();
     const samples_per_channel = @as(usize, num_samples);
-    const channel_size = samples_per_channel * bps;
+    const channel_size = std.math.mul(usize, samples_per_channel, bps) catch return VideoError.BufferTooSmall;
+    const required_input = std.math.mul(usize, channel_size, channels) catch return VideoError.BufferTooSmall;
+    if (input.len < required_input) return VideoError.BufferTooSmall;
 
     for (0..channels) |ch| {
         if (output[ch].len < channel_size) return VideoError.BufferTooSmall;
@@ -499,13 +514,17 @@ pub fn planarToInterleaved(
     channels: u8,
     num_samples: u32,
 ) !void {
-    if (input.len < channels) return VideoError.InvalidArgument;
+    if (channels == 0 or input.len < channels) return VideoError.InvalidArgument;
 
     const bps = format.bytesPerSample();
     const samples_per_channel = @as(usize, num_samples);
-    const required_size = samples_per_channel * channels * bps;
+    const channel_size = std.math.mul(usize, samples_per_channel, bps) catch return VideoError.BufferTooSmall;
+    const required_size = std.math.mul(usize, channel_size, channels) catch return VideoError.BufferTooSmall;
 
     if (output.len < required_size) return VideoError.BufferTooSmall;
+    for (0..channels) |ch| {
+        if (input[ch].len < channel_size) return VideoError.BufferTooSmall;
+    }
 
     for (0..samples_per_channel) |s| {
         for (0..channels) |ch| {
@@ -589,4 +608,23 @@ test "PCM encoder" {
 
     try std.testing.expectApproxEqAbs(@as(f32, 16383.5), @as(f32, @floatFromInt(l0)), 1.0);
     try std.testing.expectApproxEqAbs(@as(f32, -16383.5), @as(f32, @floatFromInt(r0)), 1.0);
+}
+
+test "A-law and u-law encode/decode round-trip" {
+    const samples = [_]i16{ 0, 128, -128, 1024, -1024, 8192, -8192, 24000, -24000 };
+    var alaw_enc: [samples.len]u8 = undefined;
+    var alaw_dec: [samples.len]i16 = undefined;
+    encodeAlaw(&samples, &alaw_enc);
+    decodeAlaw(&alaw_enc, &alaw_dec);
+
+    var ulaw_enc: [samples.len]u8 = undefined;
+    var ulaw_dec: [samples.len]i16 = undefined;
+    encodeUlaw(&samples, &ulaw_enc);
+    decodeUlaw(&ulaw_enc, &ulaw_dec);
+
+    for (samples, 0..) |orig, i| {
+        const tol: u32 = @max(@abs(@as(i32, orig)) / 10, 64);
+        try std.testing.expect(@abs(@as(i32, alaw_dec[i]) - @as(i32, orig)) <= tol);
+        try std.testing.expect(@abs(@as(i32, ulaw_dec[i]) - @as(i32, orig)) <= tol);
+    }
 }

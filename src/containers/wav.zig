@@ -97,9 +97,11 @@ pub const WavHeader = struct {
 
     /// Get duration in seconds
     pub fn getDuration(self: Self) f64 {
+        if (self.sample_rate == 0) return 0.0;
         if (self.num_samples) |samples| {
             return @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(self.sample_rate));
         }
+        if (self.block_align == 0) return 0.0;
 
         const samples = self.data_size / @as(u32, self.block_align);
         return @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(self.sample_rate));
@@ -108,6 +110,7 @@ pub const WavHeader = struct {
     /// Get total number of sample frames
     pub fn getTotalSamples(self: Self) u64 {
         if (self.num_samples) |samples| return samples;
+        if (self.block_align == 0) return 0;
         return self.data_size / @as(u32, self.block_align);
     }
 };
@@ -193,8 +196,9 @@ pub const WavReader = struct {
                 }
             }
 
-            // Move to next chunk (align to even boundary)
-            offset += 8 + ((chunk_size + 1) & ~@as(u32, 1));
+            // Move to next chunk (align to even boundary, overflow-safe)
+            const padded_size: usize = (@as(usize, chunk_size) + 1) & ~@as(usize, 1);
+            offset = std.math.add(usize, chunk_data_start, padded_size) catch break;
         }
 
         if (!found_fmt or !found_data) {
@@ -208,6 +212,10 @@ pub const WavReader = struct {
 
         if (header.sample_rate == 0 or header.sample_rate > 384000) {
             return VideoError.InvalidSampleRate;
+        }
+
+        if (header.block_align == 0) {
+            return VideoError.InvalidHeader;
         }
 
         if (header.getSampleFormat() == null) {
@@ -250,7 +258,7 @@ pub const WavReader = struct {
         if (self.position >= total) return null;
 
         const remaining = total - self.position;
-        const samples_to_read = @min(max_samples, @as(u32, @intCast(remaining)));
+        const samples_to_read: u32 = @intCast(@min(@as(u64, max_samples), remaining));
 
         const sample_format = self.header.getSampleFormat() orelse return VideoError.UnsupportedSampleFormat;
 
@@ -263,12 +271,17 @@ pub const WavReader = struct {
         );
         errdefer audio.deinit();
 
-        // Calculate byte offset
-        const bytes_per_sample = self.header.block_align;
-        const start_byte = self.header.data_offset + self.position * bytes_per_sample;
-        const bytes_to_read = @as(usize, samples_to_read) * bytes_per_sample;
+        // Calculate byte offset safely
+        const bytes_per_sample: u64 = self.header.block_align;
+        const pos_bytes = std.math.mul(u64, self.position, bytes_per_sample) catch return VideoError.TruncatedData;
+        const start_u64 = std.math.add(u64, self.header.data_offset, pos_bytes) catch return VideoError.TruncatedData;
+        const start_byte = std.math.cast(usize, start_u64) orelse return VideoError.TruncatedData;
+        const bytes_to_read = std.math.mul(usize, samples_to_read, self.header.block_align) catch return VideoError.TruncatedData;
 
-        if (start_byte + bytes_to_read > self.data.len) {
+        if (bytes_to_read > audio.data.len) {
+            return VideoError.InvalidHeader;
+        }
+        if (start_byte > self.data.len or bytes_to_read > self.data.len - start_byte) {
             return VideoError.TruncatedData;
         }
 
@@ -296,7 +309,15 @@ pub const WavReader = struct {
 
     /// Seek to timestamp
     pub fn seekToTime(self: *Self, timestamp: Timestamp) !void {
-        const sample_pos = @as(u64, @intFromFloat(timestamp.toSeconds() * @as(f64, @floatFromInt(self.header.sample_rate))));
+        const secs = timestamp.toSeconds();
+        if (!std.math.isFinite(secs) or secs < 0.0) {
+            return VideoError.SeekOutOfRange;
+        }
+        const scaled = secs * @as(f64, @floatFromInt(self.header.sample_rate));
+        if (!std.math.isFinite(scaled) or scaled > @as(f64, @floatFromInt(self.header.getTotalSamples()))) {
+            return VideoError.SeekOutOfRange;
+        }
+        const sample_pos: u64 = @intFromFloat(scaled);
         try self.seek(sample_pos);
     }
 
@@ -312,7 +333,7 @@ pub const WavReader = struct {
             .sample_format = sample_format,
             .time_base = Rational{ .num = 1, .denom = @intCast(self.header.sample_rate) },
             .bit_depth = @intCast(self.header.bits_per_sample),
-            .bitrate = self.header.byte_rate * 8,
+            .bitrate = self.header.byte_rate *| 8,
             .extradata = null,
             .profile = null,
         };
@@ -375,6 +396,9 @@ pub const WavWriter = struct {
             .data_start = 0,
             .is_finalized = false,
         };
+        errdefer writer.buffer.deinit(allocator);
+
+        if (channels == 0 or sample_rate == 0) return VideoError.InvalidHeader;
 
         try writer.writeHeader();
         return writer;
@@ -396,8 +420,8 @@ pub const WavWriter = struct {
         std.mem.writeInt(u16, fmt_data[6..8], self.channels, .little);
         std.mem.writeInt(u32, fmt_data[8..12], self.sample_rate, .little);
 
-        const block_align = self.channels * (self.bits_per_sample / 8);
-        const byte_rate = self.sample_rate * block_align;
+        const block_align = std.math.mul(u16, self.channels, self.bits_per_sample / 8) catch return VideoError.InvalidHeader;
+        const byte_rate = std.math.mul(u32, self.sample_rate, block_align) catch return VideoError.InvalidHeader;
 
         std.mem.writeInt(u32, fmt_data[12..16], byte_rate, .little);
         try self.buffer.appendSlice(self.allocator, &fmt_data);
@@ -438,8 +462,10 @@ pub const WavWriter = struct {
 
         try self.buffer.appendSlice(self.allocator, data);
 
-        const bytes_per_sample = (self.bits_per_sample / 8) * self.channels;
-        self.samples_written += data.len / bytes_per_sample;
+        const bytes_per_sample = @as(usize, self.bits_per_sample / 8) * @as(usize, self.channels);
+        if (bytes_per_sample > 0) {
+            self.samples_written += data.len / bytes_per_sample;
+        }
     }
 
     /// Finalize the file (update headers)
@@ -448,6 +474,9 @@ pub const WavWriter = struct {
 
         const data_size = self.buffer.items.len - self.data_start;
         const file_size = self.buffer.items.len - 8;
+        if (file_size > std.math.maxInt(u32) or data_size > std.math.maxInt(u32)) {
+            return VideoError.BufferTooSmall;
+        }
 
         // Update RIFF chunk size
         std.mem.writeInt(u32, self.buffer.items[4..8], @intCast(file_size), .little);

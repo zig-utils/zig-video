@@ -39,10 +39,14 @@ pub const Imf = struct {
         denominator: u32,
 
         pub fn toFloat(self: EditRate) f32 {
+            if (self.denominator == 0) return 0.0;
             return @as(f32, @floatFromInt(self.numerator)) / @as(f32, @floatFromInt(self.denominator));
         }
 
         pub fn fromFramerate(fps: f32) EditRate {
+            if (!std.math.isFinite(fps) or fps <= 0.0) {
+                return .{ .numerator = 24, .denominator = 1 };
+            }
             // Common frame rates
             if (@abs(fps - 23.976) < 0.001) {
                 return .{ .numerator = 24000, .denominator = 1001 };
@@ -61,8 +65,13 @@ pub const Imf = struct {
             } else if (@abs(fps - 60.0) < 0.001) {
                 return .{ .numerator = 60, .denominator = 1 };
             } else {
-                // Generic conversion
-                return .{ .numerator = @intFromFloat(fps * 1000.0), .denominator = 1000 };
+                // Generic conversion (clamped to u32)
+                const scaled = @as(f64, fps) * 1000.0;
+                const num: u32 = if (scaled >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
+                    std.math.maxInt(u32)
+                else
+                    @intFromFloat(scaled);
+                return .{ .numerator = num, .denominator = 1000 };
             }
         }
     };
@@ -188,20 +197,27 @@ pub const ImfPackage = struct {
             .errors = .empty,
             .warnings = .empty,
         };
+        errdefer result.deinit();
 
         // Check for required files
         if (self.asset_map == null) {
-            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "Missing ASSETMAP.xml"));
+            const msg = try self.allocator.dupe(u8, "Missing ASSETMAP.xml");
+            errdefer self.allocator.free(msg);
+            try result.errors.append(self.allocator, msg);
             result.valid = false;
         }
 
         if (self.packing_lists.items.len == 0) {
-            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "No packing lists found"));
+            const msg = try self.allocator.dupe(u8, "No packing lists found");
+            errdefer self.allocator.free(msg);
+            try result.errors.append(self.allocator, msg);
             result.valid = false;
         }
 
         if (self.compositions.items.len == 0) {
-            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "No composition playlists found"));
+            const msg = try self.allocator.dupe(u8, "No composition playlists found");
+            errdefer self.allocator.free(msg);
+            try result.errors.append(self.allocator, msg);
             result.valid = false;
         }
 
@@ -225,6 +241,7 @@ pub const ImfPackage = struct {
                                     "CPL resource {s} not found in AssetMap",
                                     .{resource.track_file_id},
                                 );
+                                errdefer self.allocator.free(msg);
                                 try result.errors.append(self.allocator, msg);
                                 result.valid = false;
                             }
@@ -247,6 +264,7 @@ pub const ImfPackage = struct {
                             "Asset file not found: {s}",
                             .{chunk.path},
                         );
+                        errdefer self.allocator.free(msg);
                         try result.warnings.append(self.allocator, msg);
                     };
                 }
@@ -268,6 +286,7 @@ pub const ImfPackage = struct {
                         "Invalid hash length for asset {s}: expected {d}, got {d}",
                         .{ asset.id, expected_len, asset.hash.len },
                     );
+                    errdefer self.allocator.free(msg);
                     try result.warnings.append(self.allocator, msg);
                 }
             }
@@ -300,22 +319,25 @@ pub const ImfPackage = struct {
         return null;
     }
 
-    /// Get total duration of composition
+    /// Get total duration of composition (sum of segment durations, where each
+    /// segment's duration is the longest sequence within that segment).
     pub fn getCompositionDuration(self: *ImfPackage, cpl: *const Imf.Cpl) u64 {
         _ = self;
         var total_duration: u64 = 0;
 
         for (cpl.segments) |segment| {
+            var segment_duration: u64 = 0;
             for (segment.sequences) |sequence| {
                 var sequence_duration: u64 = 0;
                 for (sequence.resources) |resource| {
-                    sequence_duration += resource.source_duration;
+                    const repeats: u64 = @max(resource.repeat_count, 1);
+                    sequence_duration +|= resource.source_duration *| repeats;
                 }
-                // Use the longest sequence as segment duration
-                if (sequence_duration > total_duration) {
-                    total_duration = sequence_duration;
+                if (sequence_duration > segment_duration) {
+                    segment_duration = sequence_duration;
                 }
             }
+            total_duration +|= segment_duration;
         }
 
         return total_duration;

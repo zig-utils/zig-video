@@ -81,6 +81,7 @@ pub const Mp4Muxer = struct {
     mdat_start: usize = 0,
     mdat_size: u64 = 0,
     last_track_id: ?u32 = null,
+    applied_offset_delta: usize = 0,
 
     const Self = @This();
 
@@ -246,12 +247,18 @@ pub const Mp4Muxer = struct {
         }
     }
 
-    fn adjustChunkOffsets(self: *Self, delta: usize) void {
+    fn adjustChunkOffsets(self: *Self, target_delta: usize) void {
+        if (target_delta == self.applied_offset_delta) return;
         for (self.tracks.items) |*track| {
             for (track.chunk_offsets.items) |*offset| {
-                offset.* += @intCast(delta);
+                if (target_delta > self.applied_offset_delta) {
+                    offset.* += @intCast(target_delta - self.applied_offset_delta);
+                } else {
+                    offset.* -= @intCast(self.applied_offset_delta - target_delta);
+                }
             }
         }
+        self.applied_offset_delta = target_delta;
     }
 
     fn buildMoov(self: *Self) ![]u8 {
@@ -307,7 +314,9 @@ pub const Mp4Muxer = struct {
 
         for (self.tracks.items) |track| {
             const track_ts = track.config.timescale();
-            const track_dur_in_movie_ts = @divTrunc(track.duration * timescale, track_ts);
+            if (track_ts == 0) continue;
+            const scaled: u128 = (@as(u128, track.duration) * timescale) / track_ts;
+            const track_dur_in_movie_ts: u64 = @intCast(@min(scaled, std.math.maxInt(u32)));
             if (track_dur_in_movie_ts > max_duration) {
                 max_duration = track_dur_in_movie_ts;
             }
@@ -393,8 +402,11 @@ pub const Mp4Muxer = struct {
         // Duration (in movie timescale)
         const movie_ts: u32 = 1000;
         const track_ts = track.config.timescale();
-        const duration = @divTrunc(track.duration * movie_ts, track_ts);
-        try writeU32Be(output, self.allocator, @intCast(duration));
+        const duration: u32 = if (track_ts == 0)
+            0
+        else
+            @intCast(@min((@as(u128, track.duration) * movie_ts) / track_ts, std.math.maxInt(u32)));
+        try writeU32Be(output, self.allocator, duration);
 
         // Reserved
         try writeU32Be(output, self.allocator, 0);
@@ -747,16 +759,22 @@ pub const Mp4Muxer = struct {
         try output.appendSlice(self.allocator, "esds");
         try writeU32Be(output, self.allocator, 0); // Version and flags
 
-        // ES_Descriptor
+        // ES_Descriptor (compute exact nested lengths for any ASC size)
+        const asc_len: u32 = @intCast(asc.len);
+        const dec_specific_total: u32 = 1 + descriptorLengthSize(asc_len) + asc_len;
+        const dec_config_payload: u32 = 13 + dec_specific_total;
+        const dec_config_total: u32 = 1 + descriptorLengthSize(dec_config_payload) + dec_config_payload;
+        const sl_config_total: u32 = 3; // tag (1) + len (1) + predefined (1)
+        const es_desc_size: u32 = 3 + dec_config_total + sl_config_total;
+
         try output.append(self.allocator, 0x03); // Tag
-        const es_desc_size = 23 + asc.len;
-        try writeDescriptorLength(output, self.allocator, @intCast(es_desc_size));
+        try writeDescriptorLength(output, self.allocator, es_desc_size);
         try writeU16Be(output, self.allocator, 0); // ES_ID
         try output.append(self.allocator, 0); // Flags
 
         // DecoderConfigDescriptor
         try output.append(self.allocator, 0x04); // Tag
-        try writeDescriptorLength(output, self.allocator, @intCast(15 + asc.len));
+        try writeDescriptorLength(output, self.allocator, dec_config_payload);
         try output.append(self.allocator, 0x40); // ObjectTypeIndication (AAC)
         try output.append(self.allocator, 0x15); // StreamType (AudioStream)
         try output.appendSlice(self.allocator, &[_]u8{ 0, 0, 0 }); // Buffer size
@@ -765,7 +783,7 @@ pub const Mp4Muxer = struct {
 
         // DecoderSpecificInfo
         try output.append(self.allocator, 0x05); // Tag
-        try writeDescriptorLength(output, self.allocator, @intCast(asc.len));
+        try writeDescriptorLength(output, self.allocator, asc_len);
         try output.appendSlice(self.allocator, asc);
 
         // SLConfigDescriptor
@@ -991,6 +1009,13 @@ fn writeU64Be(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, value, .big);
     try output.appendSlice(allocator, &buf);
+}
+
+fn descriptorLengthSize(length: u32) u32 {
+    if (length < 0x80) return 1;
+    if (length < 0x4000) return 2;
+    if (length < 0x200000) return 3;
+    return 4;
 }
 
 fn writeDescriptorLength(output: *std.ArrayList(u8), allocator: std.mem.Allocator, length: u32) !void {
@@ -1384,7 +1409,8 @@ pub const FragmentedMp4Muxer = struct {
     }
 
     fn writeTrun(self: *Self, output: *std.ArrayList(u8), samples: []const Sample) !usize {
-        const flags: u32 = 0x00000F01; // data-offset, duration, size, flags, composition-offset
+        // Version 1 (signed composition offsets) + data-offset, duration, size, flags, composition-offset
+        const flags: u32 = 0x01000F01;
         const trun_start = output.items.len;
         try writeU32Be(output, self.allocator, 0);
         try output.appendSlice(self.allocator, "trun");
@@ -1452,8 +1478,9 @@ pub const FastStartMp4Muxer = struct {
         var moov_data: ?[]u8 = try self.inner.buildMoov();
         defer if (moov_data) |data| self.inner.allocator.free(data);
         const ftyp_size = self.inner.calculateFtypSize();
-        const mdat_size = self.inner.mdat_size + 8;
-        const mdat_header_size: usize = if (mdat_size > std.math.maxInt(u32)) 16 else 8;
+        const is_extended_mdat = (self.inner.mdat_size + 8) > std.math.maxInt(u32);
+        const mdat_header_size: usize = if (is_extended_mdat) 16 else 8;
+        const mdat_box_size: u64 = self.inner.mdat_size + mdat_header_size;
         self.inner.adjustChunkOffsets(ftyp_size + moov_data.?.len + mdat_header_size - 8);
 
         const provisional_moov_size = moov_data.?.len;
@@ -1461,15 +1488,7 @@ pub const FastStartMp4Muxer = struct {
         moov_data = null;
         moov_data = try self.inner.buildMoov();
         if (moov_data.?.len != provisional_moov_size) {
-            if (moov_data.?.len > provisional_moov_size) {
-                self.inner.adjustChunkOffsets(moov_data.?.len - provisional_moov_size);
-            } else {
-                for (self.inner.tracks.items) |*track| {
-                    for (track.chunk_offsets.items) |*offset| {
-                        offset.* -= @intCast(provisional_moov_size - moov_data.?.len);
-                    }
-                }
-            }
+            self.inner.adjustChunkOffsets(ftyp_size + moov_data.?.len + mdat_header_size - 8);
             self.inner.allocator.free(moov_data.?);
             moov_data = null;
             moov_data = try self.inner.buildMoov();
@@ -1486,13 +1505,13 @@ pub const FastStartMp4Muxer = struct {
         try output.appendSlice(self.inner.allocator, moov_data.?);
 
         // Write mdat
-        if (mdat_size > std.math.maxInt(u32)) {
-            // Extended size
+        if (is_extended_mdat) {
+            // Extended size (16-byte header + payload)
             try writeU32Be(&output, self.inner.allocator, 1);
             try output.appendSlice(self.inner.allocator, "mdat");
-            try writeU64Be(&output, self.inner.allocator, mdat_size);
+            try writeU64Be(&output, self.inner.allocator, mdat_box_size);
         } else {
-            try writeU32Be(&output, self.inner.allocator, @intCast(mdat_size));
+            try writeU32Be(&output, self.inner.allocator, @intCast(mdat_box_size));
             try output.appendSlice(self.inner.allocator, "mdat");
         }
 
