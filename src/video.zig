@@ -2,6 +2,9 @@
 //! subtitle, and streaming library.
 
 const std = @import("std");
+const build_options = @import("build_options");
+
+pub const version = std.SemanticVersion.parse(build_options.version) catch unreachable;
 pub const cpu = @import("cpu.zig");
 
 // ============================================================================
@@ -854,6 +857,135 @@ pub const ComplianceChecker = compliance.ComplianceChecker;
 pub const kms_catalog = @import("display/kms_catalog.zig");
 pub const kms_discovery = @import("display/kms_discovery.zig");
 pub const kms_scanout = @import("display/kms_scanout.zig");
+
+// ============================================================================
+// Media Probing & High-Level Audio Helper
+// ============================================================================
+
+pub const probe = @import("util/probe.zig");
+pub const ProbeInfo = probe.ProbeInfo;
+pub const DetectedFormat = probe.DetectedFormat;
+pub const detectFormat = probe.detectFormat;
+pub const probeMemory = probe.probeMemory;
+pub const probeFile = probe.probeFile;
+pub const probeFileWithIo = probe.probeFileWithIo;
+
+pub const Audio = struct {
+    frames: std.ArrayList(AudioFrame),
+    sample_rate: u32,
+    channels: u8,
+    format: SampleFormat,
+    allocator: std.mem.Allocator,
+
+    const Self = @This();
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8) !Self {
+        return loadWithIo(allocator, std.Io.Threaded.global_single_threaded.io(), path);
+    }
+
+    pub fn loadWithIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
+        const ext = std.fs.path.extension(path);
+        if (std.mem.eql(u8, ext, ".wav") or std.mem.eql(u8, ext, ".WAV")) {
+            return loadWavWithIo(allocator, io, path);
+        }
+        return VideoError.UnsupportedFormat;
+    }
+
+    fn loadWavWithIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
+        var reader = try WavReader.fromFileWithIo(allocator, io, path);
+        defer reader.deinit();
+
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        while (try reader.readFrames(4096)) |audio_frame| {
+            try frames.append(allocator, audio_frame);
+        }
+
+        return Self{
+            .frames = frames,
+            .sample_rate = reader.header.sample_rate,
+            .channels = @intCast(reader.header.channels),
+            .format = reader.header.getSampleFormat() orelse .s16le,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn loadFromMemory(allocator: std.mem.Allocator, data: []const u8) !Self {
+        if (wav.isWav(data)) {
+            var reader = try WavReader.fromMemory(allocator, data);
+            defer reader.deinit();
+
+            var frames: std.ArrayList(AudioFrame) = .empty;
+            errdefer {
+                for (frames.items) |*f| f.deinit();
+                frames.deinit(allocator);
+            }
+
+            while (try reader.readFrames(4096)) |audio_frame| {
+                try frames.append(allocator, audio_frame);
+            }
+
+            return Self{
+                .frames = frames,
+                .sample_rate = reader.header.sample_rate,
+                .channels = @intCast(reader.header.channels),
+                .format = reader.header.getSampleFormat() orelse .s16le,
+                .allocator = allocator,
+            };
+        }
+        return VideoError.UnsupportedFormat;
+    }
+
+    pub fn deinit(self: *Self) void {
+        for (self.frames.items) |*f| f.deinit();
+        self.frames.deinit(self.allocator);
+    }
+
+    pub fn save(self: *const Self, path: []const u8) !void {
+        return self.saveWithIo(std.Io.Threaded.global_single_threaded.io(), path);
+    }
+
+    pub fn saveWithIo(self: *const Self, io: std.Io, path: []const u8) !void {
+        const ext = std.fs.path.extension(path);
+        if (std.mem.eql(u8, ext, ".wav") or std.mem.eql(u8, ext, ".WAV")) {
+            var writer = try WavWriter.init(self.allocator, self.channels, self.sample_rate, self.format);
+            defer writer.deinit();
+
+            for (self.frames.items) |*audio_frame| {
+                try writer.writeFrame(audio_frame);
+            }
+            try writer.writeToFileWithIo(io, path);
+            return;
+        }
+        return VideoError.UnsupportedFormat;
+    }
+
+    pub fn duration(self: *const Self) f64 {
+        var total_samples: u64 = 0;
+        for (self.frames.items) |f| total_samples += f.num_samples;
+        return @as(f64, @floatFromInt(total_samples)) / @as(f64, @floatFromInt(self.sample_rate));
+    }
+
+    pub fn totalSamples(self: *const Self) u64 {
+        var total: u64 = 0;
+        for (self.frames.items) |f| total += f.num_samples;
+        return total;
+    }
+};
+
+pub const VERSION = struct {
+    pub const MAJOR: u32 = 0;
+    pub const MINOR: u32 = 1;
+    pub const PATCH: u32 = 0;
+
+    pub fn string() []const u8 {
+        return build_options.version;
+    }
+};
 
 test {
     std.testing.refAllDecls(@This());
