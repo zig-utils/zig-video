@@ -334,7 +334,7 @@ pub const Scte35Parser = struct {
                 self.deinitDescriptor(&desc);
                 return err;
             };
-            bytes_read += 2 + desc.length; // tag + length + data
+            bytes_read +|= 2 + @as(u16, desc.length); // tag + length + data
         }
 
         section.crc_32 = try r.readInt(u32, .big);

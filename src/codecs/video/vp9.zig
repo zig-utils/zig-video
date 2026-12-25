@@ -471,7 +471,7 @@ pub const FrameParser = struct {
         }
 
         // tile_info (VP9 bitstream spec section 6.2.13)
-        const sb64_cols: u16 = if (header.width == 0) 1 else (header.width + 63) >> 6;
+        const sb64_cols: u16 = @intCast(if (header.width == 0) 1 else (@as(u32, header.width) + 63) >> 6);
         const min_log2_tile_cols = calcMinLog2TileCols(sb64_cols);
         const max_log2_tile_cols = calcMaxLog2TileCols(sb64_cols);
         header.tile_cols_log2 = min_log2_tile_cols;
@@ -535,6 +535,9 @@ pub const FrameParser = struct {
     fn parseFrameSize(self: *Self, header: *UncompressedHeader) !void {
         const width_minus_1: u16 = try self.readBitsU16();
         const height_minus_1: u16 = try self.readBitsU16();
+        if (width_minus_1 == std.math.maxInt(u16) or height_minus_1 == std.math.maxInt(u16)) {
+            return VideoError.InvalidHeader;
+        }
         header.width = width_minus_1 + 1;
         header.height = height_minus_1 + 1;
 
@@ -542,6 +545,9 @@ pub const FrameParser = struct {
         if (try self.readBit()) {
             const render_width_minus_1: u16 = try self.readBitsU16();
             const render_height_minus_1: u16 = try self.readBitsU16();
+            if (render_width_minus_1 == std.math.maxInt(u16) or render_height_minus_1 == std.math.maxInt(u16)) {
+                return VideoError.InvalidHeader;
+            }
             header.render_width = render_width_minus_1 + 1;
             header.render_height = render_height_minus_1 + 1;
         }

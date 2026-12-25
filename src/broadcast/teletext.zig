@@ -176,8 +176,9 @@ pub const TeletextDecoder = struct {
         const page_tens = HAMMING_8_4_DECODE[packet.data[1]];
 
         if (page_units < 0 or page_tens < 0) return error.HammingError;
+        if (page_units > 9 or page_tens > 9) return error.InvalidPageNumber;
 
-        const page_number: u8 = @intCast(page_tens * 10 + page_units);
+        const page_number: u8 = @as(u8, @intCast(page_tens)) * 10 + @as(u8, @intCast(page_units));
 
         // Decode subpage (Hamming 8/4)
         var subpage: u16 = 0;
@@ -339,7 +340,7 @@ pub const TeletextDecoder = struct {
 
         if (low < 0 or high < 0) return error.HammingError;
 
-        return @intCast((high << 4) | low);
+        return (@as(u8, @intCast(high)) << 4) | @as(u8, @intCast(low));
     }
 
     /// Decode odd parity byte

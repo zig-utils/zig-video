@@ -20,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.detectFormat(slice);
         _ = video.probe.probeMemory(a, slice) catch {};
 
-        // 2. Rotate through container, codec, subtitle, and streaming parsers
-        switch (i % 10) {
+        // 2. Rotate through container, codec, broadcast, subtitle, and streaming parsers
+        switch (i % 14) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -74,6 +74,8 @@ pub fn main(init: std.process.Init) !void {
                 var obu_it = video.Av1ObuIterator.init(slice);
                 while (obu_it.next() catch null) |_| {}
                 _ = video.parseSuperframeIndex(slice) catch {};
+                var vp9_p = video.Vp9FrameParser.init(slice);
+                _ = vp9_p.parseUncompressedHeader() catch {};
             },
             8 => {
                 var srt_p = video.SrtParser.init(a);
@@ -89,6 +91,52 @@ pub fn main(init: std.process.Init) !void {
                 defer hls_p.deinit();
                 hls_p.parse(slice) catch {};
                 _ = video.RtpPacket.parse(slice) catch {};
+            },
+            10 => {
+                _ = video.Mpeg2Parser.parseSequenceHeader(slice) catch {};
+                _ = video.Mpeg2Parser.parsePictureHeader(slice) catch {};
+                _ = video.Mpeg2Parser.parseGopHeader(slice) catch {};
+                _ = video.Vp8FrameParser.parseFrameHeader(slice) catch {};
+                _ = video.ProResParser.parseFrameHeader(slice) catch {};
+                _ = video.DnxParser.parseFrameHeader(slice) catch {};
+            },
+            11 => {
+                var scte_p = video.Scte35Parser.init(a);
+                if (scte_p.parse(slice)) |s| {
+                    var sec = s;
+                    scte_p.deinit(&sec);
+                } else |_| {}
+                _ = video.AfdParser.parseFromSeiUserData(slice) catch {};
+                _ = video.WssDecoder.decodeFromVbi(slice) catch {};
+                if (video.TeletextDecoder.init(a)) |d| {
+                    var dec = d;
+                    defer dec.deinit();
+                    if (dec.decodePacket(slice) catch null) |pkt| {
+                        dec.processPacket(pkt) catch {};
+                    }
+                } else |_| {}
+            },
+            12 => {
+                var pgs_dec = video.PgsDecoder.init(a);
+                defer pgs_dec.deinit();
+                if (pgs_dec.decodeEvent(slice)) |e| {
+                    var ev = e;
+                    ev.deinit(a);
+                } else |_| {}
+                _ = video.VobSubParser.parsePacket(slice) catch {};
+                var idx = video.VobSubIdx.init(a);
+                defer idx.deinit();
+                idx.parse(slice) catch {};
+            },
+            13 => {
+                _ = video.Mp3Parser.parseFrameHeader(slice) catch {};
+                _ = video.Mp3Parser.parseXingHeader(slice) catch {};
+                _ = video.Ac3Parser.parseSyncFrame(slice) catch {};
+                _ = video.Ac3Parser.parseEac3Frame(slice) catch {};
+                _ = video.DtsParser.parseCoreFrameHeader(slice) catch {};
+                var vp = video.VorbisParser.init(a);
+                _ = vp.parseIdentificationHeader(slice) catch {};
+                if (vp.parseCommentHeader(slice)) |cmt| a.free(cmt.comments) else |_| {}
             },
             else => unreachable,
         }

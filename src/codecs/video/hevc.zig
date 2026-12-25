@@ -150,10 +150,10 @@ pub const NalUnitHeader = struct {
         const byte1 = data[1];
 
         return Self{
-            .forbidden_zero_bit = @intCast((byte0 >> 7) & 0x01),
-            .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate((byte0 >> 1) & 0x3F)))),
-            .nuh_layer_id = @intCast(((byte0 & 0x01) << 5) | ((byte1 >> 3) & 0x1F)),
-            .nuh_temporal_id_plus1 = @intCast(byte1 & 0x07),
+            .forbidden_zero_bit = @truncate((byte0 >> 7) & 0x01),
+            .nal_unit_type = @fromBackingInt(@as(u6, @truncate((byte0 >> 1) & 0x3F))),
+            .nuh_layer_id = @truncate(((byte0 & 0x01) << 5) | ((byte1 >> 3) & 0x1F)),
+            .nuh_temporal_id_plus1 = @truncate(byte1 & 0x07),
         };
     }
 
