@@ -81,7 +81,7 @@ pub const Ac3FullDecoder = struct {
 
         // AC-3 has 6 audio blocks per frame
         for (0..6) |block| {
-            try self.decodeAudioBlock(&bit_reader, @intCast(block), @intFromEnum(frame.acmod), frame.lfeon);
+            try self.decodeAudioBlock(&bit_reader, @intCast(block), @backingInt(frame.acmod), frame.lfeon);
         }
 
         // Interleave output samples

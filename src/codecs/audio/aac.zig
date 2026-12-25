@@ -145,7 +145,7 @@ pub const AudioSpecificConfig = struct {
             0;
 
         var config = Self{
-            .audio_object_type = @enumFromInt(@as(u8, @intCast(aot))),
+            .audio_object_type = @fromBackingInt(@intCast(@as(u8, @intCast(aot)))),
             .sampling_frequency_index = sf_index,
             .sampling_frequency = sampling_frequency,
             .channel_configuration = channel_config,
@@ -160,7 +160,7 @@ pub const AudioSpecificConfig = struct {
         };
 
         // Check for SBR/PS extension
-        const audio_object_type: AudioObjectType = @enumFromInt(@as(u8, @intCast(aot)));
+        const audio_object_type: AudioObjectType = @fromBackingInt(@intCast(@as(u8, @intCast(aot))));
         if (audio_object_type == .sbr or audio_object_type == .ps) {
             config.sbr_present = true;
             if (audio_object_type == .ps) {
@@ -181,7 +181,7 @@ pub const AudioSpecificConfig = struct {
             if (base_aot == 31) {
                 base_aot = 32 + try reader.readBits(6);
             }
-            config.audio_object_type = @enumFromInt(@as(u8, @intCast(base_aot)));
+            config.audio_object_type = @fromBackingInt(@intCast(@as(u8, @intCast(base_aot))));
         }
 
         // Parse GASpecificConfig for AAC types
@@ -233,7 +233,7 @@ pub const AudioSpecificConfig = struct {
         var writer = bitstream.BitstreamWriter.init(allocator);
         errdefer writer.deinit();
 
-        const aot = @intFromEnum(self.audio_object_type);
+        const aot = @backingInt(self.audio_object_type);
         if (aot < 31) {
             try writer.writeBits(aot, 5);
         } else {
@@ -347,7 +347,7 @@ pub const AdtsHeader = struct {
     /// Get audio object type
     pub fn getAudioObjectType(self: *const Self) AudioObjectType {
         // profile is audio object type - 1
-        return @enumFromInt(@as(u8, self.profile + 1));
+        return @fromBackingInt(@intCast(@as(u8, self.profile + 1)));
     }
 
     /// Serialize to bytes

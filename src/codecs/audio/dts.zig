@@ -202,13 +202,13 @@ pub const DtsParser = struct {
         header.frame_size = @truncate(((@as(u16, data[5]) & 0x03) << 12) | (@as(u16, data[6]) << 4) | (data[7] >> 4));
 
         // Audio mode (6 bits)
-        header.audio_mode = @enumFromInt(@as(u4, @truncate((data[7] & 0x0F))));
+        header.audio_mode = @fromBackingInt(@intCast(@as(u4, @truncate((data[7] & 0x0F)))));
 
         // Sample rate (4 bits)
-        header.sample_rate = @enumFromInt(@as(u4, @truncate(data[8] >> 4)));
+        header.sample_rate = @fromBackingInt(@intCast(@as(u4, @truncate(data[8] >> 4))));
 
         // Bitrate (5 bits)
-        header.bitrate = @enumFromInt(@as(u5, @truncate(((data[8] & 0x0F) << 1) | (data[9] >> 7))));
+        header.bitrate = @fromBackingInt(@intCast(@as(u5, @truncate(((data[8] & 0x0F) << 1) | (data[9] >> 7)))));
 
         // Flags
         header.downmix = (data[9] & 0x40) != 0;

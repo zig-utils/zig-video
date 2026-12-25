@@ -65,7 +65,7 @@ pub const Ac3 = struct {
                 .{ 96, 96, 120, 120, 144, 144, 168, 168, 192, 192, 240, 240, 288, 288, 336, 336, 384, 384, 480, 480, 576, 576, 672, 672, 768, 768, 960, 960, 1152, 1152, 1344, 1344, 1536, 1536, 1728, 1728, 1920, 1920 },
             };
 
-            const rate_idx = @intFromEnum(self.fscod);
+            const rate_idx = @backingInt(self.fscod);
             if (rate_idx >= 3) return 0;
             if (self.frmsizecod >= 38) return 0;
 
@@ -126,7 +126,7 @@ pub const Ac3Parser = struct {
         frame.crc1 = (@as(u16, data[2]) << 8) | data[3];
 
         // Parse fscod and frmsizecod
-        frame.fscod = @enumFromInt(@as(u2, @truncate(data[4] >> 6)));
+        frame.fscod = @fromBackingInt(@intCast(@as(u2, @truncate(data[4] >> 6))));
         frame.frmsizecod = @truncate(data[4] & 0x3F);
 
         // bsid (bit stream identification)
@@ -138,22 +138,22 @@ pub const Ac3Parser = struct {
         }
 
         // bsmod (bit stream mode)
-        frame.bsmod = @enumFromInt(@as(u3, @truncate(data[5] & 0x07)));
+        frame.bsmod = @fromBackingInt(@intCast(@as(u3, @truncate(data[5] & 0x07))));
 
         // acmod (audio coding mode)
-        frame.acmod = @enumFromInt(@as(u3, @truncate(data[6] >> 5)));
+        frame.acmod = @fromBackingInt(@intCast(@as(u3, @truncate(data[6] >> 5))));
 
         // Additional flags depend on acmod
         var bit_offset: u8 = 5; // Starting bit position in data[6]
 
         // Center channel exists in modes 3, 5, 7
-        if (@intFromEnum(frame.acmod) & 0x01 != 0 and @intFromEnum(frame.acmod) != 1) {
+        if (@backingInt(frame.acmod) & 0x01 != 0 and @backingInt(frame.acmod) != 1) {
             // cmixlev (2 bits) - center mix level
             bit_offset -= 2;
         }
 
         // Surround channels exist in modes 4, 5, 6, 7
-        if (@intFromEnum(frame.acmod) & 0x04 != 0) {
+        if (@backingInt(frame.acmod) & 0x04 != 0) {
             // surmixlev (2 bits) - surround mix level
             bit_offset -= 2;
         }
@@ -210,7 +210,7 @@ pub const Ac3Parser = struct {
         }
 
         // acmod
-        frame.acmod = @enumFromInt(@as(u3, @truncate((data[4] >> 1) & 0x07)));
+        frame.acmod = @fromBackingInt(@intCast(@as(u3, @truncate((data[4] >> 1) & 0x07))));
 
         // LFE on
         frame.lfeon = (data[4] & 0x01) != 0;
@@ -238,7 +238,7 @@ pub const Ac3Parser = struct {
             const frmsizecod = @as(u6, @truncate(data[4] & 0x3F));
 
             const fsc = Ac3.FrameSizeCode{
-                .fscod = @enumFromInt(fscod),
+                .fscod = @fromBackingInt(@intCast(fscod)),
                 .frmsizecod = frmsizecod,
             };
 
@@ -271,7 +271,7 @@ pub const Ac3Parser = struct {
 
     pub fn getEac3SampleRate(frame: Ac3.Eac3Frame) u32 {
         if (frame.fscod != 3) {
-            const fscod: Ac3.SampleRate = @enumFromInt(frame.fscod);
+            const fscod: Ac3.SampleRate = @fromBackingInt(@intCast(frame.fscod));
             return fscod.toHz();
         } else {
             // Use fscod2 for reduced sample rates
