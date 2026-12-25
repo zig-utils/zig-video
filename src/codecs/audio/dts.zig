@@ -410,3 +410,7 @@ test "DTS core frame header parsing per ETSI TS 102 114" {
     try std.testing.expectEqual(@as(u8, 6), dec.channels);
     try std.testing.expectEqual(@as(u16, 1536), dec.bitrate);
 }
+
+test {
+    std.testing.refAllDecls(@import("dts_decoder.zig"));
+}

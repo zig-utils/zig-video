@@ -9,8 +9,8 @@ pub const DtsFullDecoder = struct {
     channels: u8,
 
     // Decoder state
-    subband_samples: [8][512]f32, // 8 channels, 512 subbands
-    pcm_samples: [8][512]f32,
+    subband_samples: [8][1024]f32, // 8 channels, 32 subbands * 32 samples
+    pcm_samples: [8][4096]f32,
     qmf_history: [8][512]f32,
 
     // Subband decoder state
@@ -60,15 +60,16 @@ pub const DtsFullDecoder = struct {
 
         self.sample_rate = dts.DtsParser.getSampleRate(header);
         self.channels = dts.DtsParser.getChannelCount(header);
+        if (self.channels == 0 or self.channels > 8) return error.InvalidChannelCount;
 
-        const samples_per_block = (header.pcm_sample_blocks + 1) * 32;
+        const num_blocks: usize = @as(usize, header.pcm_sample_blocks) + 1;
+        const samples_per_block: usize = num_blocks * 32;
+        if (samples_per_block > self.pcm_samples[0].len) return error.FrameTooLarge;
 
         // Create bitstream reader
         var bit_reader = BitstreamReader.init(data[10..]); // Skip header
 
         // Decode primary channels
-        const num_blocks = header.pcm_sample_blocks + 1;
-
         for (0..num_blocks) |block| {
             try self.decodeSubbandBlock(&bit_reader, @intCast(block));
         }
@@ -79,7 +80,7 @@ pub const DtsFullDecoder = struct {
         }
 
         // Interleave output
-        const total_samples = self.channels * samples_per_block;
+        const total_samples: usize = @as(usize, self.channels) * samples_per_block;
         var output = try self.allocator.alloc(f32, total_samples);
 
         var out_idx: usize = 0;
@@ -160,10 +161,11 @@ pub const DtsFullDecoder = struct {
 
             for (0..32) |sample_idx| {
                 if (bits > 0) {
-                    const quantized = try reader.readBits(bits);
+                    const bit_count: u5 = @intCast(@min(bits, 31));
+                    const quantized = try reader.readBits(bit_count);
 
                     // Dequantize
-                    const max_val = (@as(f32, 1.0) * std.math.pow(f32, 2.0, @as(f32, @floatFromInt(bits)))) / 2.0;
+                    const max_val = (@as(f32, 1.0) * std.math.pow(f32, 2.0, @as(f32, @floatFromInt(bit_count)))) / 2.0;
                     const dequantized = (@as(f32, @floatFromInt(quantized)) - max_val) / max_val;
 
                     // Apply scale factor
@@ -184,7 +186,7 @@ pub const DtsFullDecoder = struct {
 
         for (0..num_samples) |sample_idx| {
             // Shift history
-            var i = N - 1;
+            var i: usize = N - 1;
             while (i > 0) : (i -= 1) {
                 self.qmf_filter_history[channel][i] = self.qmf_filter_history[channel][i - 1];
             }
@@ -252,10 +254,11 @@ const BitstreamReader = struct {
 
         const bit = (self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1;
 
-        self.bit_pos += 1;
-        if (self.bit_pos == 8) {
+        if (self.bit_pos == 7) {
             self.bit_pos = 0;
             self.byte_pos += 1;
+        } else {
+            self.bit_pos += 1;
         }
 
         return bit == 1;
@@ -277,3 +280,23 @@ const BitstreamReader = struct {
         }
     }
 };
+
+test "DtsFullDecoder decodes core stereo DTS frame cleanly" {
+    // 1 block (NBLKS=0 -> 32 samples), stereo (AMODE=2), 48kHz (SFREQ=13), 768kbps, LFE=0
+    var buf: [256]u8 = @splat(0);
+    buf[0] = 0x7F;
+    buf[1] = 0xFE;
+    buf[2] = 0x80;
+    buf[3] = 0x01;
+    buf[4] = 0xFC; // FTYPE=1, SHORT=31, CPF=0, NBLKS MSB=0
+    buf[5] = 0x00; // NBLKS=0, FSIZE[13:12]=0
+    buf[6] = 0x0F; // FSIZE
+    buf[7] = 0xF0; // AMODE[5:2]=0
+    buf[8] = 0xB5; // AMODE[1:0]=2 (stereo), SFREQ=13 (48kHz), RATE[4:3]=1
+
+    var dec = DtsFullDecoder.init(std.testing.allocator);
+    defer dec.deinit();
+    const pcm = try dec.decodeFrame(&buf);
+    defer std.testing.allocator.free(pcm);
+    try std.testing.expectEqual(@as(usize, 2 * 32), pcm.len);
+}

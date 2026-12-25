@@ -403,3 +403,7 @@ test "AC-3 and E-AC-3 syncframe header parsing and channel layout" {
     const ef = try Ac3Parser.parseEac3Frame(&eac3_hdr);
     try std.testing.expectEqual(@as(u32, 48000), Ac3Parser.getEac3SampleRate(ef));
 }
+
+test {
+    std.testing.refAllDecls(@import("ac3_decoder.zig"));
+}

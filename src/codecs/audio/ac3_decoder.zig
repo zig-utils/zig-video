@@ -10,11 +10,11 @@ pub const Ac3FullDecoder = struct {
     frame_size: usize,
 
     // Decoder state
-    block_switch: [5]bool,
-    dither_flag: [5]bool,
-    dba_mode: [5]u2,
-    snr_offset: [5]u8,
-    fast_gain: [5]u8,
+    block_switch: [6]bool,
+    dither_flag: [6]bool,
+    dba_mode: [6]u2,
+    snr_offset: [6]u8,
+    fast_gain: [6]u8,
 
     // Channel coupling
     coupling_in_use: bool,
@@ -85,7 +85,7 @@ pub const Ac3FullDecoder = struct {
         }
 
         // Interleave output samples
-        const total_samples = self.channels * 256 * 6;
+        const total_samples: usize = @as(usize, self.channels) * 256 * 6;
         var output = try self.allocator.alloc(f32, total_samples);
 
         var out_idx: usize = 0;
@@ -192,7 +192,7 @@ pub const Ac3FullDecoder = struct {
         for (1..num_exp_groups) |grp| {
             const dexp = try reader.readBits(7);
             // Decode differential exponent (simplified)
-            const decoded_dexp: i8 = @intCast(@as(i8, @bitCast(@as(u8, @intCast(dexp)))) - 64);
+            const decoded_dexp: i16 = @as(i16, @intCast(dexp)) - 64;
             const prev_exp: i16 = self.exponents[channel][grp - 1];
             self.exponents[channel][grp] = @intCast(@max(0, @min(24, prev_exp + decoded_dexp)));
         }
@@ -320,10 +320,11 @@ const BitstreamReader = struct {
 
         const bit = (self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1;
 
-        self.bit_pos += 1;
-        if (self.bit_pos == 8) {
+        if (self.bit_pos == 7) {
             self.bit_pos = 0;
             self.byte_pos += 1;
+        } else {
+            self.bit_pos += 1;
         }
 
         return bit == 1;
@@ -352,3 +353,19 @@ const BitstreamReader = struct {
         }
     }
 };
+
+test "Ac3FullDecoder decodes stereo AC-3 frame cleanly" {
+    // Stereo (acmod=2, lfeon=0) 48kHz frame with zeroed payload (enough bits for 6 blocks * 2 ch * 252 * 12 bits)
+    var buf: [5000]u8 = @splat(0);
+    buf[0] = 0x0B;
+    buf[1] = 0x77;
+    buf[4] = 0x1C; // 48kHz, 384kbps
+    buf[5] = 0x40; // bsid=8, bsmod=0
+    buf[6] = 0x40; // acmod=2 (stereo), dsurmod=0, lfeon=0
+
+    var dec = Ac3FullDecoder.init(std.testing.allocator);
+    defer dec.deinit();
+    const pcm = try dec.decodeFrame(&buf);
+    defer std.testing.allocator.free(pcm);
+    try std.testing.expectEqual(@as(usize, 2 * 256 * 6), pcm.len);
+}
