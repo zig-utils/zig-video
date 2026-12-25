@@ -291,16 +291,17 @@ pub const FileTarget = struct {
     file: std.Io.File,
     io: std.Io,
     position: u64,
+    length: u64 = 0,
 
     const Self = @This();
 
     /// `io` must remain valid until `close` releases the file.
     pub fn create(io: std.Io, path: []const u8) !Self {
-        const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |open_error| return switch (open_error) {
+        const file = std.Io.Dir.cwd().createFile(io, path, .{ .read = true }) catch |open_error| return switch (open_error) {
             error.PermissionDenied, error.AccessDenied => VideoError.PermissionDenied,
             else => VideoError.WriteError,
         };
-        return Self{ .file = file, .io = io, .position = 0 };
+        return Self{ .file = file, .io = io, .position = 0, .length = 0 };
     }
 
     pub fn close(self: *Self) void {
@@ -322,6 +323,9 @@ pub const FileTarget = struct {
         const next_position = std.math.add(u64, self.position, @intCast(data.len)) catch return VideoError.WriteError;
         self.file.writePositionalAll(self.io, data, self.position) catch return VideoError.WriteError;
         self.position = next_position;
+        if (next_position > self.length) {
+            self.length = next_position;
+        }
     }
 
     fn seekImpl(ctx: *anyopaque, offset: i64, whence: SeekWhence) anyerror!u64 {
@@ -329,7 +333,7 @@ pub const FileTarget = struct {
         const base: u64 = switch (whence) {
             .start => 0,
             .current => self.position,
-            .end => (self.file.stat(self.io) catch return VideoError.SeekError).size,
+            .end => if (self.file.stat(self.io)) |st| @max(st.size, self.length) else |_| self.length,
         };
         const new_position = @as(i128, base) + @as(i128, offset);
         if (new_position < 0 or new_position > std.math.maxInt(u64)) return VideoError.SeekOutOfRange;
