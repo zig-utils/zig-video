@@ -54,6 +54,9 @@ pub const ScaleFilter = struct {
 
     /// Scale a video frame to the target dimensions
     pub fn apply(self: *const Self, input: *const VideoFrame) !VideoFrame {
+        if (self.width == 0 or self.height == 0 or input.width == 0 or input.height == 0) {
+            return VideoError.InvalidDimensions;
+        }
         if (input.width == self.width and input.height == self.height) {
             // No scaling needed, return a copy
             return try input.clone();
@@ -224,9 +227,12 @@ pub const ScaleFilter = struct {
         const chroma_height = getChromaHeight(input.format, self.height);
         const src_chroma_width = getChromaWidth(input.format, input.width);
         const src_chroma_height = getChromaHeight(input.format, input.height);
+        if (chroma_width == 0 or chroma_height == 0 or src_chroma_width == 0 or src_chroma_height == 0) return;
 
         const scale_x = @as(f32, @floatFromInt(src_chroma_width)) / @as(f32, @floatFromInt(chroma_width));
         const scale_y = @as(f32, @floatFromInt(src_chroma_height)) / @as(f32, @floatFromInt(chroma_height));
+        const max_src_x = src_chroma_width - 1;
+        const max_src_y = src_chroma_height - 1;
 
         for (1..3) |plane_idx| {
             if (input.getPlane(@intCast(plane_idx))) |src_plane| {
@@ -236,14 +242,14 @@ pub const ScaleFilter = struct {
 
                     for (0..chroma_height) |dst_y| {
                         const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
-                        const src_y0: usize = @intFromFloat(@floor(src_yf));
-                        const src_y1: usize = @min(src_y0 + 1, src_chroma_height - 1);
+                        const src_y0: usize = @min(@as(usize, @intFromFloat(@floor(src_yf))), max_src_y);
+                        const src_y1: usize = @min(src_y0 + 1, max_src_y);
                         const y_frac = src_yf - @floor(src_yf);
 
                         for (0..chroma_width) |dst_x| {
                             const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
-                            const src_x0: usize = @intFromFloat(@floor(src_xf));
-                            const src_x1: usize = @min(src_x0 + 1, src_chroma_width - 1);
+                            const src_x0: usize = @min(@as(usize, @intFromFloat(@floor(src_xf))), max_src_x);
+                            const src_x1: usize = @min(src_x0 + 1, max_src_x);
                             const x_frac = src_xf - @floor(src_xf);
 
                             const p00 = getPixel(src_plane, src_x0, src_y0, src_stride, 1, 0);

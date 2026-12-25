@@ -174,6 +174,7 @@ export fn zig_video_rgba_to_yuv420p_v1(
 
     const w: usize = width;
     const h: usize = height;
+    _ = std.math.mul(usize, std.math.mul(usize, w, h) catch return .invalid_argument, 4) catch return .invalid_argument;
     const uv_w = (w + 1) / 2;
 
     for (0..h) |row| {
@@ -237,7 +238,7 @@ export fn zig_video_encode_mjpeg_v1(
     const byte_len = std.math.mul(usize, std.math.mul(usize, width, height) catch return .invalid_argument, 3) catch return .invalid_argument;
 
     const enc = video.MjpegEncoder.init(capiAllocator(), .{
-        .quality = if (quality == 0) 85 else quality,
+        .quality = if (quality == 0) 85 else @min(quality, 100),
         .chroma_subsampling = .yuv420,
     });
     const encoded = enc.encodeRgb24(src[0..byte_len], @intCast(width), @intCast(height)) catch |e| return mapError(e);

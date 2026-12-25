@@ -64,8 +64,23 @@ pub fn main(init: std.process.Init) !void {
             6 => {
                 var nal_it = video.H264NalIterator.init(slice);
                 while (nal_it.next()) |_| {}
+                _ = video.H264Sps.parse(slice) catch {};
+                _ = video.H264Pps.parse(slice) catch {};
+                if (video.AvcDecoderConfigRecord.parse(a, slice)) |cfg| {
+                    var c = cfg;
+                    defer c.deinit();
+                    _ = c.getSps() catch {};
+                    _ = c.getPps() catch {};
+                } else |_| {}
                 var hevc_it = video.HevcNalIterator.init(slice);
                 while (hevc_it.next()) |_| {}
+                _ = video.HevcVps.parse(slice) catch {};
+                _ = video.HevcSps.parse(slice) catch {};
+                _ = video.HevcPps.parse(slice) catch {};
+                if (video.HvccRecord.parse(a, slice)) |cfg| {
+                    var c = cfg;
+                    c.deinit();
+                } else |_| {}
                 _ = video.MjpegParser.parseFrameInfo(slice) catch {};
                 var mjpeg_dec = video.MjpegDecoder.init(a);
                 if (mjpeg_dec.decodeFrame(slice)) |px| a.free(px) else |_| {}
@@ -73,6 +88,8 @@ pub fn main(init: std.process.Init) !void {
             7 => {
                 var obu_it = video.Av1ObuIterator.init(slice);
                 while (obu_it.next() catch null) |_| {}
+                _ = video.av1.Av1CRecord.parse(slice) catch {};
+                _ = video.vp9.VpcCRecord.parse(slice) catch {};
                 _ = video.parseSuperframeIndex(slice) catch {};
                 var vp9_p = video.Vp9FrameParser.init(slice);
                 _ = vp9_p.parseUncompressedHeader() catch {};

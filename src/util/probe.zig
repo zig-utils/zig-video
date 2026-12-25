@@ -149,7 +149,8 @@ fn probeMp4(allocator: std.mem.Allocator, data: []const u8, info: *ProbeInfo) !v
     try reader.parse();
 
     if (reader.timescale > 0 and reader.duration > 0) {
-        info.duration_us = (reader.duration * 1_000_000) / reader.timescale;
+        const dur_us: u128 = (@as(u128, reader.duration) * 1_000_000) / reader.timescale;
+        info.duration_us = @intCast(@min(dur_us, std.math.maxInt(u64)));
     }
 
     for (reader.tracks.items) |track| {
@@ -188,8 +189,13 @@ fn probeWebm(allocator: std.mem.Allocator, data: []const u8, info: *ProbeInfo) !
     defer reader.deinit();
 
     if (reader.getDuration()) |dur_s| {
-        if (dur_s > 0.0 and std.math.isFinite(dur_s)) {
-            info.duration_us = @intFromFloat(dur_s * 1_000_000.0);
+        const dur_us_f = dur_s * 1_000_000.0;
+        if (dur_us_f > 0.0 and std.math.isFinite(dur_us_f)) {
+            if (dur_us_f >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) {
+                info.duration_us = std.math.maxInt(u64);
+            } else {
+                info.duration_us = @intFromFloat(dur_us_f);
+            }
         }
     }
 
@@ -209,7 +215,11 @@ fn probeWebm(allocator: std.mem.Allocator, data: []const u8, info: *ProbeInfo) !
                 info.audio_tracks += 1;
                 if (info.sample_rate == 0) {
                     if (track.audio) |a| {
-                        info.sample_rate = @intFromFloat(a.sampling_frequency);
+                        if (std.math.isFinite(a.sampling_frequency) and a.sampling_frequency > 0.0 and
+                            a.sampling_frequency <= @as(f64, @floatFromInt(std.math.maxInt(u32))))
+                        {
+                            info.sample_rate = @intFromFloat(a.sampling_frequency);
+                        }
                         info.audio_channels = a.channels;
                     }
                     info.audio_codec = mapWebmAudioCodec(track.codec_id);
@@ -357,7 +367,8 @@ fn probeWav(allocator: std.mem.Allocator, data: []const u8, info: *ProbeInfo) !v
     };
     const total = reader.header.getTotalSamples();
     if (reader.header.sample_rate > 0) {
-        info.duration_us = (total * 1_000_000) / reader.header.sample_rate;
+        const dur_us: u128 = (@as(u128, total) * 1_000_000) / reader.header.sample_rate;
+        info.duration_us = @intCast(@min(dur_us, std.math.maxInt(u64)));
     }
 }
 
@@ -365,8 +376,8 @@ fn probeAvi(allocator: std.mem.Allocator, data: []const u8, info: *ProbeInfo) !v
     var reader = try avi.AviReader.init(allocator, data);
     defer reader.deinit();
 
-    info.video_tracks = @intCast(reader.video_streams.items.len);
-    info.audio_tracks = @intCast(reader.audio_streams.items.len);
+    info.video_tracks = @intCast(@min(reader.video_streams.items.len, std.math.maxInt(u16)));
+    info.audio_tracks = @intCast(@min(reader.audio_streams.items.len, std.math.maxInt(u16)));
 
     if (reader.main_header) |mh| {
         info.width = mh.width;
