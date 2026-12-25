@@ -350,6 +350,9 @@ pub const VpsParser = struct {
 
         var eg = ExpGolomb.init(clean_data);
         var vps: HevcAnalysis.Vps = undefined;
+        vps.max_dec_pic_buffering = @splat(0);
+        vps.max_num_reorder_pics = @splat(0);
+        vps.max_latency_increase = @splat(0);
 
         vps.vps_id = @truncate(try eg.readBits(4));
         vps.base_layer_internal_flag = (try eg.readBit()) == 1;
@@ -386,7 +389,7 @@ pub const VpsParser = struct {
         return vps;
     }
 
-    fn parseProfileTierLevel(self: *VpsParser, eg: *ExpGolomb, max_sub_layers_minus1: u3) !HevcAnalysis.ProfileTierLevel {
+    fn parseProfileTierLevel(self: *const VpsParser, eg: *ExpGolomb, max_sub_layers_minus1: u3) !HevcAnalysis.ProfileTierLevel {
         _ = self;
         var ptl: HevcAnalysis.ProfileTierLevel = undefined;
 
@@ -433,6 +436,9 @@ pub const SpsParser = struct {
 
         var eg = ExpGolomb.init(clean_data);
         var sps: HevcAnalysis.Sps = undefined;
+        sps.max_dec_pic_buffering = @splat(0);
+        sps.max_num_reorder_pics = @splat(0);
+        sps.max_latency_increase = @splat(0);
 
         sps.vps_id = @truncate(try eg.readBits(4));
         sps.max_sub_layers_minus1 = @truncate(try eg.readBits(3));
@@ -683,3 +689,29 @@ pub const PpsParser = struct {
         return pps;
     }
 };
+
+test "HEVC NAL header, VPS, SPS, and PPS analysis" {
+    const hdr = try HevcAnalysis.NalHeader.parse(&.{ 0x26, 0x01 });
+    try std.testing.expectEqual(HevcAnalysis.NalUnitType.idr_w_radl, hdr.nal_unit_type);
+    try std.testing.expect(hdr.isSlice());
+    try std.testing.expect(hdr.isIrap());
+
+    // Real HEVC VPS NAL (profile=Main(1), level=93 (3.1), max_sub_layers=0)
+    const vps_nal = [_]u8{
+        0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x5D, 0x95, 0x98, 0x09,
+    };
+    var vps_parser = VpsParser.init(std.testing.allocator);
+    const vps = try vps_parser.parse(&vps_nal);
+    try std.testing.expectEqual(@as(u4, 0), vps.vps_id);
+    try std.testing.expectEqual(HevcAnalysis.ProfileIdc.main, vps.profile_tier_level.general_profile_idc);
+    try std.testing.expectEqual(@as(u8, 93), vps.profile_tier_level.general_level_idc);
+
+    // Minimal HEVC PPS NAL (pps_id=0, sps_id=0)
+    const pps_nal = [_]u8{ 0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40 };
+    var pps_parser = PpsParser.init(std.testing.allocator);
+    const pps = try pps_parser.parse(&pps_nal);
+    try std.testing.expectEqual(@as(u6, 0), pps.pps_id);
+    try std.testing.expectEqual(@as(u4, 0), pps.sps_id);
+}

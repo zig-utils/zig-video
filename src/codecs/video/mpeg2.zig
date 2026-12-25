@@ -22,7 +22,7 @@ pub const Mpeg2 = struct {
         spatially_scalable = 2,
         high = 1,
         multi_view = 0,
-        @"422" = 0, // Overlaps with multi_view in different level
+        @"422" = 6,
     };
 
     /// MPEG-2 level
@@ -178,6 +178,7 @@ pub const Mpeg2Parser = struct {
 
         // Motion vector fields (for P and B frames)
         if (header.picture_type == .p_frame or header.picture_type == .b_frame) {
+            if (data.len < 9) return error.InsufficientData;
             header.full_pel_forward_vector = (data[7] & 0x04) != 0;
             header.forward_f_code = @truncate(((data[7] & 0x03) << 1) | (data[8] >> 7));
         } else {
@@ -213,7 +214,7 @@ pub const Mpeg2Parser = struct {
         header.closed_gop = (data[7] & 0x40) != 0;
 
         // Broken link flag
-        header.broken_gop = (data[7] & 0x20) != 0;
+        header.broken_link = (data[7] & 0x20) != 0;
 
         return header;
     }
@@ -253,3 +254,45 @@ pub const Mpeg2Parser = struct {
         };
     }
 };
+
+test "MPEG-2 sequence, picture, and GOP header parsing" {
+    // Sequence header: 1920x1080 (0x780 x 0x438), 16:9 (3), 29.97fps (4), bitrate=10000, vbv=112
+    const seq = [_]u8{
+        0x00, 0x00, 0x01, 0xB3,
+        0x78, 0x04, 0x38, // width=1920, height=1080
+        0x34, // aspect_ratio=3 (16:9), frame_rate=4 (29.97)
+        0x09, 0xC4, 0x23, 0x84, // bitrate=10000, marker=1, vbv=112, constrained=1
+    };
+    const sh = try Mpeg2Parser.parseSequenceHeader(&seq);
+    try std.testing.expectEqual(@as(u16, 1920), sh.width);
+    try std.testing.expectEqual(@as(u16, 1080), sh.height);
+    try std.testing.expectEqual(Mpeg2.AspectRatio.ratio_16_9, sh.aspect_ratio);
+    try std.testing.expectEqual(Mpeg2.FrameRate.@"29.97", sh.frame_rate);
+    try std.testing.expect(sh.constrained_parameters);
+    try std.testing.expectApproxEqAbs(@as(f32, 29.97), Mpeg2Parser.getFrameRateValue(sh.frame_rate), 0.01);
+
+    // Picture header: I-frame (8 bytes OK)
+    const pic_i = [_]u8{ 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0xFF, 0xF8 };
+    const ph_i = try Mpeg2Parser.parsePictureHeader(&pic_i);
+    try std.testing.expectEqual(Mpeg2.PictureType.i_frame, ph_i.picture_type);
+    try std.testing.expectEqualStrings("I", Mpeg2Parser.getFrameType(ph_i.picture_type));
+
+    // Picture header: B-frame needs >= 9 bytes
+    const pic_b_short = [_]u8{ 0x00, 0x00, 0x01, 0x00, 0x00, 0x18, 0xFF, 0xF8 };
+    try std.testing.expectError(error.InsufficientData, Mpeg2Parser.parsePictureHeader(&pic_b_short));
+    const pic_b = [_]u8{ 0x00, 0x00, 0x01, 0x00, 0x00, 0x18, 0xFF, 0xFE, 0xF8 };
+    const ph_b = try Mpeg2Parser.parsePictureHeader(&pic_b);
+    try std.testing.expectEqual(Mpeg2.PictureType.b_frame, ph_b.picture_type);
+    try std.testing.expect(ph_b.full_pel_forward_vector);
+    try std.testing.expect(ph_b.full_pel_backward_vector);
+
+    // GOP header with closed_gop and broken_link
+    const gop = [_]u8{ 0x00, 0x00, 0x01, 0xB8, 0x00, 0x08, 0x00, 0x60 };
+    const gh = try Mpeg2Parser.parseGopHeader(&gop);
+    try std.testing.expect(gh.closed_gop);
+    try std.testing.expect(gh.broken_link);
+
+    const found = Mpeg2Parser.findStartCode(&gop, 0);
+    try std.testing.expect(found != null);
+    try std.testing.expectEqual(@as(u32, 0x000001B8), found.?.code);
+}

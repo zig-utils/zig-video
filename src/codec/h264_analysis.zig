@@ -134,7 +134,7 @@ pub const H264Analysis = struct {
         pub fn getWidth(self: *const Sps) u32 {
             const width = (self.pic_width_in_mbs_minus1 + 1) * 16;
             if (self.frame_cropping_flag) {
-                const crop_unit_x = if (self.chroma_format_idc == .monochrome) 1 else 2;
+                const crop_unit_x: u32 = if (self.chroma_format_idc == .monochrome or self.chroma_format_idc == .yuv444) 1 else 2;
                 return width - (self.frame_crop_left_offset + self.frame_crop_right_offset) * crop_unit_x;
             }
             return width;
@@ -145,8 +145,8 @@ pub const H264Analysis = struct {
             const height_in_mbs = self.pic_height_in_map_units_minus1 + 1;
             const height = height_in_mbs * 16 * (if (self.frame_mbs_only_flag) @as(u32, 1) else 2);
             if (self.frame_cropping_flag) {
-                const crop_unit_y = if (self.chroma_format_idc == .monochrome) 1 else 2;
-                const crop_unit_y_mult = if (self.frame_mbs_only_flag) @as(u32, 1) else 2;
+                const crop_unit_y: u32 = if (self.chroma_format_idc == .yuv420) 2 else 1;
+                const crop_unit_y_mult: u32 = if (self.frame_mbs_only_flag) 1 else 2;
                 return height - (self.frame_crop_top_offset + self.frame_crop_bottom_offset) * crop_unit_y * crop_unit_y_mult;
             }
             return height;
@@ -350,10 +350,11 @@ pub const ExpGolomb = struct {
 
         const bit: u1 = @truncate((self.data[self.byte_offset] >> (7 - self.bit_offset)) & 1);
 
-        self.bit_offset += 1;
-        if (self.bit_offset == 8) {
+        if (self.bit_offset == 7) {
             self.bit_offset = 0;
             self.byte_offset += 1;
+        } else {
+            self.bit_offset += 1;
         }
 
         return bit;
@@ -388,7 +389,7 @@ pub const ExpGolomb = struct {
     pub fn readSe(self: *ExpGolomb) !i32 {
         const code = try self.readUe();
         const sign: i32 = if (code & 1 == 1) 1 else -1;
-        return sign * @as(i32, @intCast((code + 1) >> 1));
+        return sign * @as(i32, @intCast((@as(u64, code) + 1) >> 1));
     }
 
     /// Skip emulation prevention bytes
@@ -627,7 +628,7 @@ pub const SpsParser = struct {
         while (i < size) : (i += 1) {
             if (next_scale != 0) {
                 const delta_scale = try eg.readSe();
-                next_scale = (last_scale + delta_scale + 256) % 256;
+                next_scale = @mod(last_scale + delta_scale + 256, 256);
             }
             last_scale = if (next_scale == 0) last_scale else next_scale;
         }
@@ -680,11 +681,13 @@ pub const PpsParser = struct {
         pps.pic_scaling_matrix_present_flag = false;
         pps.second_chroma_qp_index_offset = pps.chroma_qp_index_offset;
 
-        // Try to read more data
+        // Try to read more RBSP data (if non-trailing bits remain)
+        const saved_byte = eg.byte_offset;
+        const saved_bit = eg.bit_offset;
         const has_more = eg.readBit() catch return pps;
-        if (has_more == 1) {
-            eg.byte_offset -= 1; // Rewind
-            eg.bit_offset = if (eg.bit_offset == 0) 7 else eg.bit_offset - 1;
+        if (has_more == 1 and (eg.byte_offset < eg.data.len)) {
+            eg.byte_offset = saved_byte;
+            eg.bit_offset = saved_bit;
 
             pps.transform_8x8_mode_flag = (try eg.readBit()) == 1;
             pps.pic_scaling_matrix_present_flag = (try eg.readBit()) == 1;
@@ -693,7 +696,7 @@ pub const PpsParser = struct {
                 // Skip scaling matrices
             }
 
-            pps.second_chroma_qp_index_offset = try eg.readSe();
+            pps.second_chroma_qp_index_offset = eg.readSe() catch pps.chroma_qp_index_offset;
         }
 
         return pps;
@@ -767,3 +770,43 @@ pub const SliceHeaderParser = struct {
         return header;
     }
 };
+
+test "H.264 ExpGolomb, SPS, PPS, and SliceHeader analysis" {
+    // Verify ExpGolomb crosses byte boundaries cleanly (regression for u3 bit_offset overflow)
+    const eg_bytes = [_]u8{ 0xAA, 0x55 };
+    var eg = ExpGolomb.init(&eg_bytes);
+    try std.testing.expectEqual(@as(u32, 0xAA55), try eg.readBits(16));
+
+    // Real Baseline 640x360 H.264 SPS NAL (profile=66, constraint=0xC0, level=30, 40x23 MBs with bottom crop=4)
+    const sps_nal = [_]u8{
+        0x67, // NAL header (SPS)
+        0x42, 0xC0, 0x1E, // Baseline, level 3.0
+        0xDA, 0x02, 0x80,
+        0xBF, 0xE5, 0xC0,
+        0x44, 0x00, 0x00,
+        0x03, 0x00, 0x04,
+        0x00, 0x00, 0x03,
+        0x00, 0xF0, 0x3C,
+        0x60, 0xC9, 0x20,
+    };
+    var sps_parser = SpsParser.init(std.testing.allocator);
+    const sps = try sps_parser.parse(&sps_nal);
+    try std.testing.expectEqual(H264Analysis.ProfileIdc.baseline, sps.profile_idc);
+    try std.testing.expectEqual(@as(u32, 640), sps.getWidth());
+    try std.testing.expectEqual(@as(u32, 360), sps.getHeight());
+    try std.testing.expect(sps.frame_mbs_only_flag);
+
+    // Baseline PPS NAL (pps_id=0, sps_id=0, CAVLC)
+    const pps_nal = [_]u8{ 0x68, 0xCE, 0x3C, 0x80 };
+    var pps_parser = PpsParser.init(std.testing.allocator);
+    const pps = try pps_parser.parse(&pps_nal);
+    try std.testing.expectEqual(@as(u32, 0), pps.pps_id);
+    try std.testing.expectEqual(@as(u32, 0), pps.sps_id);
+
+    // IDR slice header: first_mb=0 (1), slice_type=2 (011), pps_id=0 (1), frame_num=0 (0000), idr_pic_id=0 (1), poc_lsb=0
+    const idr_nal = [_]u8{ 0x65, 0xB8, 0x40, 0x00 };
+    var slice_parser = SliceHeaderParser.init(std.testing.allocator);
+    const sh = try slice_parser.parse(&idr_nal, &sps, &pps);
+    try std.testing.expect(sh.isI());
+    try std.testing.expectEqual(@as(u32, 0), sh.first_mb_in_slice);
+}

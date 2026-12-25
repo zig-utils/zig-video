@@ -32,12 +32,12 @@ pub const Vp8 = struct {
 /// VP8 frame parser
 pub const Vp8FrameParser = struct {
     pub fn parseFrameHeader(data: []const u8) !Vp8.FrameHeader {
-        if (data.len < 10) return error.InsufficientData;
+        if (data.len < 3) return error.InsufficientData;
 
         var header: Vp8.FrameHeader = undefined;
 
         // First 3 bytes contain frame tag
-        const frame_tag = data[0] | (@as(u32, data[1]) << 8) | (@as(u32, data[2]) << 16);
+        const frame_tag = @as(u32, data[0]) | (@as(u32, data[1]) << 8) | (@as(u32, data[2]) << 16);
 
         header.frame_type = @fromBackingInt(@intCast(@as(u1, @truncate(frame_tag & 0x01))));
         header.version = @truncate((frame_tag >> 1) & 0x07);
@@ -83,3 +83,34 @@ pub const Vp8DecoderConfig = struct {
     height: u16,
     threads: u8,
 };
+
+test "VP8 keyframe and interframe header parsing" {
+    // Keyframe: frame_type=0, version=0, show_frame=1, first_part_size=512
+    // tag = (512 << 5) | (1 << 4) = 0x4010
+    const kf = [_]u8{
+        0x10, 0x40, 0x00, // frame tag
+        0x9D, 0x01, 0x2A, // VP8 start code
+        0x80, 0x02, // width = 640, h_scale = 0
+        0x68, 0x01, // height = 360, v_scale = 0
+    };
+    try std.testing.expect(Vp8FrameParser.isKeyframe(&kf));
+    const kh = try Vp8FrameParser.parseFrameHeader(&kf);
+    try std.testing.expectEqual(Vp8.FrameType.keyframe, kh.frame_type);
+    try std.testing.expect(kh.show_frame);
+    try std.testing.expectEqual(@as(u19, 512), kh.first_partition_size);
+    try std.testing.expectEqual(@as(u16, 640), kh.width);
+    try std.testing.expectEqual(@as(u16, 360), kh.height);
+
+    // 3-byte interframe header must succeed without requiring 10 bytes
+    const inter = [_]u8{ 0x11, 0x02, 0x00 };
+    try std.testing.expect(!Vp8FrameParser.isKeyframe(&inter));
+    const ih = try Vp8FrameParser.parseFrameHeader(&inter);
+    try std.testing.expectEqual(Vp8.FrameType.interframe, ih.frame_type);
+    try std.testing.expect(ih.show_frame);
+    try std.testing.expectEqual(@as(u16, 0), ih.width);
+
+    // Keyframe with bad start code fails cleanly
+    var bad_kf = kf;
+    bad_kf[3] = 0x00;
+    try std.testing.expectError(error.InvalidStartCode, Vp8FrameParser.parseFrameHeader(&bad_kf));
+}
