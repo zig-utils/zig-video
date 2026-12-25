@@ -1,0 +1,28 @@
+# zig-video
+
+High-performance, zero-dependency pure-Zig video codec, container, filter, color, subtitle, and streaming library with a versioned C99 ABI (`libzig-video`) and zero-copy Bun FFI binding.
+
+## Highlights
+
+- **Pure-Zig Containers & Probing**: MP4/MOV (reader, streaming writer, muxer), WebM/Matroska (EBML reader and muxer), FLV (demuxer and muxer), MPEG-TS (reader and muxer), Ogg, WAV, AVI, GIF (LZW decoder and quantized encoder), MXF, plus deep container probing.
+- **Pure-Zig Video & Audio Codecs**: H.264/AVC, H.265/HEVC, VP8, VP9, AV1, VVC, MPEG-2, ProRes/DNxHD, Baseline MJPEG (real DCT/IDCT + Huffman encoder and decoder), plus PCM, AAC, Opus, FLAC, MP3, Vorbis, AC-3, and DTS parsers and helpers.
+- **Filters, Color, Subtitles & Streaming**: YUV/RGB pixel format conversion, scaling (nearest, bilinear, bicubic, Lanczos), cropping, transforms, color adjustments, 1D/3D LUTs, HDR10/HDR10+/HLG/Dolby Vision metadata, deinterlacing, denoising, thumbnails, stabilization, SRT/WebVTT/ASS/TTML/CEA-608/CEA-708/PGS/VobSub, SMPTE timecode, NLE timeline (EDL/FCPXML), and HLS/DASH/RTMP/RTP packetization.
+- **Every Language Surface**: Native Zig module (`video`), versioned C99 ABI (`include/zig_video.h`), Bun FFI (`ts/index.ts`), CLI (`zig-video`), and 7-platform Pantry releases.
+
+## Requirements
+
+- Zig `0.17.1`. `pantry install` provides it from `deps.yaml`.
+- Bun 1.3.14 or newer, for the TypeScript/FFI binding and its tests.
+
+## Testing
+
+```sh
+zig build test --summary all
+zig build lib -Doptimize=fast
+bun test ts
+bun scripts/check-pin.ts
+```
+
+## License
+
+MIT
