@@ -80,6 +80,7 @@ pub const Mp4Muxer = struct {
     // State
     mdat_start: usize = 0,
     mdat_size: u64 = 0,
+    last_track_id: ?u32 = null,
 
     const Self = @This();
 
@@ -87,6 +88,7 @@ pub const Mp4Muxer = struct {
         config: TrackConfig,
         samples: std.ArrayList(SampleInfo),
         chunk_offsets: std.ArrayList(u64),
+        chunk_sample_counts: std.ArrayList(u32),
         current_chunk_samples: u32,
         current_chunk_offset: u64,
         duration: u64,
@@ -113,6 +115,7 @@ pub const Mp4Muxer = struct {
         for (self.tracks.items) |*track| {
             track.samples.deinit(self.allocator);
             track.chunk_offsets.deinit(self.allocator);
+            track.chunk_sample_counts.deinit(self.allocator);
         }
         self.tracks.deinit(self.allocator);
         self.compatible_brands.deinit(self.allocator);
@@ -126,6 +129,7 @@ pub const Mp4Muxer = struct {
             .config = .{ .video = config },
             .samples = .empty,
             .chunk_offsets = .empty,
+            .chunk_sample_counts = .empty,
             .current_chunk_samples = 0,
             .current_chunk_offset = 0,
             .duration = 0,
@@ -142,6 +146,7 @@ pub const Mp4Muxer = struct {
             .config = .{ .audio = config },
             .samples = .empty,
             .chunk_offsets = .empty,
+            .chunk_sample_counts = .empty,
             .current_chunk_samples = 0,
             .current_chunk_offset = 0,
             .duration = 0,
@@ -156,15 +161,29 @@ pub const Mp4Muxer = struct {
             return VideoError.InvalidStreamIndex;
         }
 
+        // If switching between interleaved tracks, close the previous track's open chunk
+        if (self.last_track_id) |prev_id| {
+            if (prev_id != track_id) {
+                var prev_track = &self.tracks.items[prev_id - 1];
+                if (prev_track.current_chunk_samples > 0) {
+                    try prev_track.chunk_offsets.append(self.allocator, prev_track.current_chunk_offset);
+                    try prev_track.chunk_sample_counts.append(self.allocator, prev_track.current_chunk_samples);
+                    prev_track.current_chunk_samples = 0;
+                }
+            }
+        }
+        self.last_track_id = track_id;
+
         var track = &self.tracks.items[track_id - 1];
 
-        // Start new chunk if needed (every 10 samples or on keyframe)
+        // Start new chunk if needed (first sample, keyframe boundary, or every 10 samples)
         if (track.current_chunk_samples == 0 or
             (sample.is_keyframe and track.current_chunk_samples > 0) or
             track.current_chunk_samples >= 10)
         {
             if (track.current_chunk_samples > 0) {
                 try track.chunk_offsets.append(self.allocator, track.current_chunk_offset);
+                try track.chunk_sample_counts.append(self.allocator, track.current_chunk_samples);
             }
             track.current_chunk_offset = self.mdat_start + 8 + self.mdat_size;
             track.current_chunk_samples = 0;
@@ -221,6 +240,7 @@ pub const Mp4Muxer = struct {
         for (self.tracks.items) |*track| {
             if (track.current_chunk_samples > 0) {
                 try track.chunk_offsets.append(self.allocator, track.current_chunk_offset);
+                try track.chunk_sample_counts.append(self.allocator, track.current_chunk_samples);
                 track.current_chunk_samples = 0;
             }
         }
@@ -824,23 +844,35 @@ pub const Mp4Muxer = struct {
     }
 
     fn writeStsc(self: *Self, output: *std.ArrayList(u8), track: *TrackData) !void {
-        // For simplicity, write one entry covering all chunks
-        // In a more sophisticated muxer, we'd group chunks with same sample count
-        const size: u32 = 28;
+        const StscRun = struct {
+            first_chunk: u32,
+            samples_per_chunk: u32,
+        };
+        var entries: std.ArrayList(StscRun) = .empty;
+        defer entries.deinit(self.allocator);
+
+        var prev_count: ?u32 = null;
+        for (track.chunk_sample_counts.items, 0..) |count, i| {
+            if (prev_count == null or prev_count.? != count) {
+                try entries.append(self.allocator, .{
+                    .first_chunk = @intCast(i + 1), // 1-indexed per ISO 14496-12
+                    .samples_per_chunk = count,
+                });
+                prev_count = count;
+            }
+        }
+
+        const size: u32 = @intCast(16 + entries.items.len * 12);
         try writeU32Be(output, self.allocator, size);
         try output.appendSlice(self.allocator, "stsc");
         try writeU32Be(output, self.allocator, 0); // Version and flags
-        try writeU32Be(output, self.allocator, 1); // Entry count
+        try writeU32Be(output, self.allocator, @intCast(entries.items.len));
 
-        // First chunk, samples per chunk, sample description index
-        const samples_per_chunk = if (track.chunk_offsets.items.len > 0)
-            @divTrunc(track.samples.items.len, track.chunk_offsets.items.len)
-        else
-            track.samples.items.len;
-
-        try writeU32Be(output, self.allocator, 1);
-        try writeU32Be(output, self.allocator, @intCast(samples_per_chunk));
-        try writeU32Be(output, self.allocator, 1);
+        for (entries.items) |entry| {
+            try writeU32Be(output, self.allocator, entry.first_chunk);
+            try writeU32Be(output, self.allocator, entry.samples_per_chunk);
+            try writeU32Be(output, self.allocator, 1); // Sample description index
+        }
     }
 
     fn writeStsz(self: *Self, output: *std.ArrayList(u8), track: *TrackData) !void {
@@ -1332,6 +1364,7 @@ pub const FragmentedMp4Muxer = struct {
             .config = track,
             .samples = .empty,
             .chunk_offsets = .empty,
+            .chunk_sample_counts = .empty,
             .current_chunk_samples = 0,
             .current_chunk_offset = 0,
             .duration = 0,
@@ -1539,4 +1572,80 @@ test "FastStartMp4Muxer writes moov before mdat" {
     const moov_offset = std.mem.indexOf(u8, output, "moov") orelse return error.MissingMoov;
     const mdat_offset = std.mem.indexOf(u8, output, "mdat") orelse return error.MissingMdat;
     try std.testing.expect(moov_offset < mdat_offset);
+}
+
+test "Mp4Muxer and FastStartMp4Muxer interleaved video+audio round-trip with Mp4Reader" {
+    const source_mod = @import("../io/source.zig");
+    const v0 = "VIDEO_KEYFRAME_0";
+    const v1 = "VIDEO_PFRAME_1_LONGER";
+    const v2 = "VIDEO_KEYFRAME_2";
+    const v3 = "VIDEO_PFRAME_3";
+    const a0 = "AAC_PKT_0";
+    const a1 = "AAC_PKT_1_EXTRA";
+    const a2 = "AAC_PKT_2";
+
+    inline for (.{ false, true }) |fast_start| {
+        const output = blk: {
+            if (fast_start) {
+                var muxer = FastStartMp4Muxer.init(std.testing.allocator);
+                defer muxer.deinit();
+                const vt = try muxer.addVideoTrack(.{ .width = 1280, .height = 720, .codec = .h264, .timescale = 90000 });
+                const at = try muxer.addAudioTrack(.{ .sample_rate = 48000, .channels = 2, .codec = .aac });
+
+                try muxer.writeSample(vt, .{ .data = v0, .duration = 3000, .pts = 0, .dts = 0, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v1, .duration = 3000, .pts = 3000, .dts = 3000, .is_keyframe = false, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a0, .duration = 1024, .pts = 0, .dts = 0, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a1, .duration = 1024, .pts = 1024, .dts = 1024, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v2, .duration = 3000, .pts = 6000, .dts = 6000, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a2, .duration = 1024, .pts = 2048, .dts = 2048, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v3, .duration = 3000, .pts = 9000, .dts = 9000, .is_keyframe = false, .composition_offset = 0 });
+                break :blk try muxer.finalize();
+            } else {
+                var muxer = Mp4Muxer.init(std.testing.allocator);
+                defer muxer.deinit();
+                const vt = try muxer.addVideoTrack(.{ .width = 1280, .height = 720, .codec = .h264, .timescale = 90000 });
+                const at = try muxer.addAudioTrack(.{ .sample_rate = 48000, .channels = 2, .codec = .aac });
+
+                try muxer.writeSample(vt, .{ .data = v0, .duration = 3000, .pts = 0, .dts = 0, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v1, .duration = 3000, .pts = 3000, .dts = 3000, .is_keyframe = false, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a0, .duration = 1024, .pts = 0, .dts = 0, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a1, .duration = 1024, .pts = 1024, .dts = 1024, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v2, .duration = 3000, .pts = 6000, .dts = 6000, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(at, .{ .data = a2, .duration = 1024, .pts = 2048, .dts = 2048, .is_keyframe = true, .composition_offset = 0 });
+                try muxer.writeSample(vt, .{ .data = v3, .duration = 3000, .pts = 9000, .dts = 9000, .is_keyframe = false, .composition_offset = 0 });
+                break :blk try muxer.finalize();
+            }
+        };
+        defer std.testing.allocator.free(output);
+
+        var buf_src = source_mod.BufferSource.init(output);
+        var src = buf_src.source();
+        var reader = mp4.Mp4Reader.init(std.testing.allocator, &src);
+        defer reader.deinit();
+        try reader.parse();
+
+        try std.testing.expectEqual(@as(usize, 2), reader.getTrackCount());
+        const vtrack = reader.getTrack(0).?;
+        const atrack = reader.getTrack(1).?;
+        try std.testing.expectEqual(@as(u16, 1280), vtrack.info.width);
+        try std.testing.expectEqual(@as(u16, 720), vtrack.info.height);
+        try std.testing.expectEqual(@as(u32, 48000), atrack.info.sample_rate);
+        try std.testing.expect(vtrack.sample_table.isSyncSample(0));
+        try std.testing.expect(!vtrack.sample_table.isSyncSample(1));
+        try std.testing.expect(vtrack.sample_table.isSyncSample(2));
+        try std.testing.expect(!vtrack.sample_table.isSyncSample(3));
+
+        var sample_buf: [64]u8 = undefined;
+        const expected_video = [_][]const u8{ v0, v1, v2, v3 };
+        for (expected_video, 0..) |exp, idx| {
+            const n = try reader.readSample(0, @intCast(idx), &sample_buf);
+            try std.testing.expectEqualSlices(u8, exp, sample_buf[0..n]);
+        }
+
+        const expected_audio = [_][]const u8{ a0, a1, a2 };
+        for (expected_audio, 0..) |exp, idx| {
+            const n = try reader.readSample(1, @intCast(idx), &sample_buf);
+            try std.testing.expectEqualSlices(u8, exp, sample_buf[0..n]);
+        }
+    }
 }
