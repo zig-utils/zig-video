@@ -40,14 +40,15 @@ pub const VolumeFilter = struct {
     /// Apply volume adjustment to an audio frame
     pub fn apply(self: *const Self, input: *const AudioFrame) !AudioFrame {
         if (self.gain == 1.0) {
-            return try input.clone(self.allocator);
+            return try input.clone();
         }
 
         var output = try AudioFrame.init(
             self.allocator,
             input.num_samples,
-            @intCast(input.channels),
             input.format,
+            input.channels,
+            input.sample_rate,
         );
         errdefer output.deinit();
 
@@ -65,92 +66,73 @@ pub const VolumeFilter = struct {
     }
 
     fn applyS16(self: *const Self, input: *const AudioFrame, output: *AudioFrame) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
-
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
+        const src = input.data;
+        const dst = output.data;
         const samples = @min(src.len / 2, dst.len / 2);
+        const endian: std.builtin.Endian = if (input.format == .s16be) .big else .little;
 
         for (0..samples) |i| {
             const offset = i * 2;
-            const sample = @as(i16, @bitCast([2]u8{ src[offset], src[offset + 1] }));
+            const sample = std.mem.readInt(i16, src[offset..][0..2], endian);
             const adjusted = @as(f32, @floatFromInt(sample)) * self.gain;
             const clamped = self.softClipS16(adjusted);
-            const bytes = @as([2]u8, @bitCast(clamped));
-            dst[offset] = bytes[0];
-            dst[offset + 1] = bytes[1];
+            std.mem.writeInt(i16, dst[offset..][0..2], clamped, endian);
         }
     }
 
     fn applyS32(self: *const Self, input: *const AudioFrame, output: *AudioFrame) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
-
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
+        const src = input.data;
+        const dst = output.data;
         const samples = @min(src.len / 4, dst.len / 4);
+        const endian: std.builtin.Endian = if (input.format == .s32be) .big else .little;
 
         for (0..samples) |i| {
             const offset = i * 4;
-            const sample = @as(i32, @bitCast([4]u8{
-                src[offset],
-                src[offset + 1],
-                src[offset + 2],
-                src[offset + 3],
-            }));
+            const sample = std.mem.readInt(i32, src[offset..][0..4], endian);
             const adjusted = @as(f64, @floatFromInt(sample)) * @as(f64, self.gain);
             const clamped = self.softClipS32(adjusted);
-            const bytes = @as([4]u8, @bitCast(clamped));
-            @memcpy(dst[offset..][0..4], &bytes);
+            std.mem.writeInt(i32, dst[offset..][0..4], clamped, endian);
         }
     }
 
     fn applyF32(self: *const Self, input: *const AudioFrame, output: *AudioFrame) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
-
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
+        const src = input.data;
+        const dst = output.data;
         const samples = @min(src.len / 4, dst.len / 4);
+        const endian: std.builtin.Endian = if (input.format == .f32be) .big else .little;
 
         for (0..samples) |i| {
             const offset = i * 4;
-            const sample = @as(f32, @bitCast([4]u8{
-                src[offset],
-                src[offset + 1],
-                src[offset + 2],
-                src[offset + 3],
-            }));
+            const sample: f32 = @bitCast(std.mem.readInt(u32, src[offset..][0..4], endian));
             const adjusted = sample * self.gain;
             const clamped = self.softClipF32(adjusted);
-            const bytes = @as([4]u8, @bitCast(clamped));
-            @memcpy(dst[offset..][0..4], &bytes);
+            std.mem.writeInt(u32, dst[offset..][0..4], @bitCast(clamped), endian);
         }
     }
 
     fn applyF64(self: *const Self, input: *const AudioFrame, output: *AudioFrame) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
-
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
+        const src = input.data;
+        const dst = output.data;
         const samples = @min(src.len / 8, dst.len / 8);
+        const endian: std.builtin.Endian = if (input.format == .f64be) .big else .little;
 
         for (0..samples) |i| {
             const offset = i * 8;
-            var bytes: [8]u8 = undefined;
-            @memcpy(&bytes, src[offset..][0..8]);
-            const sample = @as(f64, @bitCast(bytes));
+            const sample: f64 = @bitCast(std.mem.readInt(u64, src[offset..][0..8], endian));
             const adjusted = sample * @as(f64, self.gain);
             const clamped = self.softClipF64(adjusted);
-            const out_bytes = @as([8]u8, @bitCast(clamped));
-            @memcpy(dst[offset..][0..8], &out_bytes);
+            std.mem.writeInt(u64, dst[offset..][0..8], @bitCast(clamped), endian);
         }
     }
 
     fn softClipS16(self: *const Self, sample: f32) i16 {
+        if (!std.math.isFinite(sample)) return 0;
         const max: f32 = 32767;
-        const threshold = max * self.soft_clip_threshold;
+        const clip_thresh = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const threshold = max * clip_thresh;
 
-        if (@abs(sample) <= threshold) {
-            return @intFromFloat(@round(@max(-32768, @min(32767, sample))));
+        if (@abs(sample) <= threshold or clip_thresh >= 1.0) {
+            return @intFromFloat(@round(@max(-32768.0, @min(32767.0, sample))));
         }
 
         // Soft clip using tanh-like curve
@@ -159,15 +141,17 @@ pub const VolumeFilter = struct {
         const over = abs_sample - threshold;
         const range = max - threshold;
         const compressed = threshold + range * @as(f32, @floatCast(std.math.tanh(@as(f64, over / range))));
-        return @intFromFloat(@round(sign * compressed));
+        return @intFromFloat(@round(@max(-32768.0, @min(32767.0, sign * compressed))));
     }
 
     fn softClipS32(self: *const Self, sample: f64) i32 {
+        if (!std.math.isFinite(sample)) return 0;
         const max: f64 = 2147483647;
-        const threshold = max * @as(f64, self.soft_clip_threshold);
+        const clip_thresh: f64 = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const threshold = max * clip_thresh;
 
-        if (@abs(sample) <= threshold) {
-            return @intFromFloat(@round(@max(-2147483648, @min(2147483647, sample))));
+        if (@abs(sample) <= threshold or clip_thresh >= 1.0) {
+            return @intFromFloat(@round(@max(-2147483648.0, @min(2147483647.0, sample))));
         }
 
         const sign: f64 = if (sample >= 0) 1 else -1;
@@ -175,13 +159,14 @@ pub const VolumeFilter = struct {
         const over = abs_sample - threshold;
         const range = max - threshold;
         const compressed = threshold + range * std.math.tanh(over / range);
-        return @intFromFloat(@round(sign * compressed));
+        return @intFromFloat(@round(@max(-2147483648.0, @min(2147483647.0, sign * compressed))));
     }
 
     fn softClipF32(self: *const Self, sample: f32) f32 {
-        const threshold = self.soft_clip_threshold;
+        if (!std.math.isFinite(sample)) return 0.0;
+        const threshold = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
 
-        if (@abs(sample) <= threshold) {
+        if (@abs(sample) <= threshold or threshold >= 1.0) {
             return @max(-1.0, @min(1.0, sample));
         }
 
@@ -193,9 +178,10 @@ pub const VolumeFilter = struct {
     }
 
     fn softClipF64(self: *const Self, sample: f64) f64 {
-        const threshold: f64 = self.soft_clip_threshold;
+        if (!std.math.isFinite(sample)) return 0.0;
+        const threshold: f64 = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
 
-        if (@abs(sample) <= threshold) {
+        if (@abs(sample) <= threshold or threshold >= 1.0) {
             return @max(-1.0, @min(1.0, sample));
         }
 
@@ -236,31 +222,29 @@ pub const NormalizeFilter = struct {
 
     /// Analyze peak level of an audio frame (returns 0.0 to 1.0 for float, or max sample ratio for int)
     pub fn analyzePeak(input: *const AudioFrame) f32 {
-        if (input.data[0] == null) return 0;
-        const src = input.data[0].?;
+        const src = input.data;
 
         var max_sample: f32 = 0;
 
         switch (input.format) {
             .s16le, .s16be => {
+                const endian: std.builtin.Endian = if (input.format == .s16be) .big else .little;
                 const samples = src.len / 2;
                 for (0..samples) |i| {
-                    const sample = @as(i16, @bitCast([2]u8{ src[i * 2], src[i * 2 + 1] }));
+                    const sample = std.mem.readInt(i16, src[i * 2 ..][0..2], endian);
                     const normalized = @abs(@as(f32, @floatFromInt(sample))) / 32768.0;
                     max_sample = @max(max_sample, normalized);
                 }
             },
             .f32le, .f32be => {
+                const endian: std.builtin.Endian = if (input.format == .f32be) .big else .little;
                 const samples = src.len / 4;
                 for (0..samples) |i| {
                     const offset = i * 4;
-                    const sample = @as(f32, @bitCast([4]u8{
-                        src[offset],
-                        src[offset + 1],
-                        src[offset + 2],
-                        src[offset + 3],
-                    }));
-                    max_sample = @max(max_sample, @abs(sample));
+                    const sample: f32 = @bitCast(std.mem.readInt(u32, src[offset..][0..4], endian));
+                    if (std.math.isFinite(sample)) {
+                        max_sample = @max(max_sample, @abs(sample));
+                    }
                 }
             },
             else => {},
@@ -274,7 +258,7 @@ pub const NormalizeFilter = struct {
         const peak = analyzePeak(input);
 
         if (peak == 0) {
-            return try input.clone(self.allocator);
+            return try input.clone();
         }
 
         const gain = self.target_peak / peak;

@@ -303,6 +303,7 @@ pub const RtmpConnection = struct {
 
         // Parse message header based on format
         var header = stream.last_header;
+        var is_delta_timestamp = false;
         const extended_timestamp: bool = switch (basic_result.header.format) {
             .type_0 => blk: {
                 if (offset + 11 > data.len) return null;
@@ -321,10 +322,11 @@ pub const RtmpConnection = struct {
                 header.message_type_id = data[offset];
                 offset += 1;
 
-                header.message_stream_id = std.mem.readInt(u32, data[offset .. offset + 4], .little);
+                header.message_stream_id = std.mem.readInt(u32, data[offset..][0..4], .little);
                 offset += 4;
 
-                break :blk header.timestamp == 0xFFFFFF;
+                header.extended_timestamp = header.timestamp == 0xFFFFFF;
+                break :blk header.extended_timestamp;
             },
             .type_1 => blk: {
                 if (offset + 7 > data.len) return null;
@@ -332,7 +334,6 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp += ts_delta;
                 offset += 3;
 
                 const len_bytes = data[offset .. offset + 3];
@@ -344,7 +345,12 @@ pub const RtmpConnection = struct {
                 header.message_type_id = data[offset];
                 offset += 1;
 
-                break :blk ts_delta == 0xFFFFFF;
+                is_delta_timestamp = true;
+                header.extended_timestamp = ts_delta == 0xFFFFFF;
+                if (!header.extended_timestamp) {
+                    header.timestamp +%= ts_delta;
+                }
+                break :blk header.extended_timestamp;
             },
             .type_2 => blk: {
                 if (offset + 3 > data.len) return null;
@@ -352,26 +358,40 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp += ts_delta;
                 offset += 3;
 
-                break :blk ts_delta == 0xFFFFFF;
+                is_delta_timestamp = true;
+                header.extended_timestamp = ts_delta == 0xFFFFFF;
+                if (!header.extended_timestamp) {
+                    header.timestamp +%= ts_delta;
+                }
+                break :blk header.extended_timestamp;
             },
-            .type_3 => false, // Use previous header
+            .type_3 => header.extended_timestamp, // Per RTMP spec §5.3.1.3
         };
 
         // Read extended timestamp if present
         if (extended_timestamp) {
             if (offset + 4 > data.len) return null;
-            header.timestamp = std.mem.readInt(u32, data[offset .. offset + 4], .big);
+            const ext_ts = std.mem.readInt(u32, data[offset..][0..4], .big);
             offset += 4;
+            if (basic_result.header.format == .type_0) {
+                header.timestamp = ext_ts;
+            } else if (is_delta_timestamp) {
+                header.timestamp +%= ext_ts;
+            }
         }
 
         stream.last_header = header;
 
+        if (self.peer_chunk_size == 0 or stream.bytes_read > header.message_length) {
+            return error.InvalidChunk;
+        }
+
         // Read chunk data
-        const chunk_size = @min(self.peer_chunk_size, header.message_length - stream.bytes_read);
-        if (offset + chunk_size > data.len) return null;
+        const remaining = header.message_length - stream.bytes_read;
+        const chunk_size = @min(self.peer_chunk_size, remaining);
+        if (chunk_size > data.len - offset) return null;
 
         try stream.buffer.appendSlice(stream.allocator, data[offset .. offset + chunk_size]);
         stream.bytes_read += chunk_size;
@@ -418,6 +438,7 @@ pub const Amf0Value = union(enum) {
     undefined: void,
 
     pub fn encodeNumber(value: f64, out: []u8) usize {
+        if (out.len < 9) return 0;
         out[0] = @backingInt(Amf0Type.number);
         const bits: u64 = @bitCast(value);
         std.mem.writeInt(u64, out[1..9], bits, .big);
@@ -425,6 +446,7 @@ pub const Amf0Value = union(enum) {
     }
 
     pub fn encodeString(value: []const u8, out: []u8) usize {
+        if (value.len > std.math.maxInt(u16) or out.len < 3 + value.len) return 0;
         out[0] = @backingInt(Amf0Type.string);
         std.mem.writeInt(u16, out[1..3], @intCast(value.len), .big);
         @memcpy(out[3 .. 3 + value.len], value);
@@ -432,12 +454,14 @@ pub const Amf0Value = union(enum) {
     }
 
     pub fn encodeBoolean(value: bool, out: []u8) usize {
+        if (out.len < 2) return 0;
         out[0] = @backingInt(Amf0Type.boolean);
         out[1] = if (value) 1 else 0;
         return 2;
     }
 
     pub fn encodeNull(out: []u8) usize {
+        if (out.len < 1) return 0;
         out[0] = @backingInt(Amf0Type.null);
         return 1;
     }
@@ -489,12 +513,20 @@ pub const RtmpUrl = struct {
             const app = remaining[0..app_end];
             const stream_name = remaining[app_end + 1 ..];
 
+            const scheme_dup = try allocator.dupe(u8, scheme);
+            errdefer allocator.free(scheme_dup);
+            const host_dup = try allocator.dupe(u8, host);
+            errdefer allocator.free(host_dup);
+            const app_dup = try allocator.dupe(u8, app);
+            errdefer allocator.free(app_dup);
+            const stream_dup = try allocator.dupe(u8, stream_name);
+
             return RtmpUrl{
-                .scheme = try allocator.dupe(u8, scheme),
-                .host = try allocator.dupe(u8, host),
+                .scheme = scheme_dup,
+                .host = host_dup,
                 .port = port,
-                .app = try allocator.dupe(u8, app),
-                .stream_name = try allocator.dupe(u8, stream_name),
+                .app = app_dup,
+                .stream_name = stream_dup,
             };
         }
 

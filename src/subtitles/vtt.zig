@@ -43,6 +43,7 @@ pub const Cue = struct {
 
     /// Get duration in milliseconds
     pub fn getDuration(self: *const Cue) u64 {
+        if (self.end_time < self.start_time) return 0;
         return self.end_time - self.start_time;
     }
 
@@ -338,15 +339,17 @@ pub const VttWriter = struct {
 
     /// Set title
     pub fn setTitle(self: *Self, title: []const u8) !void {
+        const duped = try self.allocator.dupe(u8, title);
         if (self.title) |t| {
             self.allocator.free(t);
         }
-        self.title = try self.allocator.dupe(u8, title);
+        self.title = duped;
     }
 
     /// Add a cue
     pub fn addCue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .id = null,
             .start_time = start_ms,
@@ -360,7 +363,9 @@ pub const VttWriter = struct {
     /// Add a cue with identifier
     pub fn addCueWithId(self: *Self, id: []const u8, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const id_copy = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_copy);
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .id = id_copy,
             .start_time = start_ms,

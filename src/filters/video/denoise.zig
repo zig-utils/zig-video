@@ -138,11 +138,13 @@ pub const DenoiseFilter = struct {
                             }
 
                             const dst_offset = y_u * dst_stride + x_u * bytes_per_pixel + ch;
-                            if (dst_offset < dst.len and count > 0) {
+                            const orig_offset = y_u * src_stride + x_u * bytes_per_pixel + ch;
+                            if (dst_offset < dst.len and orig_offset < src.len and count > 0) {
                                 const avg: u8 = @intCast(sum / count);
-                                const orig = src[y_u * src_stride + x_u * bytes_per_pixel + ch];
-                                // Blend based on strength
-                                const strength_int: u32 = @intFromFloat(self.strength * 256);
+                                const orig = src[orig_offset];
+                                // Blend based on strength (clamped to [0, 1])
+                                const clamped = std.math.clamp(self.strength, 0.0, 1.0);
+                                const strength_int: u32 = @intFromFloat(clamped * 256);
                                 const result = ((@as(u32, avg) * strength_int) +
                                     (@as(u32, orig) * (256 - strength_int))) / 256;
                                 dst[dst_offset] = @intCast(result);
@@ -227,8 +229,9 @@ pub const DenoiseFilter = struct {
                                 const median = values[count / 2];
 
                                 const dst_offset = y_u * dst_stride + x_u * bytes_per_pixel + ch;
-                                if (dst_offset < dst.len) {
-                                    const orig = src[y_u * src_stride + x_u * bytes_per_pixel + ch];
+                                const orig_offset = y_u * src_stride + x_u * bytes_per_pixel + ch;
+                                if (dst_offset < dst.len and orig_offset < src.len) {
+                                    const orig = src[orig_offset];
                                     // Clamp strength to [0,1] before scaling;
                                     // otherwise (256 - strength_int) would wrap.
                                     const clamped = std.math.clamp(self.strength, 0.0, 1.0);
@@ -363,7 +366,7 @@ pub const DenoiseFilter = struct {
         const bytes_per_pixel = getBytesPerPixel(input.format);
         const search_radius: i32 = @intCast(self.radius * 2); // Search window
         const patch_radius: i32 = 1; // Patch size for comparison
-        const h: f32 = 10.0 * self.strength; // Filtering parameter
+        const h: f32 = @max(10.0 * self.strength, 0.5); // Filtering parameter (non-zero to avoid 0/0 NaN)
 
         if (input.getPlane(0)) |src| {
             if (output.getPlane(0)) |dst| {
@@ -526,11 +529,13 @@ pub const DenoiseFilter = struct {
 
         copyChromaPlanes(input, &output);
 
-        // Store current frame for next iteration
+        // Store current frame for next iteration (copy first so OOM never leaves
+        // self.prev_frame pointing at freed memory).
+        const next_prev = try copyFrame(self.allocator, input);
         if (self.prev_frame) |*pf| {
             pf.deinit();
         }
-        self.prev_frame = try copyFrame(self.allocator, input);
+        self.prev_frame = next_prev;
 
         output.pts = input.pts;
         output.duration = input.duration;

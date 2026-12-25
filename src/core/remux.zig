@@ -313,9 +313,15 @@ pub fn convertTimestamp(
 ) i64 {
     // ts * src_num / src_den * dst_den / dst_num
     // = ts * src_num * dst_den / (src_den * dst_num)
+    if (src_den == 0 or dst_num == 0) return 0;
     const numerator = @as(i128, ts) * src_num * dst_den;
     const denominator: i128 = @as(i128, src_den) * dst_num;
-    return @intCast(@divTrunc(numerator + @divTrunc(denominator, 2), denominator));
+    const half = @divTrunc(denominator, 2);
+    const rounded = if (numerator >= 0)
+        @divTrunc(numerator + half, denominator)
+    else
+        @divTrunc(numerator - half, denominator);
+    return @intCast(std.math.clamp(rounded, std.math.minInt(i64), std.math.maxInt(i64)));
 }
 
 /// Common timebase conversions

@@ -194,6 +194,12 @@ pub const RotateFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0) return;
+
+        const sub_x: usize = if (input.format == .yuv420p or input.format == .yuv422p) 2 else 1;
+        const sub_y: usize = if (input.format == .yuv420p) 2 else 1;
 
         for (1..3) |plane_idx| {
             if (input.getPlane(@intCast(plane_idx))) |src| {
@@ -201,13 +207,18 @@ pub const RotateFilter = struct {
                     const src_stride = @as(usize, input.strides[plane_idx]);
                     const dst_stride = @as(usize, output.strides[plane_idx]);
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const new_x = chroma_height_in - 1 - y;
-                            const new_y = x;
+                    for (0..chroma_height_out) |oy| {
+                        const sx_luma = oy * sub_y;
+                        const sx_c = @min(sx_luma / sub_x, chroma_width_in - 1);
+                        for (0..chroma_width_out) |ox| {
+                            const sy_luma = if (input.height > ox * sub_x)
+                                input.height - 1 - ox * sub_x
+                            else
+                                0;
+                            const sy_c = @min(sy_luma / sub_y, chroma_height_in - 1);
 
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = new_y * dst_stride + new_x;
+                            const src_offset = sy_c * src_stride + sx_c;
+                            const dst_offset = oy * dst_stride + ox;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
@@ -252,6 +263,12 @@ pub const RotateFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0) return;
+
+        const sub_x: usize = if (input.format == .yuv420p or input.format == .yuv422p) 2 else 1;
+        const sub_y: usize = if (input.format == .yuv420p) 2 else 1;
 
         for (1..3) |plane_idx| {
             if (input.getPlane(@intCast(plane_idx))) |src| {
@@ -259,13 +276,18 @@ pub const RotateFilter = struct {
                     const src_stride = @as(usize, input.strides[plane_idx]);
                     const dst_stride = @as(usize, output.strides[plane_idx]);
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const new_x = y;
-                            const new_y = chroma_width_in - 1 - x;
+                    for (0..chroma_height_out) |oy| {
+                        const sx_luma = if (input.width > oy * sub_y)
+                            input.width - 1 - oy * sub_y
+                        else
+                            0;
+                        const sx_c = @min(sx_luma / sub_x, chroma_width_in - 1);
+                        for (0..chroma_width_out) |ox| {
+                            const sy_luma = ox * sub_x;
+                            const sy_c = @min(sy_luma / sub_y, chroma_height_in - 1);
 
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = new_y * dst_stride + new_x;
+                            const src_offset = sy_c * src_stride + sx_c;
+                            const dst_offset = oy * dst_stride + ox;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
@@ -438,6 +460,12 @@ pub const TransposeFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0) return;
+
+        const sub_x: usize = if (input.format == .yuv420p or input.format == .yuv422p) 2 else 1;
+        const sub_y: usize = if (input.format == .yuv420p) 2 else 1;
 
         for (1..3) |plane_idx| {
             if (input.getPlane(@intCast(plane_idx))) |src| {
@@ -445,10 +473,13 @@ pub const TransposeFilter = struct {
                     const src_stride = @as(usize, input.strides[plane_idx]);
                     const dst_stride = @as(usize, output.strides[plane_idx]);
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = x * dst_stride + y;
+                    for (0..chroma_height_out) |oy| {
+                        const sx_c = @min((oy * sub_y) / sub_x, chroma_width_in - 1);
+                        for (0..chroma_width_out) |ox| {
+                            const sy_c = @min((ox * sub_x) / sub_y, chroma_height_in - 1);
+
+                            const src_offset = sy_c * src_stride + sx_c;
+                            const dst_offset = oy * dst_stride + ox;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
@@ -482,14 +513,14 @@ fn isYuvPlanar(format: PixelFormat) bool {
 
 fn getChromaWidth(format: PixelFormat, luma_width: u32) usize {
     return switch (format) {
-        .yuv420p, .yuv422p => luma_width / 2,
+        .yuv420p, .yuv422p => (@as(usize, luma_width) + 1) / 2,
         else => luma_width,
     };
 }
 
 fn getChromaHeight(format: PixelFormat, luma_height: u32) usize {
     return switch (format) {
-        .yuv420p => luma_height / 2,
+        .yuv420p => (@as(usize, luma_height) + 1) / 2,
         else => luma_height,
     };
 }

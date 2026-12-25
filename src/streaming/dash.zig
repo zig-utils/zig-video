@@ -126,11 +126,19 @@ pub const SegmentTemplate = struct {
                 const var_start = i + 1;
                 i += 1;
                 while (i < template.len and template[i] != '$') i += 1;
+                if (i >= template.len) {
+                    // Unclosed '$': emit literal remainder
+                    try result.append(allocator, '$');
+                    try result.appendSlice(allocator, template[var_start..]);
+                    break;
+                }
                 const var_name = template[var_start..i];
                 i += 1; // Skip closing $
 
                 // Replace variable
-                if (std.mem.startsWith(u8, var_name, "Number")) {
+                if (var_name.len == 0) {
+                    try result.append(allocator, '$');
+                } else if (std.mem.startsWith(u8, var_name, "Number")) {
                     // Handle format specifier like $Number%05d$
                     const num_str = try std.fmt.allocPrint(allocator, "{d}", .{segment_number});
                     defer allocator.free(num_str);
@@ -142,8 +150,9 @@ pub const SegmentTemplate = struct {
                     defer allocator.free(bw_str);
                     try result.appendSlice(allocator, bw_str);
                 } else if (std.mem.startsWith(u8, var_name, "Time")) {
-                    // Calculate time based on segment number
-                    const time = (segment_number - self.start_number) * (self.duration orelse 0);
+                    // Calculate time based on segment number without underflow/overflow
+                    const rel_idx = segment_number -| self.start_number;
+                    const time = rel_idx *| (self.duration orelse 0);
                     const time_str = try std.fmt.allocPrint(allocator, "{d}", .{time});
                     defer allocator.free(time_str);
                     try result.appendSlice(allocator, time_str);
@@ -319,8 +328,9 @@ pub const Manifest = struct {
 
         // Parse SegmentTemplate at AdaptationSet level
         if (std.mem.indexOf(u8, content, "<SegmentTemplate")) |st_start| {
-            const st_end = findClosingTagOrSelfClose(content, st_start, "SegmentTemplate") orelse st_start;
-            adaptation_set.segment_template = try self.parseSegmentTemplate(content[st_start..st_end]);
+            if (findClosingTagOrSelfClose(content, st_start, "SegmentTemplate")) |st_end| {
+                adaptation_set.segment_template = try self.parseSegmentTemplate(content[st_start..st_end]);
+            }
         }
 
         // Parse Representations
@@ -391,7 +401,7 @@ pub const Manifest = struct {
 
     fn parseSegmentTemplate(self: *Self, content: []const u8) !SegmentTemplate {
         const tag_end = std.mem.indexOfScalar(u8, content, '>') orelse content.len;
-        const attrs = content[16..tag_end];
+        const attrs = if (tag_end > 16) content[16..tag_end] else "";
 
         var st = SegmentTemplate{
             .media = null,
@@ -402,6 +412,7 @@ pub const Manifest = struct {
             .timeline = .empty,
             .allocator = self.allocator,
         };
+        errdefer st.deinit();
 
         if (getAttributeValue(attrs, "media")) |m| {
             st.media = try self.allocator.dupe(u8, m);
@@ -546,6 +557,14 @@ fn findClosingTagOrSelfClose(content: []const u8, start: usize, tag_name: []cons
     return findClosingTag(content, start, tag_name);
 }
 
+fn floatToMsClamped(val: f64, scale: f64) u64 {
+    if (!std.math.isFinite(val) or val <= 0.0) return 0;
+    const ms = val * scale;
+    if (!std.math.isFinite(ms) or ms <= 0.0) return 0;
+    if (ms >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+    return @intFromFloat(ms);
+}
+
 fn parseDuration(iso_duration: []const u8) ?u64 {
     // Parse ISO 8601 duration: PT1H30M45.5S
     if (!std.mem.startsWith(u8, iso_duration, "PT")) return null;
@@ -558,15 +577,15 @@ fn parseDuration(iso_duration: []const u8) ?u64 {
         const c = iso_duration[pos];
         if (c == 'H') {
             const hours = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(hours * 3600000);
+            total_ms +|= floatToMsClamped(hours, 3600000.0);
             num_start = pos + 1;
         } else if (c == 'M') {
             const mins = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(mins * 60000);
+            total_ms +|= floatToMsClamped(mins, 60000.0);
             num_start = pos + 1;
         } else if (c == 'S') {
             const secs = std.fmt.parseFloat(f64, iso_duration[num_start..pos]) catch 0;
-            total_ms += @intFromFloat(secs * 1000);
+            total_ms +|= floatToMsClamped(secs, 1000.0);
             num_start = pos + 1;
         }
         pos += 1;

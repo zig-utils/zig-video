@@ -54,9 +54,12 @@ pub const Style = struct {
     }
 
     pub fn default(allocator: std.mem.Allocator) !Style {
+        const name = try allocator.dupe(u8, "Default");
+        errdefer allocator.free(name);
+        const fontname = try allocator.dupe(u8, "Arial");
         return Style{
-            .name = try allocator.dupe(u8, "Default"),
-            .fontname = try allocator.dupe(u8, "Arial"),
+            .name = name,
+            .fontname = fontname,
             .fontsize = 20,
             .primary_color = 0x00FFFFFF,
             .secondary_color = 0x000000FF,
@@ -109,6 +112,7 @@ pub const Dialogue = struct {
 
     /// Get duration in milliseconds
     pub fn getDuration(self: *const Dialogue) u64 {
+        if (self.end_time < self.start_time) return 0;
         return self.end_time - self.start_time;
     }
 
@@ -317,11 +321,13 @@ pub const AssParser = struct {
             const value = std.mem.trim(u8, field, " \t");
 
             if (std.mem.eql(u8, field_name, "Name")) {
+                const duped = try self.allocator.dupe(u8, value);
                 self.allocator.free(style.name);
-                style.name = try self.allocator.dupe(u8, value);
+                style.name = duped;
             } else if (std.mem.eql(u8, field_name, "Fontname")) {
+                const duped = try self.allocator.dupe(u8, value);
                 self.allocator.free(style.fontname);
-                style.fontname = try self.allocator.dupe(u8, value);
+                style.fontname = duped;
             } else if (std.mem.eql(u8, field_name, "Fontsize")) {
                 style.fontsize = std.fmt.parseFloat(f32, value) catch 20;
             } else if (std.mem.eql(u8, field_name, "PrimaryColour")) {
@@ -344,17 +350,25 @@ pub const AssParser = struct {
     fn parseDialogueLine(self: *Self, line: []const u8, format: []const []const u8) !void {
         const trimmed = std.mem.trim(u8, line, " \t");
 
+        const default_style = try self.allocator.dupe(u8, "Default");
+        errdefer self.allocator.free(default_style);
+        const default_name = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(default_name);
+        const default_effect = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(default_effect);
+        const default_text = try self.allocator.dupe(u8, "");
+
         var dialogue = Dialogue{
             .layer = 0,
             .start_time = 0,
             .end_time = 0,
-            .style = try self.allocator.dupe(u8, "Default"),
-            .name = try self.allocator.dupe(u8, ""),
+            .style = default_style,
+            .name = default_name,
             .margin_l = 0,
             .margin_r = 0,
             .margin_v = 0,
-            .effect = try self.allocator.dupe(u8, ""),
-            .text = try self.allocator.dupe(u8, ""),
+            .effect = default_effect,
+            .text = default_text,
             .allocator = self.allocator,
         };
         errdefer dialogue.deinit();
@@ -368,8 +382,9 @@ pub const AssParser = struct {
 
             // Text is always the last field and can contain commas
             if (std.mem.eql(u8, field_name, "Text")) {
+                const duped = try self.allocator.dupe(u8, trimmed[pos..]);
                 self.allocator.free(dialogue.text);
-                dialogue.text = try self.allocator.dupe(u8, trimmed[pos..]);
+                dialogue.text = duped;
                 break;
             }
 
@@ -384,14 +399,17 @@ pub const AssParser = struct {
             } else if (std.mem.eql(u8, field_name, "End")) {
                 dialogue.end_time = parseTimestamp(value);
             } else if (std.mem.eql(u8, field_name, "Style")) {
+                const duped = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.style);
-                dialogue.style = try self.allocator.dupe(u8, value);
+                dialogue.style = duped;
             } else if (std.mem.eql(u8, field_name, "Name")) {
+                const duped = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.name);
-                dialogue.name = try self.allocator.dupe(u8, value);
+                dialogue.name = duped;
             } else if (std.mem.eql(u8, field_name, "Effect")) {
+                const duped = try self.allocator.dupe(u8, value);
                 self.allocator.free(dialogue.effect);
-                dialogue.effect = try self.allocator.dupe(u8, value);
+                dialogue.effect = duped;
             }
 
             pos = if (end_pos < trimmed.len) end_pos + 1 else trimmed.len;
@@ -500,8 +518,9 @@ pub const AssWriter = struct {
 
     /// Set title
     pub fn setTitle(self: *Self, title: []const u8) !void {
+        const duped = try self.allocator.dupe(u8, title);
         if (self.script_info.title) |t| self.allocator.free(t);
-        self.script_info.title = try self.allocator.dupe(u8, title);
+        self.script_info.title = duped;
     }
 
     /// Set resolution
@@ -517,17 +536,26 @@ pub const AssWriter = struct {
 
     /// Add a dialogue
     pub fn addDialogue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
+        const style_s = try self.allocator.dupe(u8, "Default");
+        errdefer self.allocator.free(style_s);
+        const name_s = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(name_s);
+        const effect_s = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(effect_s);
+        const text_s = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_s);
+
         try self.dialogues.append(self.allocator, Dialogue{
             .layer = 0,
             .start_time = start_ms,
             .end_time = end_ms,
-            .style = try self.allocator.dupe(u8, "Default"),
-            .name = try self.allocator.dupe(u8, ""),
+            .style = style_s,
+            .name = name_s,
             .margin_l = 0,
             .margin_r = 0,
             .margin_v = 0,
-            .effect = try self.allocator.dupe(u8, ""),
-            .text = try self.allocator.dupe(u8, text),
+            .effect = effect_s,
+            .text = text_s,
             .allocator = self.allocator,
         });
     }

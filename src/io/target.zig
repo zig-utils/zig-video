@@ -53,6 +53,7 @@ pub const Target = struct {
 
     /// Seek to absolute position from start
     pub fn seekTo(self: *Self, position: u64) !void {
+        if (position > std.math.maxInt(i64)) return VideoError.SeekOutOfRange;
         _ = try self.seek(@intCast(position), .start);
     }
 
@@ -168,6 +169,7 @@ pub const Target = struct {
 
     /// Write padding to align to boundary
     pub fn alignTo(self: *Self, alignment: u64) !void {
+        if (alignment <= 1) return;
         const pos = self.tell();
         const rem = pos % alignment;
         if (rem != 0) {
@@ -264,13 +266,14 @@ pub const BufferTarget = struct {
     fn seekImpl(ctx: *anyopaque, offset: i64, whence: SeekWhence) anyerror!u64 {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
-        const new_pos: i64 = switch (whence) {
-            .start => offset,
-            .current => @as(i64, @intCast(self.position)) + offset,
-            .end => @as(i64, @intCast(self.buffer.items.len)) + offset,
+        const base: i128 = switch (whence) {
+            .start => 0,
+            .current => @intCast(self.position),
+            .end => @intCast(self.buffer.items.len),
         };
+        const new_pos = base + @as(i128, offset);
 
-        if (new_pos < 0) return VideoError.SeekOutOfRange;
+        if (new_pos < 0 or new_pos > std.math.maxInt(usize)) return VideoError.SeekOutOfRange;
 
         self.position = @intCast(new_pos);
         return self.position;

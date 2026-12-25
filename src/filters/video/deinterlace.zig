@@ -514,9 +514,10 @@ pub const FieldSeparator = struct {
             for (1..3) |plane_idx| {
                 if (input.getPlane(@intCast(plane_idx))) |src_plane| {
                     if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
-                        const src_chroma_height = input.height / chroma_subsamp.y;
-                        const new_chroma_height = new_height / chroma_subsamp.y;
-                        const chroma_width = input.width / chroma_subsamp.x;
+                        const src_chroma_height = (@as(usize, input.height) + chroma_subsamp.y - 1) / chroma_subsamp.y;
+                        const new_chroma_height = (@as(usize, new_height) + chroma_subsamp.y - 1) / chroma_subsamp.y;
+                        const chroma_width = (@as(usize, input.width) + chroma_subsamp.x - 1) / chroma_subsamp.x;
+                        if (src_chroma_height == 0) continue;
                         const src_stride = @as(usize, input.strides[plane_idx]);
                         const dst_stride = @as(usize, output.strides[plane_idx]);
 
@@ -541,7 +542,10 @@ pub const FieldSeparator = struct {
 
     /// Combine two fields into one frame
     pub fn combineFields(self: *const Self, top_field: *const VideoFrame, bottom_field: *const VideoFrame) !VideoFrame {
-        const new_height = top_field.height * 2;
+        if (top_field.width != bottom_field.width or top_field.height != bottom_field.height or top_field.format != bottom_field.format) {
+            return VideoError.InvalidDimensions;
+        }
+        const new_height = std.math.mul(u32, top_field.height, 2) catch return VideoError.InvalidDimensions;
 
         var output = try VideoFrame.init(
             self.allocator,
@@ -578,6 +582,34 @@ pub const FieldSeparator = struct {
                         if (bottom_offset + line_bytes <= bottom_src.len and dst_bottom_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_bottom_offset..][0..line_bytes], bottom_src[bottom_offset..][0..line_bytes]);
                         }
+                    }
+                }
+            }
+        }
+
+        // Interleave chroma planes for planar YUV formats
+        if (isYuvPlanar(top_field.format)) {
+            const chroma_subsamp = getChromaSubsampling(top_field.format);
+            const field_chroma_h = (@as(usize, top_field.height) + chroma_subsamp.y - 1) / chroma_subsamp.y;
+            const chroma_width = (@as(usize, top_field.width) + chroma_subsamp.x - 1) / chroma_subsamp.x;
+            for (1..3) |plane_idx| {
+                const top_c = top_field.getPlane(@intCast(plane_idx)) orelse continue;
+                const bot_c = bottom_field.getPlane(@intCast(plane_idx)) orelse continue;
+                const dst_c = output.getPlane(@intCast(plane_idx)) orelse continue;
+                const top_stride = @as(usize, top_field.strides[plane_idx]);
+                const bot_stride = @as(usize, bottom_field.strides[plane_idx]);
+                const dst_stride = @as(usize, output.strides[plane_idx]);
+
+                for (0..field_chroma_h) |y| {
+                    const top_off = y * top_stride;
+                    const dst_top_off = (y * 2) * dst_stride;
+                    if (top_off + chroma_width <= top_c.len and dst_top_off + chroma_width <= dst_c.len) {
+                        @memcpy(dst_c[dst_top_off..][0..chroma_width], top_c[top_off..][0..chroma_width]);
+                    }
+                    const bot_off = y * bot_stride;
+                    const dst_bot_off = (y * 2 + 1) * dst_stride;
+                    if (bot_off + chroma_width <= bot_c.len and dst_bot_off + chroma_width <= dst_c.len) {
+                        @memcpy(dst_c[dst_bot_off..][0..chroma_width], bot_c[bot_off..][0..chroma_width]);
                     }
                 }
             }

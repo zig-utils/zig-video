@@ -105,6 +105,7 @@ pub const SrtParser = struct {
                         // End of cue
                         if (text_lines.items.len > 0) {
                             const text = try joinLines(self.allocator, text_lines.items);
+                            errdefer self.allocator.free(text);
                             try self.cues.append(self.allocator, Cue{
                                 .index = current_index,
                                 .start_time = current_start,
@@ -125,6 +126,7 @@ pub const SrtParser = struct {
         // Handle last cue if no trailing newline
         if (state == .text and text_lines.items.len > 0) {
             const text = try joinLines(self.allocator, text_lines.items);
+            errdefer self.allocator.free(text);
             try self.cues.append(self.allocator, Cue{
                 .index = current_index,
                 .start_time = current_start,
@@ -199,6 +201,7 @@ pub const SrtWriter = struct {
     /// Add a cue
     pub fn addCue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .index = @intCast(self.cues.items.len + 1),
             .start_time = start_ms,

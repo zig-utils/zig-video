@@ -72,7 +72,7 @@ pub const VobSub = struct {
 pub const VobSubIdx = struct {
     allocator: std.mem.Allocator,
     size: struct { width: u16, height: u16 } = .{ .width = 720, .height = 480 },
-    palette: [16]u32 = undefined, // RGB palette
+    palette: [16]u32 = @splat(0), // RGB palette
     language: []const u8 = "en",
     timestamps: std.ArrayList(u64),
 
@@ -143,7 +143,8 @@ pub const VobSubIdx = struct {
         if (parts.next()) |s| seconds = try std.fmt.parseInt(u64, std.mem.trim(u8, s, " "), 10);
         if (parts.next()) |ms| millis = try std.fmt.parseInt(u64, std.mem.trim(u8, ms, " "), 10);
 
-        const timestamp_us = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + millis * 1000;
+        const total_secs = (hours *| 3600) +| (minutes *| 60) +| seconds;
+        const timestamp_us = (total_secs *| 1_000_000) +| (millis *| 1000);
         try self.timestamps.append(self.allocator, timestamp_us);
     }
 };
@@ -420,7 +421,10 @@ pub const VobSubDecoder = struct {
                 .set_palette => |pal| image.palette = pal,
                 .set_alpha => |alpha| image.alpha = alpha,
                 .set_display_area => |area| {
-                    if (area.x_end >= area.x_start and area.y_end >= area.y_start) {
+                    if (area.x_end >= area.x_start and area.y_end >= area.y_start and
+                        area.x_end - area.x_start < std.math.maxInt(u16) and
+                        area.y_end - area.y_start < std.math.maxInt(u16))
+                    {
                         image.x = area.x_start;
                         image.y = area.y_start;
                         image.width = area.x_end - area.x_start + 1;
@@ -442,6 +446,9 @@ pub const VobSubDecoder = struct {
 
     /// Render subtitle to RGBA
     pub fn renderToRgba(self: *VobSubDecoder, image: VobSub.SubImage) ![]u8 {
+        if (@as(u64, self.idx.size.width) * @as(u64, self.idx.size.height) > 8192 * 8192) {
+            return error.DimensionsTooLarge;
+        }
         const pixel_count = @as(usize, self.idx.size.width) * self.idx.size.height * 4; // RGBA
         var rgba = try self.allocator.alloc(u8, pixel_count);
         @memset(rgba, 0); // Transparent background
@@ -463,11 +470,11 @@ pub const VobSubDecoder = struct {
 
                 const color = self.idx.palette[color_idx];
 
-                const dst_x = image.x + @as(u16, @intCast(x));
-                const dst_y = image.y + @as(u16, @intCast(y));
+                const dst_x = @as(usize, image.x) + x;
+                const dst_y = @as(usize, image.y) + y;
 
                 if (dst_x < self.idx.size.width and dst_y < self.idx.size.height) {
-                    const dst_idx = (@as(usize, dst_y) * self.idx.size.width + dst_x) * 4;
+                    const dst_idx = (dst_y * @as(usize, self.idx.size.width) + dst_x) * 4;
 
                     rgba[dst_idx] = @truncate((color >> 16) & 0xFF); // R
                     rgba[dst_idx + 1] = @truncate((color >> 8) & 0xFF); // G

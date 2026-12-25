@@ -117,8 +117,9 @@ pub fn readSampleNormalized(data: []const u8, format: SampleFormat, index: usize
 pub fn writeSampleNormalized(data: []u8, format: SampleFormat, index: usize, sample: f64) void {
     const offset = index * format.bytesPerSample();
 
-    // Clamp to valid range
-    const clamped = std.math.clamp(sample, -1.0, 1.0);
+    // Clamp to valid range (guard NaN/Inf before @intFromFloat)
+    const safe_sample: f64 = if (std.math.isFinite(sample)) sample else 0.0;
+    const clamped = std.math.clamp(safe_sample, -1.0, 1.0);
 
     switch (format) {
         .u8 => {
@@ -357,6 +358,9 @@ pub fn resample(
     channels: u8,
     allocator: Allocator,
 ) ![]u8 {
+    if (channels == 0 or input_rate == 0 or output_rate == 0) {
+        return error.InvalidParameter;
+    }
     if (input_rate == output_rate) {
         // No resampling needed, just copy
         const output = try allocator.alloc(u8, input.len);
@@ -365,28 +369,37 @@ pub fn resample(
     }
 
     const bytes_per_sample = format.bytesPerSample();
-    const input_frames = input.len / (channels * bytes_per_sample);
-    const output_frames = @as(usize, @intFromFloat(
-        @as(f64, @floatFromInt(input_frames)) * @as(f64, @floatFromInt(output_rate)) / @as(f64, @floatFromInt(input_rate)),
-    ));
+    const frame_bytes = @as(usize, channels) * bytes_per_sample;
+    const input_frames = input.len / frame_bytes;
+    if (input_frames == 0) {
+        return try allocator.alloc(u8, 0);
+    }
+    const out_frames_f = @as(f64, @floatFromInt(input_frames)) * @as(f64, @floatFromInt(output_rate)) / @as(f64, @floatFromInt(input_rate));
+    if (!std.math.isFinite(out_frames_f) or out_frames_f < 0.0) {
+        return error.InvalidParameter;
+    }
+    const output_frames: usize = @intFromFloat(out_frames_f);
 
-    const output_size = output_frames * channels * bytes_per_sample;
+    const output_size = std.math.mul(usize, output_frames, frame_bytes) catch return error.OutOfMemory;
     const output = try allocator.alloc(u8, output_size);
     errdefer allocator.free(output);
 
     const ratio = @as(f64, @floatFromInt(input_rate)) / @as(f64, @floatFromInt(output_rate));
+    const last_in_frame = input_frames - 1;
 
     var out_frame: usize = 0;
     while (out_frame < output_frames) : (out_frame += 1) {
         const in_pos = @as(f64, @floatFromInt(out_frame)) * ratio;
-        const in_frame = @as(usize, @intFromFloat(in_pos));
-        const frac = in_pos - @as(f64, @floatFromInt(in_frame));
+        const raw_in_frame: usize = @intFromFloat(in_pos);
+        const in_frame = @min(raw_in_frame, last_in_frame);
+        const next_in_frame = @min(in_frame + 1, last_in_frame);
+        const frac = std.math.clamp(in_pos - @as(f64, @floatFromInt(in_frame)), 0.0, 1.0);
 
         var ch: usize = 0;
         while (ch < channels) : (ch += 1) {
             // Linear interpolation between samples
             const idx0 = in_frame * channels + ch;
-            const idx1 = @min((in_frame + 1) * channels + ch, (input_frames - 1) * channels + ch);
+            const idx1 = next_in_frame * channels + ch;
 
             const s0 = readSampleNormalized(input, format, idx0);
             const s1 = readSampleNormalized(input, format, idx1);

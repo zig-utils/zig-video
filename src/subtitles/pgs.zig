@@ -393,6 +393,7 @@ pub const PgsDecoder = struct {
             switch (header.segment_type) {
                 .palette_definition => {
                     const palette = try self.parser.parsePaletteDefinition(segment_data);
+                    errdefer self.allocator.free(palette.entries);
                     try event.palettes.append(self.allocator, palette);
                 },
                 .object_definition => {
@@ -400,8 +401,9 @@ pub const PgsDecoder = struct {
                     try event.objects.append(self.allocator, object);
                 },
                 .presentation_composition => {
+                    const new_comp = try self.parser.parsePresentationComposition(segment_data);
                     if (event.composition) |old| self.allocator.free(old.composition_objects);
-                    event.composition = try self.parser.parsePresentationComposition(segment_data);
+                    event.composition = new_comp;
                     event.pts = header.pts;
                     event.dts = header.dts;
                 },
@@ -431,9 +433,11 @@ pub const PgsDecoder = struct {
 
         const width = display.width;
         const height = display.height;
+        if (@as(u64, width) * @as(u64, height) > 8192 * 8192) return error.DimensionsTooLarge;
         const pixel_count = @as(usize, width) * height * 4; // RGBA
 
         var rgba = try self.allocator.alloc(u8, pixel_count);
+        errdefer self.allocator.free(rgba);
         @memset(rgba, 0); // Transparent background
 
         // Get palette
@@ -468,11 +472,11 @@ pub const PgsDecoder = struct {
                                 }
 
                                 if (entry) |e| {
-                                    const dst_x = comp_obj.x + @as(u16, @intCast(x));
-                                    const dst_y = comp_obj.y + @as(u16, @intCast(y));
+                                    const dst_x = @as(usize, comp_obj.x) + x;
+                                    const dst_y = @as(usize, comp_obj.y) + y;
 
                                     if (dst_x < width and dst_y < height) {
-                                        const dst_idx = (@as(usize, dst_y) * width + dst_x) * 4;
+                                        const dst_idx = (dst_y * @as(usize, width) + dst_x) * 4;
 
                                         // YCrCb to RGB conversion (BT.601 integer approximation)
                                         const cr_off: i32 = @as(i32, e.cr) - 128;

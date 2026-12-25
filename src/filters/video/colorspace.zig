@@ -102,15 +102,17 @@ pub const ColorSpaceConverter = struct {
 
         const coef = Coefficients.fromStandard(self.standard);
 
+        const is_semi_planar = input.format == .nv12 or input.format == .nv21;
+
         // Get planes
         const y_plane = input.getPlane(0) orelse return VideoError.CorruptFrame;
         const u_plane = input.getPlane(1) orelse return VideoError.CorruptFrame;
-        const v_plane = input.getPlane(2) orelse return VideoError.CorruptFrame;
+        const v_plane = if (is_semi_planar) u_plane else (input.getPlane(2) orelse return VideoError.CorruptFrame);
         const out_plane = output.getPlane(0) orelse return VideoError.CorruptFrame;
 
         const y_stride = @as(usize, input.strides[0]);
         const u_stride = @as(usize, input.strides[1]);
-        const v_stride = @as(usize, input.strides[2]);
+        const v_stride = if (is_semi_planar) u_stride else @as(usize, input.strides[2]);
         const out_stride = @as(usize, output.strides[0]);
 
         const bytes_per_pixel: usize = switch (self.target_format) {
@@ -133,8 +135,18 @@ pub const ColorSpaceConverter = struct {
 
                 // Get YUV values
                 const y_val = @as(f32, @floatFromInt(y_plane[y * y_stride + x]));
-                const u_val = @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x])) - 128;
-                const v_val = @as(f32, @floatFromInt(v_plane[chroma_y * v_stride + chroma_x])) - 128;
+                const u_val: f32 = if (input.format == .nv12)
+                    @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x * 2])) - 128
+                else if (input.format == .nv21)
+                    @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x * 2 + 1])) - 128
+                else
+                    @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x])) - 128;
+                const v_val: f32 = if (input.format == .nv12)
+                    @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x * 2 + 1])) - 128
+                else if (input.format == .nv21)
+                    @as(f32, @floatFromInt(u_plane[chroma_y * u_stride + chroma_x * 2])) - 128
+                else
+                    @as(f32, @floatFromInt(v_plane[chroma_y * v_stride + chroma_x])) - 128;
 
                 // Convert to RGB
                 const y_norm = if (self.full_range) y_val else (y_val - 16) * 255.0 / 219.0;
@@ -179,15 +191,16 @@ pub const ColorSpaceConverter = struct {
 
         const coef = Coefficients.fromStandard(self.standard);
 
+        const is_semi_planar = self.target_format == .nv12 or self.target_format == .nv21;
         const in_plane = input.getPlane(0) orelse return VideoError.CorruptFrame;
         const y_plane = output.getPlane(0) orelse return VideoError.CorruptFrame;
         const u_plane = output.getPlane(1) orelse return VideoError.CorruptFrame;
-        const v_plane = output.getPlane(2) orelse return VideoError.CorruptFrame;
+        const v_plane = if (is_semi_planar) u_plane else (output.getPlane(2) orelse return VideoError.CorruptFrame);
 
         const in_stride = @as(usize, input.strides[0]);
         const y_stride = @as(usize, output.strides[0]);
         const u_stride = @as(usize, output.strides[1]);
-        const v_stride = @as(usize, output.strides[2]);
+        const v_stride = if (is_semi_planar) u_stride else @as(usize, output.strides[2]);
 
         const bytes_per_pixel: usize = switch (input.format) {
             .rgba32, .bgra32, .argb32, .abgr32 => 4,
@@ -198,8 +211,8 @@ pub const ColorSpaceConverter = struct {
         const chroma_subsample_x = getChromaSubsampleX(self.target_format);
         const chroma_subsample_y = getChromaSubsampleY(self.target_format);
 
-        const chroma_width = input.width / chroma_subsample_x;
-        const chroma_height = input.height / chroma_subsample_y;
+        const chroma_width = (@as(usize, input.width) + chroma_subsample_x - 1) / chroma_subsample_x;
+        const chroma_height = (@as(usize, input.height) + chroma_subsample_y - 1) / chroma_subsample_y;
 
         // Initialize U/V accumulators for subsampling
         var u_accum = try self.allocator.alloc(f32, chroma_width * chroma_height);
@@ -256,8 +269,16 @@ pub const ColorSpaceConverter = struct {
                     const u_avg = u_accum[idx] / n + 128;
                     const v_avg = v_accum[idx] / n + 128;
 
-                    u_plane[cy * u_stride + cx] = clampU8(u_avg);
-                    v_plane[cy * v_stride + cx] = clampU8(v_avg);
+                    if (self.target_format == .nv12) {
+                        u_plane[cy * u_stride + cx * 2] = clampU8(u_avg);
+                        u_plane[cy * u_stride + cx * 2 + 1] = clampU8(v_avg);
+                    } else if (self.target_format == .nv21) {
+                        u_plane[cy * u_stride + cx * 2] = clampU8(v_avg);
+                        u_plane[cy * u_stride + cx * 2 + 1] = clampU8(u_avg);
+                    } else {
+                        u_plane[cy * u_stride + cx] = clampU8(u_avg);
+                        v_plane[cy * v_stride + cx] = clampU8(v_avg);
+                    }
                 }
             }
         }

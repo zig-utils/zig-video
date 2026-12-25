@@ -20,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.detectFormat(slice);
         _ = video.probe.probeMemory(a, slice) catch {};
 
-        // 2. Rotate through container, codec, broadcast, subtitle, and streaming parsers
-        switch (i % 14) {
+        // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
+        switch (i % 19) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -154,6 +154,103 @@ pub fn main(init: std.process.Init) !void {
                 var vp = video.VorbisParser.init(a);
                 _ = vp.parseIdentificationHeader(slice) catch {};
                 if (vp.parseCommentHeader(slice)) |cmt| a.free(cmt.comments) else |_| {}
+            },
+            14 => {
+                if (video.MxfDemuxer.init(slice, a)) |d| {
+                    var demuxer = d;
+                    demuxer.deinit();
+                }
+                if (video.MxfPartitionPack.parse(slice, a)) |p| {
+                    var pack = p;
+                    pack.deinit(a);
+                }
+                var mp4_meta = video.Mp4MetadataParser.init(slice, a);
+                defer mp4_meta.deinit();
+                mp4_meta.parse() catch {};
+                var mkv_tags = video.MatroskaTagsParser.init(slice, a);
+                defer mkv_tags.deinit();
+                mkv_tags.parse() catch {};
+            },
+            15 => {
+                if (video.Id3v2Parser.init(slice, a)) |p| {
+                    var parser = p;
+                    if (parser.getAllFrames()) |m| {
+                        var map = m;
+                        var it = map.iterator();
+                        while (it.next()) |entry| {
+                            a.free(entry.key_ptr.*);
+                            a.free(entry.value_ptr.*);
+                        }
+                        map.deinit();
+                    } else |_| {}
+                } else |_| {}
+                _ = video.parseId3v1(slice);
+                var ass_p = video.AssParser.init(a);
+                defer ass_p.deinit();
+                ass_p.parse(slice) catch {};
+                var ttml_p = video.TtmlParser.init(a);
+                defer ttml_p.deinit();
+                ttml_p.parse(slice) catch {};
+            },
+            16 => {
+                if (video.FlacReader.init(a, slice)) |r| {
+                    var reader = r;
+                    reader.deinit();
+                } else |_| {}
+                if (video.FlacPicture.parse(a, slice)) |p| {
+                    var pic = p;
+                    pic.deinit();
+                } else |_| {}
+                if (video.OggReader.init(a, slice)) |r| {
+                    var reader = r;
+                    reader.deinit();
+                } else |_| {}
+                _ = video.OggVorbisInfo.parse(slice) catch {};
+                if (video.WavReader.fromMemory(a, slice)) |r| {
+                    var reader = r;
+                    reader.deinit();
+                } else |_| {}
+            },
+            17 => {
+                _ = video.OpusIdHeader.parse(slice) catch {};
+                _ = video.OpusDOpsBox.parse(slice) catch {};
+                if (video.OpusCommentHeader.parse(a, slice)) |c| {
+                    var hdr = c;
+                    hdr.deinit();
+                } else |_| {}
+                _ = video.AudioSpecificConfig.parse(slice) catch {};
+                _ = video.AdtsHeader.parse(slice) catch {};
+                var vvc_it = video.VvcNalIterator.init(slice);
+                while (vvc_it.next()) |_| {}
+                _ = video.VvcVps.parse(slice) catch {};
+                _ = video.VvcSps.parse(slice) catch {};
+                _ = video.VvcPps.parse(slice) catch {};
+                if (video.VvcCRecord.parse(a, slice)) |rec| {
+                    var r = rec;
+                    r.deinit();
+                } else |_| {}
+            },
+            18 => {
+                var dash_m = video.dash.Manifest.init(a);
+                defer dash_m.deinit();
+                dash_m.parse(slice) catch {};
+                var rtmp_c = video.rtmp.RtmpConnection.init(a);
+                defer rtmp_c.deinit();
+                if (rtmp_c.decodeChunk(slice) catch null) |msg| {
+                    var m = msg;
+                    m.deinit(a);
+                }
+                if (video.rtp.RtspRequest.parse(slice, a)) |req| {
+                    var r = req;
+                    r.deinit();
+                } else |_| {}
+                if (video.rtp.RtspResponse.parse(slice, a)) |resp| {
+                    var r = resp;
+                    r.deinit();
+                } else |_| {}
+                if (video.nal_convert.addEmulationPrevention(slice, a)) |ep| {
+                    a.free(ep);
+                } else |_| {}
             },
             else => unreachable,
         }

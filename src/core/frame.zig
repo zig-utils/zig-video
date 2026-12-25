@@ -288,85 +288,95 @@ pub const VideoFrame = struct {
             .num_planes = 1,
         };
 
-        // Align stride to 16 bytes for SIMD
+        // Align stride to 16 bytes for SIMD (overflow-checked)
         const align_stride = struct {
-            fn f(stride: u32) u32 {
-                return (stride + 15) & ~@as(u32, 15);
+            fn f(stride: u32) !u32 {
+                const padded = std.math.add(u32, stride, 15) catch return error.DimensionsTooLarge;
+                return padded & ~@as(u32, 15);
             }
         }.f;
+
+        const half_w: u32 = @intCast((@as(u64, width) + 1) / 2);
+        const half_h: usize = @intCast((@as(u64, height) + 1) / 2);
 
         switch (format) {
             .yuv420p => {
                 result.num_planes = 3;
-                result.strides[0] = align_stride(width);
-                result.strides[1] = align_stride((width + 1) / 2);
+                result.strides[0] = try align_stride(width);
+                result.strides[1] = try align_stride(half_w);
                 result.strides[2] = result.strides[1];
 
-                const y_size = @as(usize, result.strides[0]) * @as(usize, height);
-                const uv_height = (height + 1) / 2;
-                const u_size = @as(usize, result.strides[1]) * @as(usize, uv_height);
-                const v_size = u_size;
+                const y_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                const u_size = std.math.mul(usize, result.strides[1], half_h) catch return error.DimensionsTooLarge;
+                const uv_total = std.math.add(usize, u_size, u_size) catch return error.DimensionsTooLarge;
 
-                result.total_size = y_size + u_size + v_size;
+                result.total_size = std.math.add(usize, y_size, uv_total) catch return error.DimensionsTooLarge;
             },
             .yuv422p => {
                 result.num_planes = 3;
-                result.strides[0] = align_stride(width);
-                result.strides[1] = align_stride((width + 1) / 2);
+                result.strides[0] = try align_stride(width);
+                result.strides[1] = try align_stride(half_w);
                 result.strides[2] = result.strides[1];
 
-                const y_size = @as(usize, result.strides[0]) * @as(usize, height);
-                const u_size = @as(usize, result.strides[1]) * @as(usize, height);
-                const v_size = u_size;
+                const y_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                const u_size = std.math.mul(usize, result.strides[1], height) catch return error.DimensionsTooLarge;
+                const uv_total = std.math.add(usize, u_size, u_size) catch return error.DimensionsTooLarge;
 
-                result.total_size = y_size + u_size + v_size;
+                result.total_size = std.math.add(usize, y_size, uv_total) catch return error.DimensionsTooLarge;
             },
             .yuv444p => {
                 result.num_planes = 3;
-                result.strides[0] = align_stride(width);
+                result.strides[0] = try align_stride(width);
                 result.strides[1] = result.strides[0];
                 result.strides[2] = result.strides[0];
 
-                const plane_size = @as(usize, result.strides[0]) * @as(usize, height);
-                result.total_size = plane_size * 3;
+                const plane_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                result.total_size = std.math.mul(usize, plane_size, 3) catch return error.DimensionsTooLarge;
             },
             .nv12, .nv21 => {
                 result.num_planes = 2;
-                result.strides[0] = align_stride(width);
-                result.strides[1] = align_stride(width); // UV interleaved
+                result.strides[0] = try align_stride(width);
+                const uv_row = std.math.mul(u32, half_w, 2) catch return error.DimensionsTooLarge;
+                result.strides[1] = try align_stride(uv_row); // UV interleaved
 
-                const y_size = @as(usize, result.strides[0]) * @as(usize, height);
-                const uv_height = (height + 1) / 2;
-                const uv_size = @as(usize, result.strides[1]) * @as(usize, uv_height);
+                const y_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                const uv_size = std.math.mul(usize, result.strides[1], half_h) catch return error.DimensionsTooLarge;
 
-                result.total_size = y_size + uv_size;
+                result.total_size = std.math.add(usize, y_size, uv_size) catch return error.DimensionsTooLarge;
             },
             .rgb24, .bgr24 => {
                 result.num_planes = 1;
-                result.strides[0] = align_stride(width * 3);
-                result.total_size = @as(usize, result.strides[0]) * @as(usize, height);
+                const row = std.math.mul(u32, width, 3) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
             },
             .rgba32, .bgra32, .argb32, .abgr32 => {
                 result.num_planes = 1;
-                result.strides[0] = align_stride(width * 4);
-                result.total_size = @as(usize, result.strides[0]) * @as(usize, height);
+                const row = std.math.mul(u32, width, 4) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
             },
             .gray8 => {
                 result.num_planes = 1;
-                result.strides[0] = align_stride(width);
-                result.total_size = @as(usize, result.strides[0]) * @as(usize, height);
+                result.strides[0] = try align_stride(width);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
             },
             .gray16le => {
                 result.num_planes = 1;
-                result.strides[0] = align_stride(width * 2);
-                result.total_size = @as(usize, result.strides[0]) * @as(usize, height);
+                const row = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
             },
             else => {
                 // Generic calculation using bytesPerPixel
                 if (format.bytesPerPixel()) |bpp| {
                     result.num_planes = 1;
-                    result.strides[0] = align_stride(@intFromFloat(@as(f32, @floatFromInt(width)) * bpp));
-                    result.total_size = @as(usize, result.strides[0]) * @as(usize, height);
+                    const row_f = @as(f64, @floatFromInt(width)) * @as(f64, bpp);
+                    if (!std.math.isFinite(row_f) or row_f < 0 or row_f > @as(f64, @floatFromInt(std.math.maxInt(u32)))) {
+                        return error.DimensionsTooLarge;
+                    }
+                    result.strides[0] = try align_stride(@intFromFloat(@ceil(row_f)));
+                    result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
                 } else {
                     return error.UnsupportedFormat;
                 }
@@ -424,15 +434,18 @@ pub const AudioFrame = struct {
         channels: u8,
         sample_rate: u32,
     ) !Self {
+        if (channels == 0 or channels > 8) return error.InvalidChannelLayout;
+        if (sample_rate == 0) return error.InvalidSampleRate;
+
         const bytes_per_sample = format.bytesPerSample();
-        const total_size = @as(usize, num_samples) * @as(usize, channels) * @as(usize, bytes_per_sample);
+        const channel_size = std.math.mul(usize, num_samples, bytes_per_sample) catch return error.BufferTooSmall;
+        const total_size = std.math.mul(usize, channel_size, channels) catch return error.BufferTooSmall;
         const data = try allocator.alloc(u8, total_size);
         @memset(data, 0);
 
         var channel_data: [8]?[]u8 = .{ null, null, null, null, null, null, null, null };
 
         if (format.isPlanar()) {
-            const channel_size = @as(usize, num_samples) * @as(usize, bytes_per_sample);
             for (0..channels) |ch| {
                 const start = ch * channel_size;
                 channel_data[ch] = data[start .. start + channel_size];
@@ -521,7 +534,8 @@ pub const AudioFrame = struct {
         if (channel >= self.channels or sample_idx >= self.num_samples) return;
 
         const bps = self.format.bytesPerSample();
-        const clamped = std.math.clamp(value, -1.0, 1.0);
+        const safe_val: f32 = if (std.math.isFinite(value)) value else 0.0;
+        const clamped = std.math.clamp(safe_val, -1.0, 1.0);
 
         const offset: usize = if (self.format.isPlanar())
             @as(usize, sample_idx) * @as(usize, bps)
@@ -564,6 +578,7 @@ pub const AudioFrame = struct {
 
     /// Duration in seconds
     pub fn durationSeconds(self: *const Self) f64 {
+        if (self.sample_rate == 0) return 0.0;
         return @as(f64, @floatFromInt(self.num_samples)) / @as(f64, @floatFromInt(self.sample_rate));
     }
 };

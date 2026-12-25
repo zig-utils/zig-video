@@ -63,6 +63,7 @@ pub const Source = struct {
 
     /// Seek to absolute position from start
     pub fn seekTo(self: *Self, position: u64) !void {
+        if (position > std.math.maxInt(i64)) return VideoError.SeekOutOfRange;
         _ = try self.seek(@intCast(position), .start);
     }
 
@@ -84,6 +85,7 @@ pub const Source = struct {
     /// Skip bytes (uses seek if available, otherwise reads)
     pub fn skip(self: *Self, count: u64) !void {
         if (self.seek_fn != null) {
+            if (count > std.math.maxInt(i64)) return VideoError.SeekOutOfRange;
             _ = try self.seek(@intCast(count), .current);
         } else {
             // Read and discard
@@ -212,13 +214,14 @@ pub const BufferSource = struct {
     fn seekImpl(ctx: *anyopaque, offset: i64, whence: SeekWhence) anyerror!u64 {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
-        const new_pos: i64 = switch (whence) {
-            .start => offset,
-            .current => @as(i64, @intCast(self.position)) + offset,
-            .end => @as(i64, @intCast(self.data.len)) + offset,
+        const base: i128 = switch (whence) {
+            .start => 0,
+            .current => @intCast(self.position),
+            .end => @intCast(self.data.len),
         };
+        const new_pos = base + @as(i128, offset);
 
-        if (new_pos < 0 or new_pos > @as(i64, @intCast(self.data.len))) {
+        if (new_pos < 0 or new_pos > @as(i128, @intCast(self.data.len))) {
             return VideoError.SeekOutOfRange;
         }
 
@@ -380,15 +383,15 @@ pub const BufferedSource = struct {
         var dest = buffer;
 
         while (dest.len > 0) {
-            // Check if position is within buffer
+            // Check if position is within buffer (overflow-safe)
             if (self.position >= self.buffer_start and
-                self.position < self.buffer_start + self.buffer_len)
+                self.position - self.buffer_start < self.buffer_len)
             {
-                const buffer_offset = self.position - self.buffer_start;
-                const available = self.buffer_len - @as(usize, @intCast(buffer_offset));
+                const buffer_offset: usize = @intCast(self.position - self.buffer_start);
+                const available = self.buffer_len - buffer_offset;
                 const to_copy = @min(dest.len, available);
 
-                @memcpy(dest[0..to_copy], self.buffer[@intCast(buffer_offset)..][0..to_copy]);
+                @memcpy(dest[0..to_copy], self.buffer[buffer_offset..][0..to_copy]);
 
                 self.position += to_copy;
                 total += to_copy;
@@ -406,16 +409,17 @@ pub const BufferedSource = struct {
     fn seekImpl(ctx: *anyopaque, offset: i64, whence: SeekWhence) anyerror!u64 {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
-        const new_pos: i64 = switch (whence) {
-            .start => offset,
-            .current => @as(i64, @intCast(self.position)) + offset,
+        const base: i128 = switch (whence) {
+            .start => 0,
+            .current => @intCast(self.position),
             .end => blk: {
-                const size = self.inner.size() orelse return VideoError.SeekError;
-                break :blk @as(i64, @intCast(size)) + offset;
+                const sz = self.inner.size() orelse return VideoError.SeekError;
+                break :blk @intCast(sz);
             },
         };
+        const new_pos = base + @as(i128, offset);
 
-        if (new_pos < 0) return VideoError.SeekOutOfRange;
+        if (new_pos < 0 or new_pos > std.math.maxInt(u64)) return VideoError.SeekOutOfRange;
 
         self.position = @intCast(new_pos);
         return self.position;

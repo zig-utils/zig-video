@@ -138,33 +138,37 @@ pub const Frame = struct {
             if (plane.len > 0) allocator.free(plane.*);
         };
 
+        const uv_w: usize = (w + 1) / 2;
+        const uv_h: usize = (h + 1) / 2;
+        const uv_w_u32: u32 = @intCast(uv_w);
+
         switch (format) {
             .yuv420p => {
-                const y_size = w * h;
-                const uv_size = (w / 2) * (h / 2);
+                const y_size = std.math.mul(usize, w, h) catch return error.DimensionsTooLarge;
+                const uv_size = std.math.mul(usize, uv_w, uv_h) catch return error.DimensionsTooLarge;
 
                 frame.planes[0] = try allocator.alloc(u8, y_size);
                 frame.planes[1] = try allocator.alloc(u8, uv_size);
                 frame.planes[2] = try allocator.alloc(u8, uv_size);
 
                 frame.strides[0] = width;
-                frame.strides[1] = width / 2;
-                frame.strides[2] = width / 2;
+                frame.strides[1] = uv_w_u32;
+                frame.strides[2] = uv_w_u32;
             },
             .yuv422p => {
-                const y_size = w * h;
-                const uv_size = (w / 2) * h;
+                const y_size = std.math.mul(usize, w, h) catch return error.DimensionsTooLarge;
+                const uv_size = std.math.mul(usize, uv_w, h) catch return error.DimensionsTooLarge;
 
                 frame.planes[0] = try allocator.alloc(u8, y_size);
                 frame.planes[1] = try allocator.alloc(u8, uv_size);
                 frame.planes[2] = try allocator.alloc(u8, uv_size);
 
                 frame.strides[0] = width;
-                frame.strides[1] = width / 2;
-                frame.strides[2] = width / 2;
+                frame.strides[1] = uv_w_u32;
+                frame.strides[2] = uv_w_u32;
             },
             .yuv444p => {
-                const size = w * h;
+                const size = std.math.mul(usize, w, h) catch return error.DimensionsTooLarge;
 
                 frame.planes[0] = try allocator.alloc(u8, size);
                 frame.planes[1] = try allocator.alloc(u8, size);
@@ -175,39 +179,44 @@ pub const Frame = struct {
                 frame.strides[2] = width;
             },
             .nv12, .nv21 => {
-                const y_size = w * h;
-                const uv_size = w * (h / 2);
+                const y_size = std.math.mul(usize, w, h) catch return error.DimensionsTooLarge;
+                const uv_stride = std.math.mul(u32, uv_w_u32, 2) catch return error.DimensionsTooLarge;
+                const uv_size = std.math.mul(usize, uv_stride, uv_h) catch return error.DimensionsTooLarge;
 
                 frame.planes[0] = try allocator.alloc(u8, y_size);
                 frame.planes[1] = try allocator.alloc(u8, uv_size);
 
                 frame.strides[0] = width;
-                frame.strides[1] = width;
+                frame.strides[1] = uv_stride;
             },
             .rgb24, .bgr24 => {
-                const size = w * h * 3;
+                const stride = std.math.mul(u32, width, 3) catch return error.DimensionsTooLarge;
+                const size = std.math.mul(usize, stride, h) catch return error.DimensionsTooLarge;
                 frame.planes[0] = try allocator.alloc(u8, size);
-                frame.strides[0] = width * 3;
+                frame.strides[0] = stride;
             },
             .rgba32, .bgra32, .argb32 => {
-                const size = w * h * 4;
+                const stride = std.math.mul(u32, width, 4) catch return error.DimensionsTooLarge;
+                const size = std.math.mul(usize, stride, h) catch return error.DimensionsTooLarge;
                 frame.planes[0] = try allocator.alloc(u8, size);
-                frame.strides[0] = width * 4;
+                frame.strides[0] = stride;
             },
             .yuyv, .uyvy, .yvyu, .vyuy => {
-                const size = w * h * 2;
+                const stride = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                const size = std.math.mul(usize, stride, h) catch return error.DimensionsTooLarge;
                 frame.planes[0] = try allocator.alloc(u8, size);
-                frame.strides[0] = width * 2;
+                frame.strides[0] = stride;
             },
             .gray8 => {
-                const size = w * h;
+                const size = std.math.mul(usize, w, h) catch return error.DimensionsTooLarge;
                 frame.planes[0] = try allocator.alloc(u8, size);
                 frame.strides[0] = width;
             },
             .gray16 => {
-                const size = w * h * 2;
+                const stride = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                const size = std.math.mul(usize, stride, h) catch return error.DimensionsTooLarge;
                 frame.planes[0] = try allocator.alloc(u8, size);
-                frame.strides[0] = width * 2;
+                frame.strides[0] = stride;
             },
         }
 
@@ -261,11 +270,24 @@ pub fn convertInPlace(src: *const Frame, dst: *Frame) !void {
         const view = try packed_yuv422.View.init(src.planes[0], src.width, src.height, src.strides[0], layout422(src.format));
         return view.copy(dst.planes[0], dst.strides[0], layout422(dst.format));
     }
-    // Handle same format (just copy)
+    // Handle same format (copy plane-by-plane, respecting differing strides)
     if (src.format == dst.format) {
         for (0..4) |i| {
-            if (src.planes[i].len > 0) {
+            if (src.planes[i].len == 0) continue;
+            if (src.strides[i] == dst.strides[i] and src.planes[i].len == dst.planes[i].len) {
                 @memcpy(dst.planes[i], src.planes[i]);
+            } else {
+                const src_stride: usize = src.strides[i];
+                const dst_stride: usize = dst.strides[i];
+                const copy_row = @min(src_stride, dst_stride);
+                if (copy_row == 0) continue;
+                const rows = @min(src.planes[i].len / src_stride, dst.planes[i].len / dst_stride);
+                for (0..rows) |r| {
+                    @memcpy(
+                        dst.planes[i][r * dst_stride ..][0..copy_row],
+                        src.planes[i][r * src_stride ..][0..copy_row],
+                    );
+                }
             }
         }
         return;
@@ -367,11 +389,13 @@ const YuvPixel = struct { y: u8, u: u8, v: u8 };
 const RgbaPixel = struct { r: u8, g: u8, b: u8, a: u8 };
 
 fn getYuvPixel(frame: *const Frame, x: u32, y: u32) YuvPixel {
+    const xu: usize = x;
+    const yu: usize = y;
     switch (frame.format) {
         .yuv420p => {
-            const y_idx = y * frame.strides[0] + x;
-            const uv_x = x / 2;
-            const uv_y = y / 2;
+            const y_idx = yu * frame.strides[0] + xu;
+            const uv_x = xu / 2;
+            const uv_y = yu / 2;
             const u_idx = uv_y * frame.strides[1] + uv_x;
             const v_idx = uv_y * frame.strides[2] + uv_x;
 
@@ -382,10 +406,10 @@ fn getYuvPixel(frame: *const Frame, x: u32, y: u32) YuvPixel {
             };
         },
         .yuv422p => {
-            const y_idx = y * frame.strides[0] + x;
-            const uv_x = x / 2;
-            const u_idx = y * frame.strides[1] + uv_x;
-            const v_idx = y * frame.strides[2] + uv_x;
+            const y_idx = yu * frame.strides[0] + xu;
+            const uv_x = xu / 2;
+            const u_idx = yu * frame.strides[1] + uv_x;
+            const v_idx = yu * frame.strides[2] + uv_x;
 
             return .{
                 .y = frame.planes[0][y_idx],
@@ -394,7 +418,7 @@ fn getYuvPixel(frame: *const Frame, x: u32, y: u32) YuvPixel {
             };
         },
         .yuv444p => {
-            const idx = y * frame.strides[0] + x;
+            const idx = yu * frame.strides[0] + xu;
             return .{
                 .y = frame.planes[0][idx],
                 .u = frame.planes[1][idx],
@@ -402,9 +426,9 @@ fn getYuvPixel(frame: *const Frame, x: u32, y: u32) YuvPixel {
             };
         },
         .nv12 => {
-            const y_idx = y * frame.strides[0] + x;
-            const uv_x = (x / 2) * 2;
-            const uv_y = y / 2;
+            const y_idx = yu * frame.strides[0] + xu;
+            const uv_x = (xu / 2) * 2;
+            const uv_y = yu / 2;
             const uv_idx = uv_y * frame.strides[1] + uv_x;
 
             return .{
@@ -414,9 +438,9 @@ fn getYuvPixel(frame: *const Frame, x: u32, y: u32) YuvPixel {
             };
         },
         .nv21 => {
-            const y_idx = y * frame.strides[0] + x;
-            const uv_x = (x / 2) * 2;
-            const uv_y = y / 2;
+            const y_idx = yu * frame.strides[0] + xu;
+            const uv_x = (xu / 2) * 2;
+            const uv_y = yu / 2;
             const uv_idx = uv_y * frame.strides[1] + uv_x;
 
             return .{

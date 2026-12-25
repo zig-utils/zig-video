@@ -96,7 +96,7 @@ pub const CropFilter = struct {
         // Handle UV planes for YUV formats
         if (input.format == .yuv420p or input.format == .yuv422p or input.format == .yuv444p) {
             const chroma_x = getChromaOffset(input.format, self.x);
-            const chroma_y = getChromaOffset(input.format, self.y);
+            const chroma_y = getChromaOffsetY(input.format, self.y);
             const chroma_width = getChromaDim(input.format, self.width);
             const chroma_height = getChromaDimY(input.format, self.height);
 
@@ -156,16 +156,23 @@ fn getChromaOffset(format: PixelFormat, luma_offset: u32) usize {
     };
 }
 
+fn getChromaOffsetY(format: PixelFormat, luma_offset: u32) usize {
+    return switch (format) {
+        .yuv420p => luma_offset / 2,
+        else => luma_offset,
+    };
+}
+
 fn getChromaDim(format: PixelFormat, luma_dim: u32) usize {
     return switch (format) {
-        .yuv420p, .yuv422p => luma_dim / 2,
+        .yuv420p, .yuv422p => (luma_dim + 1) / 2,
         else => luma_dim,
     };
 }
 
 fn getChromaDimY(format: PixelFormat, luma_height: u32) usize {
     return switch (format) {
-        .yuv420p => luma_height / 2,
+        .yuv420p => (luma_height + 1) / 2,
         else => luma_height,
     };
 }
