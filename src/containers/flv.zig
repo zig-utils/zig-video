@@ -136,7 +136,7 @@ pub const FlvTag = struct {
     pub fn parse(data: []const u8) ?FlvTag {
         if (data.len < FLV_TAG_HEADER_SIZE) return null;
 
-        const tag_type: FlvTagType = @enumFromInt(data[0]);
+        const tag_type: FlvTagType = @fromBackingInt(@intCast(data[0]));
 
         // Data size (24-bit big-endian)
         const data_size = (@as(u24, data[1]) << 16) |
@@ -188,8 +188,8 @@ pub const FlvAudioData = struct {
         if (data.len < 1) return null;
 
         const header = data[0];
-        const codec: FlvAudioCodec = @enumFromInt(@as(u4, @truncate(header >> 4)));
-        const sample_rate: FlvAudioSampleRate = @enumFromInt(@as(u2, @truncate(header >> 2)));
+        const codec: FlvAudioCodec = @fromBackingInt(@intCast(@as(u4, @truncate(header >> 4))));
+        const sample_rate: FlvAudioSampleRate = @fromBackingInt(@intCast(@as(u2, @truncate(header >> 2))));
         const sample_size: u1 = @truncate((header >> 1) & 0x01);
         const channels: u1 = @truncate(header & 0x01);
 
@@ -242,8 +242,8 @@ pub const FlvVideoData = struct {
         if (data.len < 1) return null;
 
         const header = data[0];
-        const frame_type: FlvVideoFrameType = @enumFromInt(@as(u4, @truncate(header >> 4)));
-        const codec: FlvVideoCodec = @enumFromInt(@as(u4, @truncate(header)));
+        const frame_type: FlvVideoFrameType = @fromBackingInt(@intCast(@as(u4, @truncate(header >> 4))));
+        const codec: FlvVideoCodec = @fromBackingInt(@intCast(@as(u4, @truncate(header))));
 
         var video_data_start: usize = 1;
         var avc_packet_type: ?AvcPacketType = null;
@@ -252,7 +252,7 @@ pub const FlvVideoData = struct {
         // AVC/HEVC have additional header
         if (codec == .avc or codec == .hevc) {
             if (data.len < 5) return null;
-            avc_packet_type = @enumFromInt(data[1]);
+            avc_packet_type = @fromBackingInt(@intCast(data[1]));
 
             // Composition time offset (24-bit signed)
             const ct_bytes = data[2..5];
@@ -392,7 +392,7 @@ pub fn parseMetadata(data: []const u8, allocator: Allocator) ?FlvMetadata {
     if (data.len < 3) return null;
 
     // First byte is AMF type (should be string "onMetaData")
-    if (data[0] != @intFromEnum(AmfType.string)) return null;
+    if (data[0] != @backingInt(AmfType.string)) return null;
 
     const name_result = parseAmfString(data[1..]) orelse return null;
     if (!std.mem.eql(u8, name_result.value, "onMetaData")) return null;
@@ -403,7 +403,7 @@ pub fn parseMetadata(data: []const u8, allocator: Allocator) ?FlvMetadata {
     // Second value is typically ECMA array or object
     if (offset >= data.len) return meta;
 
-    const value_type: AmfType = @enumFromInt(data[offset]);
+    const value_type: AmfType = @fromBackingInt(@intCast(data[offset]));
     offset += 1;
 
     if (value_type == .ecma_array) {
@@ -421,7 +421,7 @@ pub fn parseMetadata(data: []const u8, allocator: Allocator) ?FlvMetadata {
         if (offset >= data.len) break;
 
         // Read value type and value
-        const val_type: AmfType = @enumFromInt(data[offset]);
+        const val_type: AmfType = @fromBackingInt(@intCast(data[offset]));
         offset += 1;
 
         switch (val_type) {
@@ -656,7 +656,7 @@ pub const FlvMuxer = struct {
         var tag_header: [FLV_TAG_HEADER_SIZE]u8 = undefined;
 
         // Tag type
-        tag_header[0] = @intFromEnum(FlvTagType.video);
+        tag_header[0] = @backingInt(FlvTagType.video);
 
         // Data size (1 byte video header + optional 4 bytes AVC header + data)
         var extra_header_size: usize = 1;
@@ -682,7 +682,7 @@ pub const FlvMuxer = struct {
         try self.buffer.appendSlice(self.allocator, &tag_header);
 
         // Video tag data header
-        const video_header = (@as(u8, @intFromEnum(frame_type)) << 4) | @as(u8, @intFromEnum(codec));
+        const video_header = (@as(u8, @backingInt(frame_type)) << 4) | @as(u8, @backingInt(codec));
         try self.buffer.append(self.allocator, video_header);
 
         // AVC/HEVC specific header
@@ -719,7 +719,7 @@ pub const FlvMuxer = struct {
         var tag_header: [FLV_TAG_HEADER_SIZE]u8 = undefined;
 
         // Tag type
-        tag_header[0] = @intFromEnum(FlvTagType.audio);
+        tag_header[0] = @backingInt(FlvTagType.audio);
 
         // Data size
         var extra_header_size: usize = 1;
@@ -745,8 +745,8 @@ pub const FlvMuxer = struct {
         try self.buffer.appendSlice(self.allocator, &tag_header);
 
         // Audio tag header
-        const audio_header = (@as(u8, @intFromEnum(codec)) << 4) |
-            (@as(u8, @intFromEnum(sample_rate)) << 2) |
+        const audio_header = (@as(u8, @backingInt(codec)) << 4) |
+            (@as(u8, @backingInt(sample_rate)) << 2) |
             (@as(u8, sample_size) << 1) |
             channels;
         try self.buffer.append(self.allocator, audio_header);

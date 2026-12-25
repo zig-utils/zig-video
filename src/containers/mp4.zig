@@ -128,7 +128,7 @@ pub const BoxType = enum(u32) {
 
     pub fn toBytes(self: BoxType) [4]u8 {
         var bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &bytes, @intFromEnum(self), .big);
+        std.mem.writeInt(u32, &bytes, @backingInt(self), .big);
         return bytes;
     }
 };

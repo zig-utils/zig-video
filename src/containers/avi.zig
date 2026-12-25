@@ -24,11 +24,11 @@ pub const Avi = struct {
         _,
 
         pub fn fromBytes(bytes: [4]u8) FourCC {
-            return @enumFromInt(@as(u32, bytes[0]) | (@as(u32, bytes[1]) << 8) | (@as(u32, bytes[2]) << 16) | (@as(u32, bytes[3]) << 24));
+            return @fromBackingInt(@intCast(@as(u32, bytes[0]) | (@as(u32, bytes[1]) << 8) | (@as(u32, bytes[2]) << 16) | (@as(u32, bytes[3]) << 24)));
         }
 
         pub fn toBytes(self: FourCC) [4]u8 {
-            const val = @intFromEnum(self);
+            const val = @backingInt(self);
             return [4]u8{
                 @truncate(val),
                 @truncate(val >> 8),

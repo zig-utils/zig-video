@@ -179,7 +179,7 @@ pub const GifReader = struct {
         if (disposal > 3 or self.data[self.offset + 5] != 0) return error.InvalidGraphicControl;
         self.pending_control = .{
             .delay = std.mem.readInt(u16, self.data[self.offset + 2 ..][0..2], .little),
-            .disposal = @enumFromInt(disposal),
+            .disposal = @fromBackingInt(@intCast(disposal)),
             .transparent = fields & 1 != 0,
             .index = self.data[self.offset + 4],
         };
@@ -540,7 +540,7 @@ pub const GifWriter = struct {
         try writer.writeByte(0x21); // Extension
         try writer.writeByte(0xF9); // Graphic control
         try writer.writeByte(4); // Block size
-        const disposal: u8 = @as(u8, @intFromEnum(frame.disposal_method)) << 2;
+        const disposal: u8 = @as(u8, @backingInt(frame.disposal_method)) << 2;
         try writer.writeByte(disposal);
         try writer.writeInt(u16, frame.delay_centiseconds, .little);
         try writer.writeByte(0); // Transparent color index
