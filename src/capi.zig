@@ -26,6 +26,18 @@ pub const ProbeInfoC = extern struct {
     subtitle_tracks: u16 = 0,
 };
 
+pub const ImageRgb24C = extern struct {
+    pixels: ?[*]u8 = null,
+    byte_len: usize = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+};
+
+pub const BytesC = extern struct {
+    data: ?[*]u8 = null,
+    len: usize = 0,
+};
+
 threadlocal var last_err_buf: [256]u8 = @splat(0);
 
 fn setLastError(msg: []const u8) void {
@@ -207,6 +219,71 @@ export fn zig_video_rgba_to_yuv420p_v1(
         }
     }
     return .ok;
+}
+
+export fn zig_video_encode_mjpeg_v1(
+    rgb24: ?[*]const u8,
+    width: u32,
+    height: u32,
+    quality: u8,
+    out_jpeg: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = rgb24 orelse return .invalid_argument;
+    const out = out_jpeg orelse return .invalid_argument;
+    if (width == 0 or height == 0 or width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) {
+        return .invalid_argument;
+    }
+    const byte_len = std.math.mul(usize, std.math.mul(usize, width, height) catch return .invalid_argument, 3) catch return .invalid_argument;
+
+    const enc = video.MjpegEncoder.init(capiAllocator(), .{
+        .quality = if (quality == 0) 85 else quality,
+        .chroma_subsampling = .yuv420,
+    });
+    const encoded = enc.encodeRgb24(src[0..byte_len], @intCast(width), @intCast(height)) catch |e| return mapError(e);
+    out.* = .{ .data = encoded.ptr, .len = encoded.len };
+    return .ok;
+}
+
+export fn zig_video_decode_mjpeg_v1(
+    jpeg_bytes: ?[*]const u8,
+    len: usize,
+    out_image: ?*ImageRgb24C,
+) Status {
+    clearLastError();
+    const src = jpeg_bytes orelse return .invalid_argument;
+    const out = out_image orelse return .invalid_argument;
+    if (len == 0) return .invalid_argument;
+
+    var dec = video.MjpegDecoder.init(capiAllocator());
+    const pixels = dec.decodeFrame(src[0..len]) catch |e| return mapError(e);
+    const info = dec.frame_info orelse {
+        capiAllocator().free(pixels);
+        return .invalid_format;
+    };
+    out.* = .{
+        .pixels = pixels.ptr,
+        .byte_len = pixels.len,
+        .width = info.width,
+        .height = info.height,
+    };
+    return .ok;
+}
+
+export fn zig_video_bytes_free_v1(buf: ?*BytesC) void {
+    const b = buf orelse return;
+    if (b.data) |p| {
+        if (b.len > 0) capiAllocator().free(p[0..b.len]);
+    }
+    b.* = .{};
+}
+
+export fn zig_video_image_free_v1(image: ?*ImageRgb24C) void {
+    const img = image orelse return;
+    if (img.pixels) |p| {
+        if (img.byte_len > 0) capiAllocator().free(p[0..img.byte_len]);
+    }
+    img.* = .{};
 }
 
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {

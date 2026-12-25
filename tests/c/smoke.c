@@ -37,5 +37,24 @@ int main(void) {
     if (rgba_out[3] != 255) {
         return 7;
     }
-    return 0;
+
+    uint8_t rgb8x8[8 * 8 * 3];
+    for (int i = 0; i < 8 * 8; i++) {
+        rgb8x8[i * 3 + 0] = 200;
+        rgb8x8[i * 3 + 1] = 100;
+        rgb8x8[i * 3 + 2] = 50;
+    }
+    zig_video_bytes jpeg = {0};
+    if (zig_video_encode_mjpeg_v1(rgb8x8, 8, 8, 90, &jpeg) != ZIG_VIDEO_OK || jpeg.len == 0) {
+        return 8;
+    }
+    zig_video_image_rgb24 decoded = {0};
+    if (zig_video_decode_mjpeg_v1(jpeg.data, jpeg.len, &decoded) != ZIG_VIDEO_OK) {
+        zig_video_bytes_free_v1(&jpeg);
+        return 9;
+    }
+    int ok = (decoded.width == 8 && decoded.height == 8 && decoded.byte_len == 8 * 8 * 3);
+    zig_video_image_free_v1(&decoded);
+    zig_video_bytes_free_v1(&jpeg);
+    return ok ? 0 : 10;
 }

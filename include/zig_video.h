@@ -69,6 +69,18 @@ zig_video_status zig_video_yuv420p_to_rgba_v1(
     size_t out_len
 );
 
+typedef struct zig_video_image_rgb24 {
+    uint8_t *pixels;
+    size_t byte_len;
+    uint32_t width;
+    uint32_t height;
+} zig_video_image_rgb24;
+
+typedef struct zig_video_bytes {
+    uint8_t *data;
+    size_t len;
+} zig_video_bytes;
+
 zig_video_status zig_video_rgba_to_yuv420p_v1(
     const uint8_t *rgba,
     uint32_t width,
@@ -77,6 +89,23 @@ zig_video_status zig_video_rgba_to_yuv420p_v1(
     uint8_t *out_u,
     uint8_t *out_v
 );
+
+zig_video_status zig_video_encode_mjpeg_v1(
+    const uint8_t *rgb24,
+    uint32_t width,
+    uint32_t height,
+    uint8_t quality,
+    zig_video_bytes *out_jpeg
+);
+
+zig_video_status zig_video_decode_mjpeg_v1(
+    const uint8_t *jpeg_bytes,
+    size_t len,
+    zig_video_image_rgb24 *out_image
+);
+
+void zig_video_bytes_free_v1(zig_video_bytes *buf);
+void zig_video_image_free_v1(zig_video_image_rgb24 *image);
 
 #ifdef __cplusplus
 }
