@@ -64,7 +64,7 @@ pub const RtcpHeader = struct {
             .version = @truncate(data[0] >> 6),
             .padding = (data[0] & 0x20) != 0,
             .count = @truncate(data[0] & 0x1F),
-            .packet_type = @enumFromInt(data[1]),
+            .packet_type = @fromBackingInt(@intCast(data[1])),
             .length = std.mem.readInt(u16, data[2..4], .big),
         };
     }

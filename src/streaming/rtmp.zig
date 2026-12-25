@@ -52,16 +52,16 @@ pub const ChunkBasicHeader = struct {
         if (out.len < required) return 0;
         if (self.chunk_stream_id < 64) {
             // 1 byte form
-            out[0] = (@as(u8, @intFromEnum(self.format)) << 6) | @as(u8, @intCast(self.chunk_stream_id));
+            out[0] = (@as(u8, @backingInt(self.format)) << 6) | @as(u8, @intCast(self.chunk_stream_id));
             return 1;
         } else if (self.chunk_stream_id < 320) {
             // 2 byte form
-            out[0] = (@as(u8, @intFromEnum(self.format)) << 6);
+            out[0] = (@as(u8, @backingInt(self.format)) << 6);
             out[1] = @intCast(self.chunk_stream_id - 64);
             return 2;
         } else {
             // 3 byte form
-            out[0] = (@as(u8, @intFromEnum(self.format)) << 6) | 1;
+            out[0] = (@as(u8, @backingInt(self.format)) << 6) | 1;
             const id_minus_64 = self.chunk_stream_id - 64;
             out[1] = @intCast(id_minus_64 & 0xFF);
             out[2] = @intCast((id_minus_64 >> 8) & 0xFF);
@@ -72,7 +72,7 @@ pub const ChunkBasicHeader = struct {
     pub fn decode(data: []const u8) ?struct { header: ChunkBasicHeader, bytes_read: usize } {
         if (data.len < 1) return null;
 
-        const fmt: ChunkFormat = @enumFromInt(@as(u2, @truncate(data[0] >> 6)));
+        const fmt: ChunkFormat = @fromBackingInt(@intCast(@as(u2, @truncate(data[0] >> 6))));
         const cs_id_low = data[0] & 0x3F;
 
         if (cs_id_low == 0) {
@@ -418,27 +418,27 @@ pub const Amf0Value = union(enum) {
     undefined: void,
 
     pub fn encodeNumber(value: f64, out: []u8) usize {
-        out[0] = @intFromEnum(Amf0Type.number);
+        out[0] = @backingInt(Amf0Type.number);
         const bits: u64 = @bitCast(value);
         std.mem.writeInt(u64, out[1..9], bits, .big);
         return 9;
     }
 
     pub fn encodeString(value: []const u8, out: []u8) usize {
-        out[0] = @intFromEnum(Amf0Type.string);
+        out[0] = @backingInt(Amf0Type.string);
         std.mem.writeInt(u16, out[1..3], @intCast(value.len), .big);
         @memcpy(out[3 .. 3 + value.len], value);
         return 3 + value.len;
     }
 
     pub fn encodeBoolean(value: bool, out: []u8) usize {
-        out[0] = @intFromEnum(Amf0Type.boolean);
+        out[0] = @backingInt(Amf0Type.boolean);
         out[1] = if (value) 1 else 0;
         return 2;
     }
 
     pub fn encodeNull(out: []u8) usize {
-        out[0] = @intFromEnum(Amf0Type.null);
+        out[0] = @backingInt(Amf0Type.null);
         return 1;
     }
 };

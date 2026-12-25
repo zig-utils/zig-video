@@ -331,10 +331,7 @@ pub const Playlist = struct {
         var attr_iter = AttributeIterator.init(attrs);
         while (attr_iter.next()) |attr| {
             if (std.mem.eql(u8, attr.key, "TYPE")) {
-                if (std.mem.eql(u8, attr.value, "AUDIO")) rendition.type_ = .audio
-                else if (std.mem.eql(u8, attr.value, "VIDEO")) rendition.type_ = .video
-                else if (std.mem.eql(u8, attr.value, "SUBTITLES")) rendition.type_ = .subtitles
-                else if (std.mem.eql(u8, attr.value, "CLOSED-CAPTIONS")) rendition.type_ = .closed_captions;
+                if (std.mem.eql(u8, attr.value, "AUDIO")) rendition.type_ = .audio else if (std.mem.eql(u8, attr.value, "VIDEO")) rendition.type_ = .video else if (std.mem.eql(u8, attr.value, "SUBTITLES")) rendition.type_ = .subtitles else if (std.mem.eql(u8, attr.value, "CLOSED-CAPTIONS")) rendition.type_ = .closed_captions;
             } else if (std.mem.eql(u8, attr.key, "URI")) {
                 rendition.uri = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "GROUP-ID")) {
@@ -380,10 +377,7 @@ pub const Playlist = struct {
         var attr_iter = AttributeIterator.init(attrs);
         while (attr_iter.next()) |attr| {
             if (std.mem.eql(u8, attr.key, "METHOD")) {
-                if (std.mem.eql(u8, attr.value, "NONE")) key.method = .none
-                else if (std.mem.eql(u8, attr.value, "AES-128")) key.method = .aes_128
-                else if (std.mem.eql(u8, attr.value, "SAMPLE-AES")) key.method = .sample_aes
-                else if (std.mem.eql(u8, attr.value, "SAMPLE-AES-CTR")) key.method = .sample_aes_ctr;
+                if (std.mem.eql(u8, attr.value, "NONE")) key.method = .none else if (std.mem.eql(u8, attr.value, "AES-128")) key.method = .aes_128 else if (std.mem.eql(u8, attr.value, "SAMPLE-AES")) key.method = .sample_aes else if (std.mem.eql(u8, attr.value, "SAMPLE-AES-CTR")) key.method = .sample_aes_ctr;
             } else if (std.mem.eql(u8, attr.key, "URI")) {
                 key.uri = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "IV")) {
