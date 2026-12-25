@@ -187,21 +187,22 @@ pub const WssDecoder = struct {
         // Start code: 111000111000 (not 100011100011)
         // Then 14 data bits
 
-        if (vbi_data.len < 29) return error.InsufficientData; // Need at least 12 + 14 + parity bits
+        if (vbi_data.len < 4) return error.InsufficientData; // 12-bit start + 14-bit data = 26 bits (4 bytes)
 
         // Simplified decoding - in practice would need proper BPSK demodulation
         // Here we assume bits are already extracted
 
         var data_bits: u14 = 0;
-        var bit_index: u5 = 0;
+        var bit_index: u4 = 0;
 
         // Skip start code (12 bits)
-        const start_offset = 12;
+        const start_offset: usize = 12;
 
         // Extract 14 data bits
         while (bit_index < 14) : (bit_index += 1) {
-            const byte_index = (start_offset + bit_index) / 8;
-            const bit_offset: u3 = @truncate((start_offset + bit_index) % 8);
+            const total_bit = start_offset + bit_index;
+            const byte_index = total_bit / 8;
+            const bit_offset: u3 = @truncate(total_bit % 8);
 
             if (byte_index >= vbi_data.len) return error.InsufficientData;
 
@@ -368,4 +369,49 @@ pub fn wssToAfd(wss: Wss.Data) u4 {
         .full_14_9_center => 0b1011, // Full frame 14:9
         else => 0b1000, // Same as coded frame (default)
     };
+}
+
+test "WSS encode/decode, VBI round-trip, detector, and AFD mapping" {
+    const wss = Wss.Data{
+        .aspect_ratio = .full_16_9_anamorphic,
+        .camera_mode = .film,
+        .color_coding = .normal_pal,
+        .helper_signals = .no_helper,
+        .subtitles = .subtitles_in_teletext,
+        .surround_sound = .surround_sound,
+        .copyright = .copyright_asserted,
+        .copy_protection = .copy_restricted,
+    };
+
+    const word = WssDecoder.encode(wss);
+    const decoded = WssDecoder.decode(word);
+    try std.testing.expectEqual(wss.aspect_ratio, decoded.aspect_ratio);
+    try std.testing.expect(decoded.isFilm());
+    try std.testing.expect(decoded.hasSubtitles());
+    try std.testing.expect(decoded.hasSurroundSound());
+    try std.testing.expect(decoded.isCopyProtected());
+    try std.testing.expect(WssDecoder.validate(decoded));
+
+    const vbi = try WssDecoder.encodeToVbi(wss, std.testing.allocator);
+    defer std.testing.allocator.free(vbi);
+    const vbi_bits = try WssDecoder.decodeFromVbi(vbi);
+    try std.testing.expectEqual(word, vbi_bits);
+
+    try std.testing.expectEqual(@as(u4, 0b1010), wssToAfd(wss));
+
+    var det = WssDetector.init();
+    det.processFrame(word);
+    det.processFrame(WssDecoder.encode(.{
+        .aspect_ratio = .full_4_3,
+        .camera_mode = .camera,
+        .color_coding = .normal_pal,
+        .helper_signals = .no_helper,
+        .subtitles = .no_subtitles,
+        .surround_sound = .no_surround,
+        .copyright = .no_copyright,
+        .copy_protection = .copy_allowed,
+    }));
+    const stats = det.getStats();
+    try std.testing.expectEqual(@as(u64, 2), stats.valid_wss_count);
+    try std.testing.expectEqual(@as(u64, 1), stats.wss_change_count);
 }

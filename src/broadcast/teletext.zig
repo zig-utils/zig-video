@@ -117,12 +117,18 @@ pub const TeletextDecoder = struct {
     }
 
     pub fn deinit(self: *TeletextDecoder) void {
+        var it = self.page_buffer.valueIterator();
+        while (it.next()) |page| {
+            if (page.enhancement) |enh| {
+                self.allocator.free(enh.triplets);
+            }
+        }
         self.page_buffer.deinit();
     }
 
-    /// Decode a teletext packet from VBI line data (42 bytes)
+    /// Decode a teletext packet from VBI line data (44 bytes: 2 framing + 2 MRAG + 40 payload)
     pub fn decodePacket(self: *TeletextDecoder, vbi_data: []const u8) !?Teletext.Packet {
-        if (vbi_data.len < 42) return error.InvalidPacketSize;
+        if (vbi_data.len < 44) return error.InvalidPacketSize;
 
         // Clock run-in and framing code are first 2 bytes, skip them
         const data = vbi_data[2..];
@@ -132,10 +138,14 @@ pub const TeletextDecoder = struct {
         const magazine: Teletext.Magazine = @truncate(mag_addr & 0x07);
         const packet_number: u5 = @truncate((mag_addr >> 3) & 0x1F);
 
-        // Remaining 40 bytes are data (odd parity encoded)
+        // Remaining 40 bytes: packet 0 bytes 0..8 are Hamming 8/4; text bytes are odd parity
         var packet_data: [40]u8 = undefined;
         for (0..40) |i| {
-            packet_data[i] = try self.decodeOddParity(data[2 + i]);
+            if (packet_number == 0 and i < 8) {
+                packet_data[i] = data[2 + i];
+            } else {
+                packet_data[i] = try self.decodeOddParity(data[2 + i]);
+            }
         }
 
         return Teletext.Packet{
@@ -195,7 +205,7 @@ pub const TeletextDecoder = struct {
             .magazine_serial = (c7_c10 & 0x01) != 0,
         };
 
-        const language: u3 = @truncate((c7_c10 >> 1) & 0x07);
+        const language: u3 = @truncate(@as(u8, @intCast(c7_c10)) >> 1);
 
         // Create new page
         var page = Teletext.Page{
@@ -228,8 +238,13 @@ pub const TeletextDecoder = struct {
 
         self.current_page = page;
 
-        // Store in page buffer
+        // Store in page buffer (free any previous enhancement on replacement)
         const page_key = (@as(u32, packet.magazine) << 8) | page_number;
+        if (self.page_buffer.get(page_key)) |old_page| {
+            if (old_page.enhancement) |enh| {
+                self.allocator.free(enh.triplets);
+            }
+        }
         try self.page_buffer.put(page_key, page);
     }
 
@@ -266,6 +281,9 @@ pub const TeletextDecoder = struct {
                 try triplets.append(self.allocator, triplet);
             }
 
+            if (page.enhancement) |old_enh| {
+                self.allocator.free(old_enh.triplets);
+            }
             page.enhancement = .{ .triplets = try triplets.toOwnedSlice(self.allocator) };
 
             // Update stored page
@@ -340,46 +358,60 @@ pub const TeletextDecoder = struct {
         return data;
     }
 
-    /// Hamming 8/4 decode lookup (returns -1 on error)
+    /// Encode a 4-bit nibble using ETSI EN 300 706 Hamming 8/4
+    pub fn hamming84Encode(nibble: u4) u8 {
+        const d1: u8 = nibble & 1;
+        const d2: u8 = (nibble >> 1) & 1;
+        const d3: u8 = (nibble >> 2) & 1;
+        const d4: u8 = (nibble >> 3) & 1;
+        const p1: u8 = 1 ^ d1 ^ d3 ^ d4;
+        const p2: u8 = 1 ^ d1 ^ d2 ^ d4;
+        const p3: u8 = 1 ^ d1 ^ d2 ^ d3;
+        const p4: u8 = 1 ^ p1 ^ d1 ^ p2 ^ d2 ^ p3 ^ d3 ^ d4;
+        return p1 | (d1 << 1) | (p2 << 2) | (d2 << 3) | (p3 << 4) | (d3 << 5) | (p4 << 6) | (d4 << 7);
+    }
+
+    /// Encode an ASCII byte with odd parity in bit 7
+    pub fn encodeOddParity(char: u8) u8 {
+        const data = char & 0x7F;
+        const ones = @popCount(data);
+        return if ((ones & 1) == 0) (data | 0x80) else data;
+    }
+
+    /// Hamming 8/4 decode lookup per ETSI EN 300 706 (returns -1 on uncorrectable double-bit error)
     fn hamming84Decode(byte: u8) i8 {
-        // Hamming 8/4 syndrome table
-        const SYNDROMES = [16]u8{
-            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-            0x0e, 0x0b, 0x0d, 0x07, 0x15, 0x16, 0x19, 0x1a,
-        };
+        const b0: u8 = (byte >> 0) & 1; // p1
+        const b1: u8 = (byte >> 1) & 1; // d1
+        const b2: u8 = (byte >> 2) & 1; // p2
+        const b3: u8 = (byte >> 3) & 1; // d2
+        const b4: u8 = (byte >> 4) & 1; // p3
+        const b5: u8 = (byte >> 5) & 1; // d3
+        const b6: u8 = (byte >> 6) & 1; // p4
+        const b7: u8 = (byte >> 7) & 1; // d4
 
-        // Calculate syndrome
-        var syndrome: u8 = 0;
-        var temp = byte;
-        var bit: u8 = 0;
-        while (bit < 8) : (bit += 1) {
-            if ((temp & 1) != 0) {
-                syndrome ^= SYNDROMES[bit];
-            }
-            temp >>= 1;
+        const a: u8 = b0 ^ b1 ^ b5 ^ b7; // must be 1
+        const b: u8 = b1 ^ b2 ^ b3 ^ b7; // must be 1
+        const c: u8 = b1 ^ b3 ^ b4 ^ b5; // must be 1
+        const d: u8 = b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5 ^ b6 ^ b7; // must be 1
+
+        if (a == 1 and b == 1 and c == 1 and d == 1) {
+            return @intCast(b1 | (b3 << 1) | (b5 << 2) | (b7 << 3));
         }
-
-        // No error
-        if (syndrome == 0) {
-            return @intCast(((byte & 0x02) >> 1) |
-                ((byte & 0x08) >> 2) |
-                ((byte & 0x20) >> 3) |
-                ((byte & 0x80) >> 4));
+        if (d == 1) {
+            // Even number of bit errors (>= 2): uncorrectable
+            return -1;
         }
-
-        // Single bit error - correct it
-        for (SYNDROMES, 0..) |syn, i| {
-            if (syndrome == syn) {
-                const corrected = byte ^ (@as(u8, 1) << @intCast(i));
-                return @intCast(((corrected & 0x02) >> 1) |
-                    ((corrected & 0x08) >> 2) |
-                    ((corrected & 0x20) >> 3) |
-                    ((corrected & 0x80) >> 4));
-            }
+        // Single-bit error: flip affected data bit if syndrome points to d1..d4
+        var val: u8 = b1 | (b3 << 1) | (b5 << 2) | (b7 << 3);
+        const syn: u3 = @truncate((a << 2) | (b << 1) | c);
+        switch (syn) {
+            0b000 => val ^= 0x01, // d1 error
+            0b100 => val ^= 0x02, // d2 error
+            0b010 => val ^= 0x04, // d3 error
+            0b001 => val ^= 0x08, // d4 error
+            else => {}, // Parity bit error; data bits intact
         }
-
-        // Uncorrectable error
-        return -1;
+        return @intCast(val);
     }
 
     /// Get a specific page from buffer
@@ -410,3 +442,58 @@ pub const TeletextDecoder = struct {
         return text.toOwnedSlice(allocator);
     }
 };
+
+test "Teletext Hamming 8/4 single-bit correction and VBI page decoding" {
+    // Verify all 16 nibbles survive clean + any single-bit flip
+    for (0..16) |n| {
+        const nib: u4 = @intCast(n);
+        const enc = TeletextDecoder.hamming84Encode(nib);
+        try std.testing.expectEqual(@as(i8, nib), TeletextDecoder.HAMMING_8_4_DECODE[enc]);
+        for (0..8) |bit| {
+            const flipped = enc ^ (@as(u8, 1) << @as(u3, @intCast(bit)));
+            try std.testing.expectEqual(@as(i8, nib), TeletextDecoder.HAMMING_8_4_DECODE[flipped]);
+        }
+    }
+
+    var dec = try TeletextDecoder.init(std.testing.allocator);
+    defer dec.deinit();
+
+    // Build header packet: magazine 1, packet 0, page 88 (units=8, tens=8)
+    var vbi_hdr: [44]u8 = @splat(TeletextDecoder.encodeOddParity(' '));
+    vbi_hdr[0] = 0x55; // clock run-in
+    vbi_hdr[1] = 0x27; // framing code
+    const mrag_hdr: u8 = 1 | (0 << 3);
+    vbi_hdr[2] = TeletextDecoder.hamming84Encode(@truncate(mrag_hdr & 0x0F));
+    vbi_hdr[3] = TeletextDecoder.hamming84Encode(@truncate(mrag_hdr >> 4));
+    vbi_hdr[4] = TeletextDecoder.hamming84Encode(8); // page units
+    vbi_hdr[5] = TeletextDecoder.hamming84Encode(8); // page tens
+    vbi_hdr[6] = TeletextDecoder.hamming84Encode(0); // subpage
+    vbi_hdr[7] = TeletextDecoder.hamming84Encode(0);
+    vbi_hdr[8] = TeletextDecoder.hamming84Encode(0);
+    vbi_hdr[9] = TeletextDecoder.hamming84Encode(8); // c4: subtitle flag
+    vbi_hdr[10] = TeletextDecoder.hamming84Encode(0); // c5..c6
+    vbi_hdr[11] = TeletextDecoder.hamming84Encode(0); // c7..c10
+    for ("CEEFAX", 0..) |ch, i| vbi_hdr[12 + i] = TeletextDecoder.encodeOddParity(ch);
+
+    const p0 = (try dec.decodePacket(&vbi_hdr)).?;
+    try dec.processPacket(p0);
+
+    // Build row 1 packet: magazine 1, packet 1, text "HELLO"
+    var vbi_row: [44]u8 = @splat(TeletextDecoder.encodeOddParity(' '));
+    vbi_row[0] = 0x55;
+    vbi_row[1] = 0x27;
+    const mrag_row: u8 = 1 | (1 << 3);
+    vbi_row[2] = TeletextDecoder.hamming84Encode(@truncate(mrag_row & 0x0F));
+    vbi_row[3] = TeletextDecoder.hamming84Encode(@truncate(mrag_row >> 4));
+    for ("HELLO", 0..) |ch, i| vbi_row[4 + i] = TeletextDecoder.encodeOddParity(ch);
+
+    const p1 = (try dec.decodePacket(&vbi_row)).?;
+    try dec.processPacket(p1);
+
+    const page = dec.getPage(1, 88) orelse return error.MissingPage;
+    try std.testing.expect(page.control_bits.subtitle);
+    const txt = try dec.pageToText(&page, std.testing.allocator);
+    defer std.testing.allocator.free(txt);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "CEEFAX") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "HELLO") != null);
+}

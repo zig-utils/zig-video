@@ -291,23 +291,32 @@ pub const Scte35Parser = struct {
         section.encrypted_packet = (flags2 & 0x80) != 0;
         section.encryption_algorithm = @truncate((flags2 & 0x7E) >> 1);
 
-        // Read PTS adjustment (33 bits)
-        const pts_bytes = try r.readInt(u64, .big);
-        section.pts_adjustment = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+        // Read PTS adjustment (33 bits: bit 0 of flags2 + next 32 bits per ANSI/SCTE 35 9.2)
+        const pts_low = try r.readInt(u32, .big);
+        section.pts_adjustment = (@as(u33, flags2 & 0x01) << 32) | @as(u33, pts_low);
 
         section.cw_index = try r.readByte();
 
-        const tier_bytes = try r.readInt(u16, .big);
-        section.tier = @truncate(tier_bytes & 0x0FFF);
-
-        const cmd_len_bytes = try r.readInt(u16, .big);
-        section.splice_command_length = @truncate(cmd_len_bytes & 0x0FFF);
+        // tier (12 bits) + splice_command_length (12 bits) = 3 bytes
+        const t0 = try r.readByte();
+        const t1 = try r.readByte();
+        const t2 = try r.readByte();
+        section.tier = (@as(u12, t0) << 4) | @as(u12, t1 >> 4);
+        section.splice_command_length = (@as(u12, t1 & 0x0F) << 8) | @as(u12, t2);
 
         const cmd_type_byte = try r.readByte();
-        section.splice_command_type = @fromBackingInt(@intCast(cmd_type_byte));
+        section.splice_command_type = switch (cmd_type_byte) {
+            0x00 => .splice_null,
+            0x04 => .splice_schedule,
+            0x05 => .splice_insert,
+            0x06 => .time_signal,
+            0x07 => .bandwidth_reservation,
+            0xFF => .private_command,
+            else => return error.UnsupportedCommandType,
+        };
 
         // Parse command based on type
-        section.splice_command = try self.parseCommand(r, section.splice_command_type);
+        section.splice_command = try self.parseCommand(r, section.splice_command_type, section.splice_command_length);
         errdefer self.deinitCommand(&section.splice_command);
 
         section.descriptor_loop_length = try r.readInt(u16, .big);
@@ -334,14 +343,14 @@ pub const Scte35Parser = struct {
         return section;
     }
 
-    fn parseCommand(self: *Scte35Parser, r: anytype, cmd_type: Scte35.CommandType) !Scte35.SpliceCommand {
+    fn parseCommand(self: *Scte35Parser, r: anytype, cmd_type: Scte35.CommandType, cmd_len: u12) !Scte35.SpliceCommand {
         return switch (cmd_type) {
             .splice_null => .{ .splice_null = {} },
             .splice_insert => .{ .splice_insert = try self.parseSpliceInsert(r) },
             .time_signal => .{ .time_signal = try self.parseTimeSignal(r) },
             .bandwidth_reservation => .{ .bandwidth_reservation = {} },
             .splice_schedule => .{ .splice_schedule = try self.parseSpliceSchedule(r) },
-            .private_command => .{ .private_command = try self.parsePrivateCommand(r) },
+            .private_command => .{ .private_command = try self.parsePrivateCommand(r, cmd_len) },
         };
     }
 
@@ -417,8 +426,9 @@ pub const Scte35Parser = struct {
         const time_specified = (flags & 0x80) != 0;
 
         if (time_specified) {
-            const pts_bytes = try r.readInt(u64, .big);
-            const pts: u33 = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+            // 1 bit time_specified + 6 reserved + 1 MSB of pts_time + 32 LSB bits = 5 bytes total
+            const pts_low = try r.readInt(u32, .big);
+            const pts: u33 = (@as(u33, flags & 0x01) << 32) | @as(u33, pts_low);
             return .{ .time_specified_flag = true, .pts_time = pts };
         } else {
             return .{ .time_specified_flag = false, .pts_time = 0 };
@@ -427,9 +437,11 @@ pub const Scte35Parser = struct {
 
     fn parseBreakDuration(self: *Scte35Parser, r: anytype) !Scte35.BreakDuration {
         _ = self;
-        const duration_bytes = try r.readInt(u64, .big);
-        const auto_return = (duration_bytes & 0x8000000000) != 0;
-        const duration: u33 = @truncate((duration_bytes >> 31) & 0x1FFFFFFFF);
+        // 1 bit auto_return + 6 reserved + 1 MSB of duration + 32 LSB bits = 5 bytes total
+        const flags = try r.readByte();
+        const auto_return = (flags & 0x80) != 0;
+        const dur_low = try r.readInt(u32, .big);
+        const duration: u33 = (@as(u33, flags & 0x01) << 32) | @as(u33, dur_low);
 
         return .{
             .auto_return = auto_return,
@@ -503,19 +515,17 @@ pub const Scte35Parser = struct {
         };
     }
 
-    fn parsePrivateCommand(self: *Scte35Parser, r: anytype) !Scte35.PrivateCommand {
+    fn parsePrivateCommand(self: *Scte35Parser, r: anytype, cmd_len: u12) !Scte35.PrivateCommand {
         const identifier = try r.readInt(u32, .big);
-        // Read remaining bytes as private data
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(self.allocator);
-        while (true) {
-            const byte = r.readByte() catch break;
-            try bytes.append(self.allocator, byte);
-        }
+        const payload_len: usize = if (cmd_len != 0xFFF and cmd_len >= 4) cmd_len - 4 else 0;
+        const buf = try self.allocator.alloc(u8, payload_len);
+        errdefer self.allocator.free(buf);
+        const read_n = try r.readAll(buf);
+        if (read_n < payload_len) return error.EndOfStream;
 
         return .{
             .identifier = identifier,
-            .private_bytes = try bytes.toOwnedSlice(self.allocator),
+            .private_bytes = buf,
         };
     }
 
@@ -524,7 +534,14 @@ pub const Scte35Parser = struct {
         const length = try r.readByte();
         const identifier = try r.readInt(u32, .big);
 
-        const tag: Scte35.DescriptorTag = @fromBackingInt(@intCast(tag_byte));
+        const tag: Scte35.DescriptorTag = switch (tag_byte) {
+            0x00 => .avail_descriptor,
+            0x01 => .dtmf_descriptor,
+            0x02 => .segmentation_descriptor,
+            0x03 => .time_descriptor,
+            0x04 => .audio_descriptor,
+            else => return error.UnsupportedDescriptorTag,
+        };
 
         const data = switch (tag) {
             .segmentation_descriptor => Scte35.DescriptorData{
@@ -640,8 +657,9 @@ pub const Scte35Parser = struct {
             errdefer self.allocator.free(components);
             for (0..desc.component_count) |i| {
                 components[i].component_tag = try r.readByte();
-                const pts_bytes = try r.readInt(u64, .big);
-                components[i].pts_offset = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+                const pts_hi = try r.readByte();
+                const pts_lo = try r.readInt(u32, .big);
+                components[i].pts_offset = (@as(u33, pts_hi & 0x01) << 32) | @as(u33, pts_lo);
             }
             desc.components = components;
         } else {
@@ -742,3 +760,65 @@ pub const Scte35Parser = struct {
         }
     }
 };
+
+test "SCTE-35 splice_insert with break_duration and avail_descriptor" {
+    // Spec-compliant ANSI/SCTE 35 section 9.2 packet:
+    // table_id=0xFC, section_length=39, protocol=0, unencrypted, pts_adj=90000,
+    // cw=0, tier=0xFFF, splice_command_length=20, splice_command_type=0x05 (splice_insert)
+    const packet = [_]u8{
+        0xFC, // table_id
+        0x30, 0x27, // ssi=0, private=0, reserved=3, section_length=39
+        0x00, // protocol_version
+        0x00, // encrypted=0, enc_algo=0, pts_adj[32]=0
+        0x00, 0x01, 0x5F, 0x90, // pts_adj[31:0] = 90000
+        0x00, // cw_index
+        0xFF, 0xF0, 0x14, // tier=0xFFF (12b), splice_command_length=20 (12b)
+        0x05, // splice_command_type = splice_insert
+        // splice_insert (20 bytes):
+        0x00, 0x00, 0x00, 0x2A, // splice_event_id = 42
+        0x7F, // cancel=0
+        0xE0, // out_of_network=1, program_splice=1, duration=1, immediate=0
+        0xFE, 0x00, 0x02, 0xBF, 0x20, // splice_time: specified=1, pts=180000
+        0xFE, 0x00, 0x29, 0x32, 0xE0, // break_duration: auto_return=1, dur=2700000 (30s)
+        0x00, 0x01, // unique_program_id = 1
+        0x01, // avail_num = 1
+        0x02, // avails_expected = 2
+        // descriptor_loop_length = 10
+        0x00,
+        0x0A,
+        // avail_descriptor (tag=0, len=8, id="CUEI", provider_avail_id=7)
+        0x00,
+        0x08,
+        'C',
+        'U',
+        'E',
+        'I',
+        0x00,
+        0x00,
+        0x00,
+        0x07,
+        // crc_32
+        0x12,
+        0x34,
+        0x56,
+        0x78,
+    };
+
+    var parser = Scte35Parser.init(std.testing.allocator);
+    var section = try parser.parse(&packet);
+    defer parser.deinit(&section);
+
+    try std.testing.expectEqual(@as(u8, 0xFC), section.table_id);
+    try std.testing.expectEqual(@as(u33, 90000), section.pts_adjustment);
+    try std.testing.expectEqual(@as(u12, 0xFFF), section.tier);
+    try std.testing.expectEqual(Scte35.CommandType.splice_insert, section.splice_command_type);
+
+    const ins = section.splice_command.splice_insert;
+    try std.testing.expectEqual(@as(u32, 42), ins.splice_event_id);
+    try std.testing.expect(ins.out_of_network_indicator);
+    try std.testing.expectEqual(@as(u33, 180000), ins.splice_time.?.pts_time);
+    try std.testing.expect(ins.break_duration.?.auto_return);
+    try std.testing.expectEqual(@as(u33, 2700000), ins.break_duration.?.duration);
+    try std.testing.expectEqual(@as(usize, 1), section.descriptors.len);
+    try std.testing.expectEqual(@as(u32, 7), section.descriptors[0].data.avail_descriptor.provider_avail_id);
+}

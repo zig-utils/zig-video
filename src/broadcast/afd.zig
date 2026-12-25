@@ -327,3 +327,35 @@ pub const AfdDetector = struct {
         afd_change_count: u64,
     };
 };
+
+test "AFD SEI encode/decode round-trip and active area calculation" {
+    const afd = Afd.Data{
+        .active_format = .pillar_4x3_center,
+        .aspect_ratio_flag = true,
+    };
+    try std.testing.expect(afd.isPillarbox());
+    try std.testing.expect(!afd.isLetterbox());
+    try std.testing.expectEqual(Afd.AspectRatio.ratio_4_3, afd.getDisplayAspectRatio());
+
+    const pixels = afd.getActiveArea().toPixels(1920, 1080);
+    try std.testing.expectEqual(@as(u32, 240), pixels.x);
+    try std.testing.expectEqual(@as(u32, 1440), pixels.width);
+    try std.testing.expectEqual(@as(u32, 1080), pixels.height);
+
+    const sei = try AfdParser.encodeToSeiUserData(afd, std.testing.allocator);
+    defer std.testing.allocator.free(sei);
+
+    const decoded = try AfdParser.parseFromSeiUserData(sei);
+    try std.testing.expectEqual(afd.active_format, decoded.active_format);
+    try std.testing.expectEqual(afd.aspect_ratio_flag, decoded.aspect_ratio_flag);
+
+    var detector = AfdDetector.init();
+    try detector.processFrame(sei);
+    const full16x9 = try AfdParser.encodeToSeiUserData(.{ .active_format = .full_16x9, .aspect_ratio_flag = true }, std.testing.allocator);
+    defer std.testing.allocator.free(full16x9);
+    try detector.processFrame(full16x9);
+
+    const stats = detector.getStats();
+    try std.testing.expectEqual(@as(u64, 2), stats.frame_count);
+    try std.testing.expectEqual(@as(u64, 1), stats.afd_change_count);
+}
