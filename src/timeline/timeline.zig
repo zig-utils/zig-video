@@ -269,6 +269,26 @@ pub const Transition = struct {
 pub const TimelineRenderer = struct {
     allocator: std.mem.Allocator,
     timeline: *Timeline,
+    video_source: ?VideoClipSource = null,
+    audio_source: ?AudioClipSource = null,
+    source_ctx: ?*anyopaque = null,
+    sample_rate: u32 = 48000,
+    audio_channels: u8 = 2,
+
+    pub const VideoClipSource = *const fn (
+        ctx: ?*anyopaque,
+        source_path: []const u8,
+        source_time_us: u64,
+        allocator: std.mem.Allocator,
+    ) anyerror!?VideoFrame;
+
+    pub const AudioClipSource = *const fn (
+        ctx: ?*anyopaque,
+        source_path: []const u8,
+        start_us: u64,
+        duration_us: u64,
+        allocator: std.mem.Allocator,
+    ) anyerror!?AudioFrame;
 
     pub fn init(allocator: std.mem.Allocator, timeline: *Timeline) TimelineRenderer {
         return .{
@@ -277,19 +297,212 @@ pub const TimelineRenderer = struct {
         };
     }
 
+    pub fn setVideoSource(self: *TimelineRenderer, source: VideoClipSource, ctx: ?*anyopaque) void {
+        self.video_source = source;
+        self.source_ctx = ctx;
+    }
+
+    pub fn setAudioSource(self: *TimelineRenderer, source: AudioClipSource, ctx: ?*anyopaque) void {
+        self.audio_source = source;
+        self.source_ctx = ctx;
+    }
+
     pub fn renderFrame(self: *TimelineRenderer, timestamp_us: u64) !?VideoFrame {
-        _ = self;
-        _ = timestamp_us;
-        // Would composite all video tracks at this timestamp
-        return null;
+        const provider = self.video_source orelse return null;
+        if (self.timeline.width == 0 or self.timeline.height == 0) return null;
+
+        var canvas = try VideoFrame.init(self.allocator, self.timeline.width, self.timeline.height, .rgba32);
+        errdefer canvas.deinit();
+        canvas.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
+
+        var rendered_any = false;
+        for (self.timeline.video_tracks.items) |*track| {
+            if (!track.enabled or track.opacity <= 0.0) continue;
+
+            for (track.clips.items) |*clip| {
+                if (timestamp_us < clip.timeline_in or timestamp_us >= clip.timeline_out) continue;
+
+                const offset_us = timestamp_us - clip.timeline_in;
+                const scaled_us: u64 = @intFromFloat(@as(f64, @floatFromInt(offset_us)) * @as(f64, clip.speed));
+                const source_time_us = clip.source_in + scaled_us;
+
+                var clip_frame = (try provider(self.source_ctx, clip.source_path, source_time_us, self.allocator)) orelse continue;
+                defer clip_frame.deinit();
+
+                const transition_eval = evaluateClipTransition(clip, timestamp_us);
+                const layer_opacity = std.math.clamp(track.opacity * transition_eval.opacity, 0.0, 1.0);
+                if (layer_opacity <= 0.0) continue;
+
+                compositeRgbaFrame(&canvas, &clip_frame, track.blend_mode, layer_opacity, transition_eval.wipe_type, transition_eval.wipe_progress);
+                rendered_any = true;
+            }
+        }
+
+        if (!rendered_any) {
+            canvas.deinit();
+            return null;
+        }
+        return canvas;
     }
 
     pub fn renderAudio(self: *TimelineRenderer, start_us: u64, duration_us: u64) !?AudioFrame {
-        _ = self;
-        _ = start_us;
-        _ = duration_us;
-        // Would mix all audio tracks in this range
-        return null;
+        const provider = self.audio_source orelse return null;
+        if (duration_us == 0 or self.sample_rate == 0 or self.audio_channels == 0) return null;
+
+        const num_samples: u32 = @intCast(@max(1, (@as(u128, duration_us) * self.sample_rate) / 1_000_000));
+        var mix = try AudioFrame.init(self.allocator, num_samples, .f32le, self.audio_channels, self.sample_rate);
+        errdefer mix.deinit();
+        mix.pts = types.Timestamp.fromMicroseconds(@intCast(start_us));
+
+        const end_us = start_us + duration_us;
+        const out_floats: []f32 = @alignCast(std.mem.bytesAsSlice(f32, mix.data));
+        var mixed_any = false;
+
+        for (self.timeline.audio_tracks.items) |*track| {
+            if (!track.enabled or track.muted) continue;
+
+            for (track.clips.items) |*clip| {
+                if (clip.timeline_out <= start_us or clip.timeline_in >= end_us) continue;
+                if (clip.volume <= 0.0) continue;
+
+                const overlap_start = @max(start_us, clip.timeline_in);
+                const overlap_end = @min(end_us, clip.timeline_out);
+                const overlap_dur = overlap_end - overlap_start;
+                const clip_src_start = clip.source_in + (overlap_start - clip.timeline_in);
+
+                var clip_audio = (try provider(self.source_ctx, clip.source_path, clip_src_start, overlap_dur, self.allocator)) orelse continue;
+                defer clip_audio.deinit();
+
+                if (clip_audio.format != .f32le) continue;
+                const src_floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, clip_audio.data));
+                const dst_frame_offset: usize = @intCast((@as(u128, overlap_start - start_us) * self.sample_rate) / 1_000_000);
+                const frames_to_mix = @min(
+                    @as(usize, clip_audio.num_samples),
+                    @as(usize, num_samples) -| dst_frame_offset,
+                );
+                const ch_count: usize = @min(self.audio_channels, clip_audio.channels);
+
+                for (0..frames_to_mix) |f| {
+                    for (0..ch_count) |ch| {
+                        const dst_idx = (dst_frame_offset + f) * self.audio_channels + ch;
+                        const src_idx = f * clip_audio.channels + ch;
+                        if (dst_idx < out_floats.len and src_idx < src_floats.len) {
+                            out_floats[dst_idx] += src_floats[src_idx] * clip.volume;
+                        }
+                    }
+                }
+                mixed_any = true;
+            }
+        }
+
+        if (!mixed_any) {
+            mix.deinit();
+            return null;
+        }
+
+        for (out_floats) |*s| {
+            s.* = std.math.clamp(s.*, -1.0, 1.0);
+        }
+        return mix;
+    }
+
+    const TransitionEval = struct {
+        opacity: f32 = 1.0,
+        wipe_type: ?Transition.TransitionType = null,
+        wipe_progress: f32 = 1.0,
+    };
+
+    fn evaluateClipTransition(clip: *const Clip, timestamp_us: u64) TransitionEval {
+        var result: TransitionEval = .{};
+        if (clip.transition_in) |t| {
+            if (t.duration_us > 0 and timestamp_us < clip.timeline_in + t.duration_us) {
+                const raw = @as(f32, @floatFromInt(timestamp_us - clip.timeline_in)) / @as(f32, @floatFromInt(t.duration_us));
+                const p = std.math.clamp(t.apply(std.math.clamp(raw, 0.0, 1.0)), 0.0, 1.0);
+                switch (t.transition_type) {
+                    .fade, .crossfade, .dissolve => result.opacity *= p,
+                    .wipe_left, .wipe_right, .wipe_up, .wipe_down => {
+                        result.wipe_type = t.transition_type;
+                        result.wipe_progress = p;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (clip.transition_out) |t| {
+            if (t.duration_us > 0 and timestamp_us + t.duration_us > clip.timeline_out) {
+                const rem = clip.timeline_out - timestamp_us;
+                const raw = @as(f32, @floatFromInt(rem)) / @as(f32, @floatFromInt(t.duration_us));
+                const p = std.math.clamp(t.apply(std.math.clamp(raw, 0.0, 1.0)), 0.0, 1.0);
+                switch (t.transition_type) {
+                    .fade, .crossfade, .dissolve => result.opacity *= p,
+                    else => {},
+                }
+            }
+        }
+        return result;
+    }
+
+    fn blendChannel(base: f32, top: f32, mode: Track.BlendMode) f32 {
+        return switch (mode) {
+            .normal => top,
+            .multiply => base * top,
+            .screen => 1.0 - (1.0 - base) * (1.0 - top),
+            .overlay => if (base < 0.5) 2.0 * base * top else 1.0 - 2.0 * (1.0 - base) * (1.0 - top),
+            .add => @min(1.0, base + top),
+            .subtract => @max(0.0, base - top),
+        };
+    }
+
+    fn compositeRgbaFrame(
+        dst: *VideoFrame,
+        src: *const VideoFrame,
+        mode: Track.BlendMode,
+        opacity: f32,
+        wipe_type: ?Transition.TransitionType,
+        wipe_progress: f32,
+    ) void {
+        if (dst.format != .rgba32 or src.format != .rgba32) return;
+        const dst_plane = dst.getPlane(0) orelse return;
+        const src_plane = src.getPlane(0) orelse return;
+        const w = @min(dst.width, src.width);
+        const h = @min(dst.height, src.height);
+        const dst_stride = dst.strides[0];
+        const src_stride = src.strides[0];
+
+        const wipe_x: u32 = @intFromFloat(@as(f32, @floatFromInt(w)) * wipe_progress);
+        const wipe_y: u32 = @intFromFloat(@as(f32, @floatFromInt(h)) * wipe_progress);
+
+        for (0..h) |y| {
+            for (0..w) |x| {
+                if (wipe_type) |wt| {
+                    const visible = switch (wt) {
+                        .wipe_left => x < wipe_x,
+                        .wipe_right => x >= w - wipe_x,
+                        .wipe_up => y < wipe_y,
+                        .wipe_down => y >= h - wipe_y,
+                        else => true,
+                    };
+                    if (!visible) continue;
+                }
+
+                const di = y * dst_stride + x * 4;
+                const si = y * src_stride + x * 4;
+                if (di + 3 >= dst_plane.len or si + 3 >= src_plane.len) continue;
+
+                const sa = (@as(f32, @floatFromInt(src_plane[si + 3])) / 255.0) * opacity;
+                const da = @as(f32, @floatFromInt(dst_plane[di + 3])) / 255.0;
+                const out_a = sa + da * (1.0 - sa);
+
+                for (0..3) |c| {
+                    const sc = @as(f32, @floatFromInt(src_plane[si + c])) / 255.0;
+                    const dc = @as(f32, @floatFromInt(dst_plane[di + c])) / 255.0;
+                    const blended = blendChannel(dc, sc, mode);
+                    const out_c = blended * sa + dc * (1.0 - sa);
+                    dst_plane[di + c] = @intFromFloat(std.math.clamp(out_c * 255.0 + 0.5, 0.0, 255.0));
+                }
+                dst_plane[di + 3] = @intFromFloat(std.math.clamp(out_a * 255.0 + 0.5, 0.0, 255.0));
+            }
+        }
     }
 };
 
@@ -885,4 +1098,112 @@ test "Timeline EDL, XML, and project JSON export/load" {
     try std.testing.expectEqualStrings("DemoProject", loaded.project_name);
     try std.testing.expectEqual(@as(usize, 1), loaded.timeline.video_tracks.items.len);
     try std.testing.expectEqualStrings("/media/clip01.mp4", loaded.timeline.video_tracks.items[0].clips.items[0].source_path);
+}
+
+test "TimelineRenderer composites video tracks with blend modes and wipes, and mixes audio" {
+    const allocator = std.testing.allocator;
+    var tl = Timeline.init(allocator, 4, 2, types.Rational.FPS_30);
+    defer tl.deinit();
+
+    const base_track = try tl.addVideoTrack("Base");
+    try base_track.insertClip(.{
+        .allocator = allocator,
+        .source_path = "red",
+        .source_in = 0,
+        .source_out = 2_000_000,
+        .timeline_in = 0,
+        .timeline_out = 2_000_000,
+        .speed = 1.0,
+        .volume = 1.0,
+        .transition_in = null,
+        .transition_out = null,
+    }, 0);
+
+    const top_track = try tl.addVideoTrack("Overlay");
+    top_track.blend_mode = .add;
+    top_track.opacity = 1.0;
+    try top_track.insertClip(.{
+        .allocator = allocator,
+        .source_path = "green",
+        .source_in = 0,
+        .source_out = 2_000_000,
+        .timeline_in = 0,
+        .timeline_out = 2_000_000,
+        .speed = 1.0,
+        .volume = 1.0,
+        .transition_in = .{ .transition_type = .wipe_left, .duration_us = 1_000_000, .easing = .linear },
+        .transition_out = null,
+    }, 0);
+
+    const a1 = try tl.addAudioTrack("A1");
+    try a1.insertClip(.{
+        .allocator = allocator,
+        .source_path = "tone_a",
+        .source_in = 0,
+        .source_out = 1_000_000,
+        .timeline_in = 0,
+        .timeline_out = 1_000_000,
+        .speed = 1.0,
+        .volume = 0.5,
+        .transition_in = null,
+        .transition_out = null,
+    }, 0);
+
+    const a2 = try tl.addAudioTrack("A2");
+    try a2.insertClip(.{
+        .allocator = allocator,
+        .source_path = "tone_b",
+        .source_in = 0,
+        .source_out = 1_000_000,
+        .timeline_in = 0,
+        .timeline_out = 1_000_000,
+        .speed = 1.0,
+        .volume = 1.0,
+        .transition_in = null,
+        .transition_out = null,
+    }, 0);
+
+    const Providers = struct {
+        fn video(_: ?*anyopaque, path: []const u8, _: u64, alloc: std.mem.Allocator) !?VideoFrame {
+            var f = try VideoFrame.init(alloc, 4, 2, .rgba32);
+            const plane = f.getPlane(0).?;
+            const is_red = std.mem.eql(u8, path, "red");
+            var i: usize = 0;
+            while (i + 3 < plane.len) : (i += 4) {
+                plane[i] = if (is_red) 200 else 0;
+                plane[i + 1] = if (is_red) 0 else 150;
+                plane[i + 2] = 0;
+                plane[i + 3] = 255;
+            }
+            return f;
+        }
+
+        fn audio(_: ?*anyopaque, path: []const u8, _: u64, duration_us: u64, alloc: std.mem.Allocator) !?AudioFrame {
+            const samples: u32 = @intCast(@max(1, (@as(u128, duration_us) * 48000) / 1_000_000));
+            const f = try AudioFrame.init(alloc, samples, .f32le, 2, 48000);
+            const floats: []f32 = @alignCast(std.mem.bytesAsSlice(f32, f.data));
+            const val: f32 = if (std.mem.eql(u8, path, "tone_a")) 0.4 else 0.9;
+            for (floats) |*s| s.* = val;
+            return f;
+        }
+    };
+
+    var renderer = TimelineRenderer.init(allocator, &tl);
+    renderer.setVideoSource(Providers.video, null);
+    renderer.setAudioSource(Providers.audio, null);
+
+    // At 500ms (halfway through 1s wipe_left on 4px width), x=0..1 get red+green, x=2..3 stay red
+    var frame = (try renderer.renderFrame(500_000)).?;
+    defer frame.deinit();
+    const pixels = frame.getPlane(0).?;
+    try std.testing.expectEqual(@as(u8, 200), pixels[0]);
+    try std.testing.expectEqual(@as(u8, 150), pixels[1]);
+    try std.testing.expectEqual(@as(u8, 200), pixels[2 * 4]);
+    try std.testing.expectEqual(@as(u8, 0), pixels[2 * 4 + 1]);
+
+    // Mix audio: 0.4 * 0.5 + 0.9 * 1.0 = 1.1 -> clamped to 1.0
+    var audio = (try renderer.renderAudio(0, 10_000)).?;
+    defer audio.deinit();
+    const out_floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, audio.data));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out_floats[0], 0.001);
 }

@@ -485,13 +485,6 @@ pub const AacDecoder = struct {
             self.config.sampling_frequency,
         );
 
-        // Fill with silence for now (actual decoding would go here)
-        for (audio_frame.data) |plane| {
-            if (plane) |p| {
-                @memset(p, 0);
-            }
-        }
-
         return audio_frame;
     }
 
@@ -553,7 +546,7 @@ pub const AacEncoder = struct {
         const aac_full = @import("aac_encoder.zig");
         var full_encoder = aac_full.AacFullEncoder.init(
             self.allocator,
-            self.config.sample_rate,
+            self.config.sampling_frequency,
             self.config.channels,
             self.bitrate,
         );
@@ -568,7 +561,7 @@ pub const AacEncoder = struct {
         const aac_full = @import("aac_encoder.zig");
         var full_encoder = aac_full.AacFullEncoder.init(
             self.allocator,
-            self.config.sample_rate,
+            self.config.sampling_frequency,
             self.config.channels,
             self.bitrate,
         );
@@ -734,4 +727,45 @@ test "isAdts" {
     try std.testing.expect(isAdts(&[_]u8{ 0xFF, 0xF9 }));
     try std.testing.expect(!isAdts(&[_]u8{ 0xFF, 0xE1 }));
     try std.testing.expect(!isAdts(&[_]u8{ 0x00, 0x00 }));
+}
+
+test "AacDecoder and AacEncoder compile and handle ADTS/config" {
+    const config = AudioSpecificConfig.defaultLC(48000, 2);
+    var dec = AacDecoder.init(std.testing.allocator, config);
+    defer dec.deinit();
+
+    const adts = AdtsHeader{
+        .syncword = 0xFFF,
+        .id = 0,
+        .layer = 0,
+        .protection_absent = true,
+        .profile = 1,
+        .sampling_frequency_index = 3,
+        .private_bit = false,
+        .channel_configuration = 2,
+        .original_copy = false,
+        .home = false,
+        .copyright_id_bit = false,
+        .copyright_id_start = false,
+        .frame_length = 9,
+        .buffer_fullness = 0x7FF,
+        .num_raw_data_blocks = 0,
+    };
+    const hdr_bytes = adts.serialize();
+    var packet: [9]u8 = undefined;
+    @memcpy(packet[0..7], &hdr_bytes);
+    packet[7] = 0x00;
+    packet[8] = 0x00;
+
+    var audio_frame = try dec.decodeAdts(&packet);
+    defer audio_frame.deinit();
+    try std.testing.expectEqual(@as(u32, 1024), audio_frame.num_samples);
+    try std.testing.expectEqual(@as(u8, 2), audio_frame.channels);
+
+    var enc = AacEncoder.init(std.testing.allocator, 48000, 2, 128000);
+    defer enc.deinit();
+    const asc = try enc.getConfig();
+    defer std.testing.allocator.free(asc);
+    try std.testing.expect(asc.len >= 2);
+    try std.testing.expectError(error.UnsupportedLegacyEncoder, enc.encode(&audio_frame));
 }
