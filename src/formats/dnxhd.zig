@@ -272,13 +272,13 @@ pub const DnxRecommendations = struct {
     pub fn getStoragePerMinute(compression_id: DnxHd.CompressionId, width: u16, height: u16, framerate: f32) u64 {
         const header = DnxHd.FrameHeader{
             .header_prefix = 0,
-            .compression_id = @intFromEnum(compression_id),
+            .compression_id = @backingInt(compression_id),
             .width = width,
             .height = height,
             .bit_depth = 10,
             .interlaced = false,
             .chroma_format = .yuv422,
-            .profile = if (@intFromEnum(compression_id) < 100) .dnxhr else .dnxhd,
+            .profile = if (@backingInt(compression_id) < 100) .dnxhr else .dnxhd,
         };
 
         const bitrate_bps = header.getTargetBitrate(framerate);

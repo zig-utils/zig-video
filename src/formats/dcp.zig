@@ -455,7 +455,7 @@ pub const DcpUtils = struct {
             .@"4k" => 50_000_000, // ~50 Mbps per frame
         };
 
-        return bitrate_per_frame * @intFromEnum(frame_rate);
+        return bitrate_per_frame * @backingInt(frame_rate);
     }
 
     /// Validate DCP filename conventions

@@ -308,7 +308,7 @@ pub const HevcAnalysis = struct {
 
             return .{
                 .forbidden_zero_bit = (byte0 & 0x80) != 0,
-                .nal_unit_type = @enumFromInt(@as(u6, @truncate((byte0 >> 1) & 0x3F))),
+                .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate((byte0 >> 1) & 0x3F)))),
                 .nuh_layer_id = @truncate(((byte0 & 0x01) << 5) | ((byte1 >> 3) & 0x1F)),
                 .nuh_temporal_id_plus1 = @truncate(byte1 & 0x07),
             };
@@ -392,7 +392,7 @@ pub const VpsParser = struct {
 
         ptl.general_profile_space = @truncate(try eg.readBits(2));
         ptl.general_tier_flag = (try eg.readBit()) == 1;
-        ptl.general_profile_idc = @enumFromInt(@as(u5, @truncate(try eg.readBits(5))));
+        ptl.general_profile_idc = @fromBackingInt(@intCast(@as(u5, @truncate(try eg.readBits(5)))));
         ptl.general_profile_compatibility_flags = try eg.readBits(32);
         ptl.general_progressive_source_flag = (try eg.readBit()) == 1;
         ptl.general_interlaced_source_flag = (try eg.readBit()) == 1;
@@ -443,7 +443,7 @@ pub const SpsParser = struct {
 
         sps.sps_id = @truncate(try eg.readUe());
         const chroma_format = try eg.readUe();
-        sps.chroma_format_idc = @enumFromInt(@as(u2, @truncate(chroma_format)));
+        sps.chroma_format_idc = @fromBackingInt(@intCast(@as(u2, @truncate(chroma_format))));
 
         if (sps.chroma_format_idc == .yuv444) {
             sps.separate_colour_plane_flag = (try eg.readBit()) == 1;

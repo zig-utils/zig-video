@@ -125,7 +125,7 @@ pub const ProResParser = struct {
 
         // Codec tag (4 bytes)
         const codec_tag = std.mem.readInt(u32, data[4..8], .big);
-        header.codec_tag = @enumFromInt(codec_tag);
+        header.codec_tag = @fromBackingInt(@intCast(codec_tag));
 
         if (data.len < header.frame_size) return error.InsufficientData;
 
@@ -215,7 +215,7 @@ pub const ProResParser = struct {
 pub const ProResContainer = struct {
     /// Get codec FourCC for MOV atom
     pub fn getCodecFourCC(codec_type: ProRes.CodecType) [4]u8 {
-        const val = @intFromEnum(codec_type);
+        const val = @backingInt(codec_type);
         return .{
             @truncate(val >> 24),
             @truncate(val >> 16),
