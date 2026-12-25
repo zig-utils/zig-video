@@ -176,13 +176,14 @@ pub const VobSubParser = struct {
 
         // Skip PES header stuffing
         const header_data_length = data[8];
-        var offset: usize = 9 + header_data_length;
+        var offset: usize = 9 + @as(usize, header_data_length);
+        if (offset > data.len) return error.InsufficientData;
 
         // Parse PTS if present
         var pts: u64 = 0;
         if (data[7] & 0x80 != 0) {
-            if (offset + 5 > data.len) return error.InsufficientData;
-            pts = parsePts(data[offset - header_data_length .. offset]);
+            if (header_data_length < 5) return error.InsufficientData;
+            pts = parsePts(data[9..14]);
         }
 
         // Subtitle stream ID (should be 0x20-0x3F for subtitles)
@@ -190,24 +191,22 @@ pub const VobSubParser = struct {
         const sub_stream_id = data[offset];
         offset += 1;
 
-        // Packet size
-        if (offset + 2 > data.len) return error.InsufficientData;
-        const packet_size = (@as(u16, data[offset]) << 8) | data[offset + 1];
-        offset += 2;
+        // SPU starts here: packet_size and control_offset are relative to spu_start
+        const spu_start = offset;
+        if (spu_start + 4 > data.len) return error.InsufficientData;
+        const packet_size = (@as(u16, data[spu_start]) << 8) | data[spu_start + 1];
+        const control_offset = (@as(u16, data[spu_start + 2]) << 8) | data[spu_start + 3];
 
-        // Control offset
-        if (offset + 2 > data.len) return error.InsufficientData;
-        const control_offset = (@as(u16, data[offset]) << 8) | data[offset + 1];
-        offset += 2;
-
-        const packet_data_end = offset + packet_size;
-        if (packet_data_end > data.len) return error.InsufficientData;
+        const packet_data_end = spu_start + packet_size;
+        if (packet_size < 4 or packet_data_end > data.len or control_offset > packet_size) {
+            return error.InsufficientData;
+        }
 
         return VobSub.SubPacket{
             .stream_id = sub_stream_id,
             .pts = pts,
             .control_offset = control_offset,
-            .data = data[offset..packet_data_end],
+            .data = data[spu_start..packet_data_end],
         };
     }
 
@@ -317,6 +316,7 @@ pub const VobSubParser = struct {
 
     /// Decode RLE subtitle data to indexed pixels
     pub fn decodeRle(self: *VobSubParser, data: []const u8, width: u16, height: u16) ![]u8 {
+        if (width == 0 or height == 0) return self.allocator.alloc(u8, 0);
         const pixel_count = @as(usize, width) * height;
         const pixels = try self.allocator.alloc(u8, pixel_count);
         @memset(pixels, 0);
@@ -420,18 +420,21 @@ pub const VobSubDecoder = struct {
                 .set_palette => |pal| image.palette = pal,
                 .set_alpha => |alpha| image.alpha = alpha,
                 .set_display_area => |area| {
-                    image.x = area.x_start;
-                    image.y = area.y_start;
-                    image.width = area.x_end - area.x_start + 1;
-                    image.height = area.y_end - area.y_start + 1;
+                    if (area.x_end >= area.x_start and area.y_end >= area.y_start) {
+                        image.x = area.x_start;
+                        image.y = area.y_start;
+                        image.width = area.x_end - area.x_start + 1;
+                        image.height = area.y_end - area.y_start + 1;
+                    }
                 },
                 else => {},
             }
         }
 
-        // Decode pixel data
-        if (image.width > 0 and image.height > 0) {
-            image.pixels = try self.parser.decodeRle(packet.data[0..packet.control_offset], image.width, image.height);
+        // Decode pixel data (skip 4-byte SPU header when SPU-framed)
+        const rle_start: usize = if (packet.control_offset >= 4) 4 else 0;
+        if (image.width > 0 and image.height > 0 and packet.control_offset <= packet.data.len) {
+            image.pixels = try self.parser.decodeRle(packet.data[rle_start..packet.control_offset], image.width, image.height);
         }
 
         return image;
@@ -477,3 +480,68 @@ pub const VobSubDecoder = struct {
         return rgba;
     }
 };
+
+test "VobSub IDX metadata, SPU control sequence, RLE decode, and RGBA render" {
+    const allocator = std.testing.allocator;
+    var decoder = VobSubDecoder.init(allocator);
+    defer decoder.deinit();
+
+    const idx_text =
+        \\size: 16x8
+        \\palette: 000000, ff0000, 00ff00, 0000ff, ffffff, 111111, 222222, 333333, 444444, 555555, 666666, 777777, 888888, 999999, aaaaaa, bbbbbb
+        \\timestamp: 00:00:01:500
+    ;
+    try decoder.loadIdx(idx_text);
+    try std.testing.expectEqual(@as(u16, 16), decoder.idx.size.width);
+    try std.testing.expectEqual(@as(u16, 8), decoder.idx.size.height);
+    try std.testing.expectEqual(@as(u32, 0xFF0000), decoder.idx.palette[1]);
+    try std.testing.expectEqual(@as(u64, 1_500_000), decoder.idx.timestamps.items[0]);
+
+    // Build MPEG-2 PS Private Stream 1 packet with an SPU subtitle (4x2 at x=2..5, y=1..2)
+    // SPU: 4-byte header (size=26, ctrl_offset=6), 2 bytes RLE (4px of color 1, 4px of color 2),
+    // 20-byte control sequence: date(2) next(2) start(1) pal(3) alpha(3) area(7) end(1) pad(1)
+    const spu = [_]u8{
+        0x00, 26, // packet_size = 26
+        0x00, 6, // control_offset = 6
+        0x41, 0x42, // RLE: 4x color 1, 4x color 2
+        // Control sequence at offset 6 (20 bytes):
+        0x00, 0x00, // date
+        0x00, 6, // next
+        0x01, // start_display
+        0x03, 0x01, 0x23, // set_palette: [0, 1, 2, 3]
+        0x04, 0x0F, 0xFF, // set_alpha: [0, 15, 15, 15]
+        0x05, 0x00, 0x20, 0x05, 0x00, 0x10, 0x02, // x=2..5 (w=4), y=1..2 (h=2)
+        0xFF, // end_of_control
+        0x00, // pad
+    };
+    var pes: [9 + 1 + spu.len]u8 = undefined;
+    pes[0] = 0x00;
+    pes[1] = 0x00;
+    pes[2] = 0x01;
+    pes[3] = 0xBD; // Private stream 1
+    std.mem.writeInt(u16, pes[4..6], @intCast(3 + 1 + spu.len), .big);
+    pes[6] = 0x80;
+    pes[7] = 0x00; // no PTS
+    pes[8] = 0x00; // header_data_length = 0
+    pes[9] = 0x20; // subtitle stream 0
+    @memcpy(pes[10..], &spu);
+
+    const pkt = try VobSubParser.parsePacket(&pes);
+    try std.testing.expectEqual(@as(u8, 0x20), pkt.stream_id);
+
+    const img = try decoder.decodeSubtitle(pkt);
+    defer allocator.free(img.pixels);
+    try std.testing.expectEqual(@as(u16, 4), img.width);
+    try std.testing.expectEqual(@as(u16, 2), img.height);
+
+    const rgba = try decoder.renderToRgba(img);
+    defer allocator.free(rgba);
+    // (2, 1) -> color 1 (red 0xFF0000), alpha 255
+    const red_idx = (1 * 16 + 2) * 4;
+    try std.testing.expectEqual(@as(u8, 255), rgba[red_idx]);
+    try std.testing.expectEqual(@as(u8, 0), rgba[red_idx + 1]);
+    try std.testing.expectEqual(@as(u8, 255), rgba[red_idx + 3]);
+    // (2, 2) -> color 2 (green 0x00FF00), alpha 255
+    const grn_idx = (2 * 16 + 2) * 4;
+    try std.testing.expectEqual(@as(u8, 255), rgba[grn_idx + 1]);
+}

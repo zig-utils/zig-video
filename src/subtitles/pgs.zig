@@ -11,6 +11,7 @@ pub const Pgs = struct {
         window_definition = 0x17,
         display_definition = 0x80,
         end_of_display = 0xFF, // Non-standard but used for tracking
+        _,
     };
 
     /// Composition state
@@ -19,6 +20,7 @@ pub const Pgs = struct {
         acquisition_point = 0x40,
         epoch_start = 0x80,
         epoch_continue = 0xC0,
+        _,
     };
 
     /// Segment header (common to all segments)
@@ -101,6 +103,18 @@ pub const Pgs = struct {
         objects: std.ArrayList(ObjectDefinition),
         windows: std.ArrayList(WindowDefinition),
         composition: ?PresentationComposition,
+
+        pub fn deinit(self: *SubtitleEvent, allocator: std.mem.Allocator) void {
+            for (self.palettes.items) |pal| {
+                allocator.free(pal.entries);
+            }
+            self.palettes.deinit(allocator);
+            self.objects.deinit(allocator);
+            self.windows.deinit(allocator);
+            if (self.composition) |comp| {
+                allocator.free(comp.composition_objects);
+            }
+        }
     };
 };
 
@@ -200,6 +214,7 @@ pub const PgsParser = struct {
 
         const object_count = data[5];
         var objects = try self.allocator.alloc(Pgs.CompositionObject, object_count);
+        errdefer self.allocator.free(objects);
 
         var offset: usize = 6;
         for (0..object_count) |i| {
@@ -237,6 +252,7 @@ pub const PgsParser = struct {
 
         const window_count = data[0];
         var windows = try self.allocator.alloc(Pgs.WindowDefinition, window_count);
+        errdefer self.allocator.free(windows);
 
         for (0..window_count) |i| {
             const offset = 1 + i * 9;
@@ -264,7 +280,7 @@ pub const PgsParser = struct {
         };
     }
 
-    /// Decode RLE (Run-Length Encoded) pixel data
+    /// Decode Blu-ray HDMV PGS RLE (Run-Length Encoded) pixel data
     pub fn decodeRle(self: *PgsParser, rle_data: []const u8, width: u16, height: u16) ![]u8 {
         const pixel_count = @as(usize, width) * height;
         var pixels = try self.allocator.alloc(u8, pixel_count);
@@ -278,25 +294,45 @@ pub const PgsParser = struct {
             offset += 1;
 
             if (byte == 0) {
-                // Escape code
+                // Escape code per Blu-ray HDMV PGS RLE spec
                 if (offset >= rle_data.len) break;
                 const flag = rle_data[offset];
                 offset += 1;
 
                 if (flag == 0) {
-                    // End of line
-                    continue;
+                    // End of line: advance to next line start if mid-row
+                    if (width > 0) {
+                        const rem = pixel_idx % width;
+                        if (rem != 0) pixel_idx += (width - rem);
+                    }
+                } else if (flag < 0x40) {
+                    // Short run of color 0 (1..63 pixels)
+                    pixel_idx += @as(usize, flag);
                 } else if (flag < 0x80) {
-                    // Run of transparent pixels
-                    const count = @as(usize, flag);
+                    // Long run of color 0 (14-bit length)
+                    if (offset >= rle_data.len) break;
+                    const len_lo = rle_data[offset];
+                    offset += 1;
+                    const count = (@as(usize, flag & 0x3F) << 8) | len_lo;
                     pixel_idx += count;
-                } else {
-                    // Run of specific color
+                } else if (flag < 0xC0) {
+                    // Short run of specific color (1..63 pixels)
                     if (offset >= rle_data.len) break;
                     const color = rle_data[offset];
                     offset += 1;
-
-                    const count = @as(usize, flag & 0x7F);
+                    const count = @as(usize, flag & 0x3F);
+                    for (0..count) |_| {
+                        if (pixel_idx >= pixel_count) break;
+                        pixels[pixel_idx] = color;
+                        pixel_idx += 1;
+                    }
+                } else {
+                    // Long run of specific color (14-bit length)
+                    if (offset + 1 >= rle_data.len) break;
+                    const len_lo = rle_data[offset];
+                    const color = rle_data[offset + 1];
+                    offset += 2;
+                    const count = (@as(usize, flag & 0x3F) << 8) | len_lo;
                     for (0..count) |_| {
                         if (pixel_idx >= pixel_count) break;
                         pixels[pixel_idx] = color;
@@ -305,10 +341,8 @@ pub const PgsParser = struct {
                 }
             } else {
                 // Single pixel
-                if (pixel_idx < pixel_count) {
-                    pixels[pixel_idx] = byte;
-                    pixel_idx += 1;
-                }
+                pixels[pixel_idx] = byte;
+                pixel_idx += 1;
             }
         }
 
@@ -344,10 +378,12 @@ pub const PgsDecoder = struct {
             .composition = null,
         };
 
+        errdefer event.deinit(self.allocator);
+
         var offset: usize = 0;
 
         while (offset + 13 <= data.len) {
-            const header = try self.parser.parseSegmentHeader(data[offset..]);
+            const header = try PgsParser.parseSegmentHeader(data[offset..]);
             offset += 13;
 
             if (offset + header.segment_size > data.len) break;
@@ -364,12 +400,14 @@ pub const PgsDecoder = struct {
                     try event.objects.append(self.allocator, object);
                 },
                 .presentation_composition => {
+                    if (event.composition) |old| self.allocator.free(old.composition_objects);
                     event.composition = try self.parser.parsePresentationComposition(segment_data);
                     event.pts = header.pts;
                     event.dts = header.dts;
                 },
                 .window_definition => {
                     const windows = try self.parser.parseWindowDefinition(segment_data);
+                    defer self.allocator.free(windows);
                     for (windows) |window| {
                         try event.windows.append(self.allocator, window);
                     }
@@ -436,10 +474,12 @@ pub const PgsDecoder = struct {
                                     if (dst_x < width and dst_y < height) {
                                         const dst_idx = (@as(usize, dst_y) * width + dst_x) * 4;
 
-                                        // YCrCb to RGB conversion (simplified)
-                                        const r = @min(255, @max(0, @as(i32, e.y) + @as(i32, @intCast(@as(u32, e.cr) -% 128)) * 1436 / 1024));
-                                        const g = @min(255, @max(0, @as(i32, e.y) - @as(i32, @intCast(@as(u32, e.cb) -% 128)) * 352 / 1024 - @as(i32, @intCast(@as(u32, e.cr) -% 128)) * 731 / 1024));
-                                        const b = @min(255, @max(0, @as(i32, e.y) + @as(i32, @intCast(@as(u32, e.cb) -% 128)) * 1814 / 1024));
+                                        // YCrCb to RGB conversion (BT.601 integer approximation)
+                                        const cr_off: i32 = @as(i32, e.cr) - 128;
+                                        const cb_off: i32 = @as(i32, e.cb) - 128;
+                                        const r = std.math.clamp(@as(i32, e.y) + @divTrunc(cr_off * 1436, 1024), 0, 255);
+                                        const g = std.math.clamp(@as(i32, e.y) - @divTrunc(cb_off * 352, 1024) - @divTrunc(cr_off * 731, 1024), 0, 255);
+                                        const b = std.math.clamp(@as(i32, e.y) + @divTrunc(cb_off * 1814, 1024), 0, 255);
 
                                         rgba[dst_idx] = @intCast(r);
                                         rgba[dst_idx + 1] = @intCast(g);
@@ -463,4 +503,61 @@ pub const PgsDecoder = struct {
 pub fn isPgs(data: []const u8) bool {
     if (data.len < 2) return false;
     return std.mem.eql(u8, data[0..2], "PG");
+}
+
+test "PGS stream decode, HDMV RLE, and RGBA rendering" {
+    const allocator = std.testing.allocator;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(allocator);
+
+    const Helper = struct {
+        fn appendSeg(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, seg_type: u8, pts: u32, payload: []const u8) !void {
+            try buf.appendSlice(alloc, "PG");
+            var b4: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b4, pts, .big);
+            try buf.appendSlice(alloc, &b4);
+            try buf.appendSlice(alloc, &[_]u8{ 0, 0, 0, 0 }); // DTS
+            try buf.append(alloc, seg_type);
+            var b2: [2]u8 = undefined;
+            std.mem.writeInt(u16, &b2, @intCast(payload.len), .big);
+            try buf.appendSlice(alloc, &b2);
+            try buf.appendSlice(alloc, payload);
+        }
+    };
+
+    // Display definition: 8x4 @ 24fps
+    try Helper.appendSeg(&stream, allocator, 0x80, 90000, &.{ 0x00, 0x08, 0x00, 0x04, 0x10 });
+    // Palette: id=0, ver=0, entry 1 = white (Y=235, Cr=100 < 128 to test signed chroma, Cb=128, A=255)
+    try Helper.appendSeg(&stream, allocator, 0x14, 90000, &.{ 0x00, 0x00, 0x01, 235, 100, 128, 255 });
+    // Object: id=1, ver=0, seq=0xC0 (first+last), len=7, 4x2 pixels: RLE 0x00 0x84 0x01 (4x color 1), 0x00 0x00 (EOL), 0x01 0x01 (2x color 1)
+    try Helper.appendSeg(&stream, allocator, 0x15, 90000, &.{
+        0x00, 0x01, 0x00, 0xC0, 0x00, 0x00, 0x07,
+        0x00, 0x04, 0x00, 0x02, // 4x2
+        0x00, 0x84, 0x01, // 4 pixels of color 1
+        0x00, 0x00, // EOL
+        0x01, 0x01, // 2 pixels of color 1
+    });
+    // Presentation composition: num=1, state=0x80, pal_upd=0, pal_id=0, obj_count=1 (obj=1, win=0, uncropped, x=2, y=1)
+    try Helper.appendSeg(&stream, allocator, 0x16, 90000, &.{
+        0x00, 0x01, 0x80, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x01,
+    });
+
+    try std.testing.expect(isPgs(stream.items));
+    var decoder = PgsDecoder.init(allocator);
+    defer decoder.deinit();
+
+    var event = try decoder.decodeEvent(stream.items);
+    defer event.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 90000), event.pts);
+    try std.testing.expectEqual(@as(usize, 1), event.objects.items.len);
+
+    const rgba = try decoder.renderToRgba(event);
+    defer allocator.free(rgba);
+    // Pixel (2, 1) must be opaque (alpha = 255); pixel (0, 0) transparent (alpha = 0)
+    try std.testing.expectEqual(@as(u8, 0), rgba[3]);
+    const idx = (1 * 8 + 2) * 4;
+    try std.testing.expectEqual(@as(u8, 255), rgba[idx + 3]);
+    try std.testing.expect(rgba[idx + 1] > 200);
 }
