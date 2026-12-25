@@ -200,6 +200,8 @@ pub const av_stream = @import("containers/av_stream.zig");
 
 pub const webm = @import("containers/webm.zig");
 pub const WebmReader = webm.WebmReader;
+pub const webm_muxer = @import("containers/webm_muxer.zig");
+pub const WebmMuxer = webm_muxer.WebmMuxer;
 pub const WebmElementId = webm.ElementId;
 pub const WebmTrackType = webm.TrackType;
 pub const WebmTrackInfo = webm.TrackInfo;
@@ -220,6 +222,7 @@ pub const isOgg = ogg.isOgg;
 
 pub const mpegts = @import("containers/mpegts.zig");
 pub const MpegTsReader = mpegts.TsReader;
+pub const MpegTsMuxer = mpegts.TsMuxer;
 pub const MpegTsPacketHeader = mpegts.TsPacketHeader;
 pub const MpegTsStreamType = mpegts.StreamType;
 pub const MpegTsPatEntry = mpegts.PatEntry;
@@ -259,6 +262,7 @@ pub const palette_quantizer = @import("containers/palette_quantizer.zig");
 pub const avi = @import("containers/avi.zig");
 pub const Avi = avi.Avi;
 pub const AviReader = avi.AviReader;
+pub const AviWriter = avi.AviWriter;
 pub const isAvi = avi.isAvi;
 
 pub const mjpeg_stream = @import("containers/mjpeg_stream.zig");

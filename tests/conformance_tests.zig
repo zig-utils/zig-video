@@ -100,3 +100,61 @@ test "color spaces and HDR10/HLG metadata detection conform to spec" {
     try std.testing.expectEqual(video.HdrFormat.hlg, hlg.format);
     try std.testing.expect(hlg.isHdr());
 }
+
+test "end-to-end container muxer -> probe conformance (WebM, MPEG-TS, AVI, MJPEG)" {
+    const allocator = std.testing.allocator;
+
+    // 1. WebM mux -> probeMemory
+    var webm_mux = video.WebmMuxer.init(allocator, .webm);
+    defer webm_mux.deinit();
+    const wv = try webm_mux.addVideoTrack(.{ .width = 1920, .height = 1080, .codec_id = video.WebmCodecId.V_VP9 });
+    const wa = try webm_mux.addAudioTrack(.{ .sample_rate = 48_000.0, .channels = 2, .codec_id = video.WebmCodecId.A_OPUS });
+    try webm_mux.writePacket(wv, 0, &.{ 0x82, 0x49, 0x83, 0x42 }, true);
+    try webm_mux.writePacket(wa, 20, &.{ 0xFC, 0x01 }, true);
+    const webm_bytes = try webm_mux.finalize();
+    defer allocator.free(webm_bytes);
+
+    const webm_info = try video.probeMemory(allocator, webm_bytes);
+    try std.testing.expectEqual(video.DetectedFormat.webm, webm_info.format);
+    try std.testing.expectEqual(@as(u32, 1920), webm_info.width);
+    try std.testing.expectEqual(@as(u32, 1080), webm_info.height);
+    try std.testing.expectEqual(video.VideoCodec.vp9, webm_info.video_codec);
+    try std.testing.expectEqual(video.AudioCodec.opus, webm_info.audio_codec);
+
+    // 2. MPEG-TS mux -> probeMemory
+    var ts_mux = video.MpegTsMuxer.init(allocator);
+    defer ts_mux.deinit();
+    const ts_v = try ts_mux.addStream(.h264);
+    const ts_a = try ts_mux.addStream(.aac);
+    try ts_mux.writeTables();
+    try ts_mux.writePes(ts_v, 90_000, &.{ 0, 0, 0, 1, 0x65, 0x88 });
+    try ts_mux.writePes(ts_a, 90_000, &.{ 0xFF, 0xF1, 0x50, 0x80 });
+
+    const ts_info = try video.probeMemory(allocator, ts_mux.getData());
+    try std.testing.expectEqual(video.DetectedFormat.mpegts, ts_info.format);
+    try std.testing.expectEqual(video.VideoCodec.h264, ts_info.video_codec);
+    try std.testing.expectEqual(video.AudioCodec.aac, ts_info.audio_codec);
+
+    // 3. AVI with real Baseline MJPEG frame -> probeMemory -> decode
+    var rgb: [16 * 16 * 3]u8 = undefined;
+    for (0..16 * 16) |i| {
+        rgb[i * 3] = 100;
+        rgb[i * 3 + 1] = 180;
+        rgb[i * 3 + 2] = 60;
+    }
+    const mjpeg_enc = video.MjpegEncoder.init(allocator, .{ .quality = 90, .chroma_subsampling = .yuv420 });
+    const jpeg_frame = try mjpeg_enc.encodeRgb24(&rgb, 16, 16);
+    defer allocator.free(jpeg_frame);
+
+    var avi_w = video.AviWriter.init(allocator, 16, 16, 24, 1, "MJPG".*);
+    defer avi_w.deinit();
+    try avi_w.writeVideoFrame(jpeg_frame, true);
+    const avi_bytes = try avi_w.finalize();
+    defer allocator.free(avi_bytes);
+
+    const avi_info = try video.probeMemory(allocator, avi_bytes);
+    try std.testing.expectEqual(video.DetectedFormat.avi, avi_info.format);
+    try std.testing.expectEqual(@as(u32, 16), avi_info.width);
+    try std.testing.expectEqual(@as(u32, 16), avi_info.height);
+    try std.testing.expectEqual(video.VideoCodec.mjpeg, avi_info.video_codec);
+}
