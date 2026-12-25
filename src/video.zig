@@ -326,6 +326,8 @@ pub const mjpeg = @import("codecs/video/mjpeg.zig");
 pub const Mjpeg = mjpeg.Mjpeg;
 pub const MjpegParser = mjpeg.MjpegParser;
 pub const MjpegDecoder = mjpeg.MjpegDecoder;
+pub const MjpegEncoder = mjpeg.MjpegEncoder;
+pub const MjpegEncoderConfig = mjpeg.MjpegEncoderConfig;
 
 pub const mpeg2 = @import("codecs/video/mpeg2.zig");
 pub const Mpeg2 = mpeg2.Mpeg2;
