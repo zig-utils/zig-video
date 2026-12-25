@@ -260,6 +260,192 @@ pub const isAvi = avi.isAvi;
 
 pub const mjpeg_stream = @import("containers/mjpeg_stream.zig");
 
+// ============================================================================
+// Video Codecs
+// ============================================================================
+
+pub const h264 = @import("codecs/video/h264.zig");
+pub const H264NalIterator = h264.H264NalIterator;
+pub const H264NalUnitType = h264.NalUnitType;
+pub const H264NalUnitHeader = h264.NalUnitHeader;
+pub const H264Sps = h264.Sps;
+pub const H264Pps = h264.Pps;
+pub const AvcDecoderConfigRecord = h264.AvcDecoderConfigRecord;
+
+pub const hevc = @import("codecs/video/hevc.zig");
+pub const HevcNalIterator = hevc.HevcNalIterator;
+pub const HevcNalUnitType = hevc.NalUnitType;
+pub const HevcNalUnitHeader = hevc.NalUnitHeader;
+pub const HevcVps = hevc.Vps;
+pub const HevcSps = hevc.Sps;
+pub const HevcPps = hevc.Pps;
+pub const HvccRecord = hevc.HvccRecord;
+pub const hevc_conformance = @import("codecs/video/hevc_conformance.zig");
+
+pub const vp8 = @import("codecs/video/vp8.zig");
+pub const Vp8 = vp8.Vp8;
+pub const Vp8FrameParser = vp8.Vp8FrameParser;
+
+pub const vp9 = @import("codecs/video/vp9.zig");
+pub const Vp9Profile = vp9.Profile;
+pub const Vp9ColorSpace = vp9.ColorSpace;
+pub const Vp9FrameType = vp9.FrameType;
+pub const Vp9FrameParser = vp9.FrameParser;
+pub const Vp9UncompressedHeader = vp9.UncompressedHeader;
+pub const Vp9SuperframeIndex = vp9.SuperframeIndex;
+pub const Vp9SuperframeIterator = vp9.SuperframeIterator;
+pub const VpcCRecord = vp9.VpcCRecord;
+pub const parseSuperframeIndex = vp9.parseSuperframeIndex;
+
+pub const av1 = @import("codecs/video/av1.zig");
+pub const Av1ObuType = av1.ObuType;
+pub const Av1Profile = av1.Profile;
+pub const Av1Level = av1.Level;
+pub const Av1FrameType = av1.FrameType;
+pub const Av1ObuHeader = av1.ObuHeader;
+pub const Av1ObuParser = av1.ObuParser;
+pub const Av1ObuIterator = av1.ObuIterator;
+pub const Av1SequenceHeader = av1.SequenceHeader;
+pub const Av1CRecord = av1.Av1CRecord;
+
+pub const vvc = @import("codecs/video/vvc.zig");
+pub const VvcNalIterator = vvc.VvcNalIterator;
+pub const VvcNalUnitType = vvc.NalUnitType;
+pub const VvcNalUnitHeader = vvc.NalUnitHeader;
+pub const VvcProfile = vvc.Profile;
+pub const VvcLevel = vvc.Level;
+pub const VvcVps = vvc.Vps;
+pub const VvcSps = vvc.Sps;
+pub const VvcPps = vvc.Pps;
+pub const VvcCRecord = vvc.VvcCRecord;
+
+pub const mjpeg = @import("codecs/video/mjpeg.zig");
+pub const Mjpeg = mjpeg.Mjpeg;
+pub const MjpegParser = mjpeg.MjpegParser;
+pub const MjpegDecoder = mjpeg.MjpegDecoder;
+
+pub const mpeg2 = @import("codecs/video/mpeg2.zig");
+pub const Mpeg2 = mpeg2.Mpeg2;
+pub const Mpeg2Parser = mpeg2.Mpeg2Parser;
+
+pub const rgb_i420 = @import("codecs/video/rgb_i420.zig");
+pub const keyframe_requests = @import("codecs/video/keyframe_requests.zig");
+
+// ============================================================================
+// Audio Codecs
+// ============================================================================
+
+pub const pcm = @import("codecs/audio/pcm.zig");
+pub const PcmDecoder = pcm.PcmDecoder;
+pub const PcmEncoder = pcm.PcmEncoder;
+pub const convertSamples = pcm.convertSamples;
+pub const decodeAlaw = pcm.decodeAlaw;
+pub const decodeUlaw = pcm.decodeUlaw;
+pub const encodeAlaw = pcm.encodeAlaw;
+pub const encodeUlaw = pcm.encodeUlaw;
+pub const interleavedToPlanar = pcm.interleavedToPlanar;
+pub const planarToInterleaved = pcm.planarToInterleaved;
+
+pub const aac = @import("codecs/audio/aac.zig");
+pub const AacDecoder = aac.AacDecoder;
+pub const AacEncoder = aac.AacEncoder;
+pub const AudioSpecificConfig = aac.AudioSpecificConfig;
+pub const AdtsHeader = aac.AdtsHeader;
+pub const AdtsParser = aac.AdtsParser;
+pub const AudioObjectType = aac.AudioObjectType;
+
+pub const opus = @import("codecs/audio/opus.zig");
+pub const OpusIdHeader = opus.IdHeader;
+pub const OpusCommentHeader = opus.CommentHeader;
+pub const OpusPacketToc = opus.PacketToc;
+pub const OpusDOpsBox = opus.DOpsBox;
+pub const OpusBandwidth = opus.Bandwidth;
+pub const OpusFrameDuration = opus.FrameDuration;
+pub const OpusChannelMappingFamily = opus.ChannelMappingFamily;
+
+pub const flac = @import("codecs/audio/flac.zig");
+pub const FlacReader = flac.FlacReader;
+pub const FlacStreamInfo = flac.StreamInfo;
+pub const FlacMetadataBlockHeader = flac.MetadataBlockHeader;
+pub const FlacBlockType = flac.BlockType;
+pub const FlacSeekPoint = flac.SeekPoint;
+pub const FlacPicture = flac.Picture;
+pub const FlacPictureType = flac.PictureType;
+pub const isFlac = flac.isFlac;
+
+pub const mp3 = @import("codecs/audio/mp3.zig");
+pub const Mp3 = mp3.Mp3;
+pub const Mp3Parser = mp3.Mp3Parser;
+pub const Mp3Reader = mp3.Mp3Reader;
+pub const isMp3 = mp3.isMp3;
+
+pub const vorbis = @import("codecs/audio/vorbis.zig");
+pub const Vorbis = vorbis.Vorbis;
+pub const VorbisParser = vorbis.VorbisParser;
+pub const VorbisDecoder = vorbis.VorbisDecoder;
+pub const VorbisEncoder = vorbis.VorbisEncoder;
+
+pub const ac3 = @import("codecs/audio/ac3.zig");
+pub const Ac3 = ac3.Ac3;
+pub const Ac3Parser = ac3.Ac3Parser;
+pub const Ac3Decoder = ac3.Ac3Decoder;
+pub const isAc3OrEac3 = ac3.isAc3OrEac3;
+
+pub const dts = @import("codecs/audio/dts.zig");
+pub const Dts = dts.Dts;
+pub const DtsParser = dts.DtsParser;
+pub const DtsDecoder = dts.DtsDecoder;
+pub const isDts = dts.isDts;
+
+// ============================================================================
+// Codec Analysis
+// ============================================================================
+
+pub const h264_analysis = @import("codec/h264_analysis.zig");
+pub const H264Analysis = h264_analysis.H264Analysis;
+pub const SpsParser = h264_analysis.SpsParser;
+pub const PpsParser = h264_analysis.PpsParser;
+pub const SliceHeaderParser = h264_analysis.SliceHeaderParser;
+pub const ExpGolomb = h264_analysis.ExpGolomb;
+
+pub const hevc_analysis = @import("codec/hevc_analysis.zig");
+pub const HevcAnalysis = hevc_analysis.HevcAnalysis;
+pub const HevcVpsParser = hevc_analysis.VpsParser;
+pub const HevcSpsParser = hevc_analysis.SpsParser;
+pub const HevcPpsParser = hevc_analysis.PpsParser;
+
+pub const bitrate = @import("codec/bitrate.zig");
+pub const BitrateAnalyzer = bitrate.BitrateAnalyzer;
+pub const BitrateStats = bitrate.BitrateAnalyzer.BitrateStats;
+pub const VbvSimulator = bitrate.VbvSimulator;
+pub const GopAnalyzer = bitrate.GopAnalyzer;
+
+// ============================================================================
+// Professional Formats
+// ============================================================================
+
+pub const prores = @import("formats/prores.zig");
+pub const ProRes = prores.ProRes;
+pub const ProResParser = prores.ProResParser;
+pub const ProResRecommendations = prores.ProResRecommendations;
+
+pub const dnxhd = @import("formats/dnxhd.zig");
+pub const DnxHd = dnxhd.DnxHd;
+pub const DnxParser = dnxhd.DnxParser;
+pub const DnxRecommendations = dnxhd.DnxRecommendations;
+
+pub const imf = @import("formats/imf.zig");
+pub const Imf = imf.Imf;
+pub const ImfPackage = imf.ImfPackage;
+pub const ImfEssence = imf.ImfEssence;
+pub const ImfUtils = imf.ImfUtils;
+
+pub const dcp = @import("formats/dcp.zig");
+pub const Dcp = dcp.Dcp;
+pub const DcpPackage = dcp.DcpPackage;
+pub const DcpEssence = dcp.DcpEssence;
+pub const DcpUtils = dcp.DcpUtils;
+
 test {
     std.testing.refAllDecls(@This());
 }
