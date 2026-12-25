@@ -105,7 +105,7 @@ pub const BitrateAnalyzer = struct {
             }
         }
 
-        for (self.samples.items[window_start_index..index + 1]) |sample| {
+        for (self.samples.items[window_start_index .. index + 1]) |sample| {
             window_bytes += sample.frame_size_bytes;
         }
 

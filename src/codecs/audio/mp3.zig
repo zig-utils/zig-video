@@ -123,8 +123,8 @@ pub const Mp3Parser = struct {
         var header: Mp3.FrameHeader = undefined;
 
         header.sync = 0x7FF;
-        header.version = @enumFromInt(@as(u2, @truncate((data[1] >> 3) & 0x03)));
-        header.layer = @enumFromInt(@as(u2, @truncate((data[1] >> 1) & 0x03)));
+        header.version = @fromBackingInt(@intCast(@as(u2, @truncate((data[1] >> 3) & 0x03))));
+        header.layer = @fromBackingInt(@intCast(@as(u2, @truncate((data[1] >> 1) & 0x03))));
         header.protection = (data[1] & 0x01) == 0;
 
         header.bitrate_index = @truncate(data[2] >> 4);
@@ -132,11 +132,11 @@ pub const Mp3Parser = struct {
         header.padding = (data[2] & 0x02) != 0;
         header.private_bit = (data[2] & 0x01) != 0;
 
-        header.channel_mode = @enumFromInt(@as(u2, @truncate(data[3] >> 6)));
+        header.channel_mode = @fromBackingInt(@intCast(@as(u2, @truncate(data[3] >> 6))));
         header.mode_extension = @truncate((data[3] >> 4) & 0x03);
         header.copyright = (data[3] & 0x08) != 0;
         header.original = (data[3] & 0x04) != 0;
-        header.emphasis = @enumFromInt(@as(u2, @truncate(data[3] & 0x03)));
+        header.emphasis = @fromBackingInt(@intCast(@as(u2, @truncate(data[3] & 0x03))));
 
         return header;
     }

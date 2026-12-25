@@ -317,7 +317,7 @@ pub const H264Analysis = struct {
             return .{
                 .forbidden_zero_bit = (byte & 0x80) != 0,
                 .nal_ref_idc = @truncate((byte >> 5) & 0x03),
-                .nal_unit_type = @enumFromInt(@as(u5, @truncate(byte & 0x1F))),
+                .nal_unit_type = @fromBackingInt(@intCast(@as(u5, @truncate(byte & 0x1F)))),
             };
         }
 
@@ -432,18 +432,18 @@ pub const SpsParser = struct {
 
         var sps: H264Analysis.Sps = undefined;
 
-        sps.profile_idc = @enumFromInt(@as(u8, @truncate(try eg.readBits(8))));
+        sps.profile_idc = @fromBackingInt(@intCast(@as(u8, @truncate(try eg.readBits(8)))));
         sps.constraint_flags = @truncate(try eg.readBits(8));
-        sps.level_idc = @enumFromInt(@as(u8, @truncate(try eg.readBits(8))));
+        sps.level_idc = @fromBackingInt(@intCast(@as(u8, @truncate(try eg.readBits(8)))));
         sps.sps_id = try eg.readUe();
 
         // High profile fields
-        if (@intFromEnum(sps.profile_idc) == 100 or @intFromEnum(sps.profile_idc) == 110 or
-            @intFromEnum(sps.profile_idc) == 122 or @intFromEnum(sps.profile_idc) == 244 or
-            @intFromEnum(sps.profile_idc) == 44)
+        if (@backingInt(sps.profile_idc) == 100 or @backingInt(sps.profile_idc) == 110 or
+            @backingInt(sps.profile_idc) == 122 or @backingInt(sps.profile_idc) == 244 or
+            @backingInt(sps.profile_idc) == 44)
         {
             const chroma_format = try eg.readUe();
-            sps.chroma_format_idc = @enumFromInt(@as(u2, @truncate(chroma_format)));
+            sps.chroma_format_idc = @fromBackingInt(@intCast(@as(u2, @truncate(chroma_format))));
 
             if (sps.chroma_format_idc == .yuv444) {
                 sps.separate_colour_plane_flag = (try eg.readBit()) == 1;
@@ -722,7 +722,7 @@ pub const SliceHeaderParser = struct {
         header.first_mb_in_slice = try eg.readUe();
 
         const slice_type_val = try eg.readUe();
-        header.slice_type = @enumFromInt(@as(u3, @truncate(slice_type_val % 5)));
+        header.slice_type = @fromBackingInt(@intCast(@as(u3, @truncate(slice_type_val % 5))));
 
         header.pps_id = try eg.readUe();
         header.frame_num = try eg.readBits(sps.log2_max_frame_num_minus4 + 4);

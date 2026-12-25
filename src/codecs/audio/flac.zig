@@ -23,7 +23,7 @@ pub const BlockType = enum(u7) {
     _,
 
     pub fn isValid(self: BlockType) bool {
-        return @intFromEnum(self) <= 6 or @intFromEnum(self) >= 127;
+        return @backingInt(self) <= 6 or @backingInt(self) >= 127;
     }
 };
 
@@ -135,7 +135,7 @@ pub const MetadataBlockHeader = struct {
         }
 
         const is_last = (data[0] & 0x80) != 0;
-        const block_type: BlockType = @enumFromInt(@as(u7, @truncate(data[0] & 0x7F)));
+        const block_type: BlockType = @fromBackingInt(@intCast(@as(u7, @truncate(data[0] & 0x7F))));
         const length: u24 = (@as(u24, data[1]) << 16) | (@as(u24, data[2]) << 8) | @as(u24, data[3]);
 
         return MetadataBlockHeader{
@@ -193,7 +193,7 @@ pub const Picture = struct {
 
         var pos: usize = 0;
 
-        const picture_type: PictureType = @enumFromInt(std.mem.readInt(u32, data[pos..][0..4], .big));
+        const picture_type: PictureType = @fromBackingInt(@intCast(std.mem.readInt(u32, data[pos..][0..4], .big)));
         pos += 4;
 
         const mime_len = std.mem.readInt(u32, data[pos..][0..4], .big);
@@ -531,6 +531,6 @@ test "FrameHeader sample size" {
 }
 
 test "PictureType values" {
-    try std.testing.expectEqual(@as(u32, 3), @intFromEnum(PictureType.cover_front));
-    try std.testing.expectEqual(@as(u32, 4), @intFromEnum(PictureType.cover_back));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(PictureType.cover_front));
+    try std.testing.expectEqual(@as(u32, 4), @backingInt(PictureType.cover_back));
 }

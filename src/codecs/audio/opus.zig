@@ -129,7 +129,7 @@ pub const IdHeader = struct {
         const pre_skip = std.mem.readInt(u16, data[10..12], .little);
         const input_sample_rate = std.mem.readInt(u32, data[12..16], .little);
         const output_gain = std.mem.readInt(i16, data[16..18], .little);
-        const mapping_family: ChannelMappingFamily = @enumFromInt(data[18]);
+        const mapping_family: ChannelMappingFamily = @fromBackingInt(@intCast(data[18]));
 
         var header = IdHeader{
             .version = version,
@@ -144,7 +144,7 @@ pub const IdHeader = struct {
         };
 
         // Parse channel mapping if family != 0
-        if (@intFromEnum(mapping_family) != 0) {
+        if (@backingInt(mapping_family) != 0) {
             if (data.len < 21 + channels) {
                 return VideoError.TruncatedData;
             }
@@ -367,7 +367,7 @@ pub const DOpsBox = struct {
         const pre_skip = std.mem.readInt(u16, data[2..4], .big);
         const input_sample_rate = std.mem.readInt(u32, data[4..8], .big);
         const output_gain = std.mem.readInt(i16, data[8..10], .big);
-        const mapping_family: ChannelMappingFamily = @enumFromInt(data[10]);
+        const mapping_family: ChannelMappingFamily = @fromBackingInt(@intCast(data[10]));
 
         var dops = DOpsBox{
             .version = version,
@@ -381,7 +381,7 @@ pub const DOpsBox = struct {
             .channel_mapping = null,
         };
 
-        if (@intFromEnum(mapping_family) != 0) {
+        if (@backingInt(mapping_family) != 0) {
             if (data.len < 13 + output_channel_count) {
                 return VideoError.TruncatedData;
             }
