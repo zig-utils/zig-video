@@ -247,11 +247,7 @@ pub const TtmlParser = struct {
                     style.background_color = try self.allocator.dupe(u8, v);
                 }
                 if (getAttributeValue(tag_content, "tts:textAlign")) |v| {
-                    if (std.mem.eql(u8, v, "left")) style.text_align = .left
-                    else if (std.mem.eql(u8, v, "center")) style.text_align = .center
-                    else if (std.mem.eql(u8, v, "right")) style.text_align = .right
-                    else if (std.mem.eql(u8, v, "start")) style.text_align = .start
-                    else if (std.mem.eql(u8, v, "end")) style.text_align = .end;
+                    if (std.mem.eql(u8, v, "left")) style.text_align = .left else if (std.mem.eql(u8, v, "center")) style.text_align = .center else if (std.mem.eql(u8, v, "right")) style.text_align = .right else if (std.mem.eql(u8, v, "start")) style.text_align = .start else if (std.mem.eql(u8, v, "end")) style.text_align = .end;
                 }
 
                 try self.styles.append(self.allocator, style);
@@ -284,9 +280,7 @@ pub const TtmlParser = struct {
                     region.extent = try self.allocator.dupe(u8, v);
                 }
                 if (getAttributeValue(tag_content, "tts:displayAlign")) |v| {
-                    if (std.mem.eql(u8, v, "before")) region.display_align = .before
-                    else if (std.mem.eql(u8, v, "center")) region.display_align = .center
-                    else if (std.mem.eql(u8, v, "after")) region.display_align = .after;
+                    if (std.mem.eql(u8, v, "before")) region.display_align = .before else if (std.mem.eql(u8, v, "center")) region.display_align = .center else if (std.mem.eql(u8, v, "after")) region.display_align = .after;
                 }
 
                 try self.regions.append(self.allocator, region);
@@ -645,7 +639,7 @@ pub fn isTtml(data: []const u8) bool {
     const lower = data;
     return std.mem.indexOf(u8, lower, "<tt") != null and
         (std.mem.indexOf(u8, lower, "http://www.w3.org/ns/ttml") != null or
-        std.mem.indexOf(u8, lower, "ttml") != null);
+            std.mem.indexOf(u8, lower, "ttml") != null);
 }
 
 // ============================================================================

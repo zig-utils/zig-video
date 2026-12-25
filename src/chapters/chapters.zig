@@ -220,7 +220,7 @@ pub const MkvChapterParser = struct {
         while (self.offset < self.data.len) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(MkvElementId.chapters)) {
+            if (element.id == @backingInt(MkvElementId.chapters)) {
                 try self.parseChaptersElement(&editions, element.data_offset, element.data_offset + element.size);
             }
 
@@ -241,7 +241,7 @@ pub const MkvChapterParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            if (element.id == @intFromEnum(MkvElementId.edition_entry)) {
+            if (element.id == @backingInt(MkvElementId.edition_entry)) {
                 const edition = try self.parseEdition(element.data_offset, element.data_offset + element.size);
                 try editions.append(self.allocator, edition);
             }
@@ -259,7 +259,7 @@ pub const MkvChapterParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            switch (@as(MkvElementId, @enumFromInt(element.id))) {
+            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
                 .edition_uid => edition.uid = self.readUint(element.data_offset, element.size),
                 .edition_flag_hidden => edition.is_hidden = self.readUint(element.data_offset, element.size) != 0,
                 .edition_flag_default => edition.is_default = self.readUint(element.data_offset, element.size) != 0,
@@ -288,7 +288,7 @@ pub const MkvChapterParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            switch (@as(MkvElementId, @enumFromInt(element.id))) {
+            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
                 .chapter_uid => chapter.uid = self.readUint(element.data_offset, element.size),
                 .chapter_time_start => {
                     // Nanoseconds to milliseconds
@@ -320,7 +320,7 @@ pub const MkvChapterParser = struct {
         while (self.offset < end) {
             const element = self.readElement() orelse break;
 
-            switch (@as(MkvElementId, @enumFromInt(element.id))) {
+            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
                 .chap_string => chapter.title = self.data[element.data_offset..][0..element.size],
                 .chap_language => chapter.language = self.data[element.data_offset..][0..element.size],
                 else => {},

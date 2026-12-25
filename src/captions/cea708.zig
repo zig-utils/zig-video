@@ -531,11 +531,11 @@ pub const Cea708Decoder = struct {
         if (data.len < 2) return;
 
         const window = service.getCurrentWindow();
-        window.pen_attributes.size = @enumFromInt(@as(u2, @truncate(data[0] & 0x03)));
+        window.pen_attributes.size = @fromBackingInt(@intCast(@as(u2, @truncate(data[0] & 0x03))));
         window.pen_attributes.offset = @intCast((data[0] >> 2) & 0x03);
-        window.pen_attributes.text_tag = @enumFromInt(@as(u4, @truncate((data[0] >> 4) & 0x0F)));
+        window.pen_attributes.text_tag = @fromBackingInt(@intCast(@as(u4, @truncate((data[0] >> 4) & 0x0F))));
 
-        window.pen_attributes.font = @enumFromInt(@as(u3, @truncate(data[1] & 0x07)));
+        window.pen_attributes.font = @fromBackingInt(@intCast(@as(u3, @truncate(data[1] & 0x07))));
         window.pen_attributes.edge_type = @truncate((data[1] >> 3) & 0x07);
         window.pen_attributes.underline = (data[1] & 0x40) != 0;
         window.pen_attributes.italic = (data[1] & 0x80) != 0;
@@ -548,7 +548,7 @@ pub const Cea708Decoder = struct {
         const window = service.getCurrentWindow();
 
         // Foreground
-        window.pen_color.foreground_opacity = @enumFromInt(@as(u2, @truncate(data[0] & 0x03)));
+        window.pen_color.foreground_opacity = @fromBackingInt(@intCast(@as(u2, @truncate(data[0] & 0x03))));
         window.pen_color.foreground = .{
             .r = @truncate((data[0] >> 2) & 0x03),
             .g = @truncate((data[0] >> 4) & 0x03),
@@ -556,7 +556,7 @@ pub const Cea708Decoder = struct {
         };
 
         // Background
-        window.pen_color.background_opacity = @enumFromInt(@as(u2, @truncate(data[1] & 0x03)));
+        window.pen_color.background_opacity = @fromBackingInt(@intCast(@as(u2, @truncate(data[1] & 0x03))));
         window.pen_color.background = .{
             .r = @truncate((data[1] >> 2) & 0x03),
             .g = @truncate((data[1] >> 4) & 0x03),
@@ -577,7 +577,7 @@ pub const Cea708Decoder = struct {
 
         const window = service.getCurrentWindow();
 
-        window.window_attributes.fill_opacity = @enumFromInt(@as(u2, @truncate(data[0] & 0x03)));
+        window.window_attributes.fill_opacity = @fromBackingInt(@intCast(@as(u2, @truncate(data[0] & 0x03))));
         window.window_attributes.fill_color = .{
             .r = @truncate((data[0] >> 2) & 0x03),
             .g = @truncate((data[0] >> 4) & 0x03),

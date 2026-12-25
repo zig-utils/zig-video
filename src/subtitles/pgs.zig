@@ -129,7 +129,7 @@ pub const PgsParser = struct {
         // DTS (33 bits, extended to 64)
         header.dts = (@as(u64, data[6]) << 24) | (@as(u64, data[7]) << 16) | (@as(u64, data[8]) << 8) | data[9];
 
-        header.segment_type = @enumFromInt(data[10]);
+        header.segment_type = @fromBackingInt(@intCast(data[10]));
         header.segment_size = (@as(u16, data[11]) << 8) | data[12];
 
         return header;
@@ -194,7 +194,7 @@ pub const PgsParser = struct {
         var comp: Pgs.PresentationComposition = undefined;
 
         comp.composition_number = (@as(u16, data[0]) << 8) | data[1];
-        comp.composition_state = @enumFromInt(data[2]);
+        comp.composition_state = @fromBackingInt(@intCast(data[2]));
         comp.palette_update_flag = (data[3] & 0x80) != 0;
         comp.palette_id = data[4];
 

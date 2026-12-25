@@ -332,7 +332,7 @@ pub const AssParser = struct {
                 style.italic = !std.mem.eql(u8, value, "0");
             } else if (std.mem.eql(u8, field_name, "Alignment")) {
                 const align_val = std.fmt.parseInt(u8, value, 10) catch 2;
-                style.alignment = @enumFromInt(@min(9, @max(1, align_val)));
+                style.alignment = @fromBackingInt(@intCast(@min(9, @max(1, align_val))));
             }
 
             field_idx += 1;
@@ -592,7 +592,7 @@ pub const AssWriter = struct {
                     style.border_style,
                     clampToU32(style.outline),
                     clampToU32(style.shadow),
-                    @intFromEnum(style.alignment),
+                    @backingInt(style.alignment),
                     style.margin_l,
                     style.margin_r,
                     style.margin_v,
