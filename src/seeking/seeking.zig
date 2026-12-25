@@ -370,14 +370,59 @@ pub const HevcFrameParser = struct {
             return .i_frame;
         }
 
-        // Other slice types need further analysis
+        // Other VCL slice types: parse HEVC slice_segment_header() per ITU-T H.265 7.3.6.1
         if (nal_type <= NAL_RASL_R) {
-            // These are typically non-IDR slices
-            // Would need to parse slice header for exact type
-            return .p_frame; // Default assumption
+            return parseNonIdrSliceType(nal_data);
         }
 
         return .unknown;
+    }
+
+    fn parseNonIdrSliceType(nal_data: []const u8) FrameType {
+        // Skip 2-byte HEVC NAL unit header
+        if (nal_data.len < 3) return .p_frame;
+        var bit_pos: usize = 16;
+
+        // first_slice_segment_in_pic_flag (1 bit)
+        const first_slice = readBitAt(nal_data, &bit_pos) orelse return .p_frame;
+        // slice_pic_parameter_set_id: ue(v)
+        _ = readUeAt(nal_data, &bit_pos) orelse return .p_frame;
+
+        // For non-first slices, slice_segment_address depends on SPS CTB count, so fall back
+        if (first_slice == 0) return .p_frame;
+
+        // slice_type: ue(v) (0=B, 1=P, 2=I)
+        const slice_type = readUeAt(nal_data, &bit_pos) orelse return .p_frame;
+        return switch (slice_type) {
+            0 => .b_frame,
+            1 => .p_frame,
+            2 => .i_frame,
+            else => .p_frame,
+        };
+    }
+
+    fn readBitAt(data: []const u8, bit_pos: *usize) ?u1 {
+        const byte_idx = bit_pos.* >> 3;
+        if (byte_idx >= data.len) return null;
+        const shift: u3 = @intCast(7 - (bit_pos.* & 7));
+        bit_pos.* += 1;
+        return @truncate(data[byte_idx] >> shift);
+    }
+
+    fn readUeAt(data: []const u8, bit_pos: *usize) ?u32 {
+        var leading_zeros: u5 = 0;
+        while (leading_zeros < 31) {
+            const b = readBitAt(data, bit_pos) orelse return null;
+            if (b == 1) break;
+            leading_zeros += 1;
+        }
+        if (leading_zeros == 0) return 0;
+        var suffix: u32 = 0;
+        for (0..leading_zeros) |_| {
+            const b = readBitAt(data, bit_pos) orelse return null;
+            suffix = (suffix << 1) | b;
+        }
+        return ((@as(u32, 1) << leading_zeros) - 1) + suffix;
     }
 
     pub fn isRandomAccessPoint(nal_type: u8) bool {
@@ -769,6 +814,20 @@ test "HEVC frame type detection" {
     // CRA NAL unit (type 21)
     const cra_data = [_]u8{ 0x2A, 0x01 }; // (21 << 1) | 0
     try testing.expectEqual(FrameType.i_frame, HevcFrameParser.getFrameType(&cra_data));
+
+    // TRAIL_R (type 1) non-IDR slice_segment_header():
+    // first_slice=1, pps_id=ue(0)=1, followed by slice_type ue(v):
+    // B-slice (0 -> 1): 0b1110_0000
+    const trail_b = [_]u8{ 0x02, 0x01, 0xE0 };
+    try testing.expectEqual(FrameType.b_frame, HevcFrameParser.getFrameType(&trail_b));
+
+    // P-slice (1 -> 010): 0b1101_0000
+    const trail_p = [_]u8{ 0x02, 0x01, 0xD0 };
+    try testing.expectEqual(FrameType.p_frame, HevcFrameParser.getFrameType(&trail_p));
+
+    // I-slice (2 -> 011): 0b1101_1000
+    const trail_i = [_]u8{ 0x02, 0x01, 0xD8 };
+    try testing.expectEqual(FrameType.i_frame, HevcFrameParser.getFrameType(&trail_i));
 }
 
 test "Frame seeker" {

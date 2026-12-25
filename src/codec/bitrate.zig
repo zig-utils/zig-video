@@ -194,6 +194,22 @@ pub const BitrateAnalyzer = struct {
         else
             0.0;
 
+        // Simulate VBV buffer model using average bitrate, 2-second buffer, and 1-second initial pre-roll
+        var vbv_violations: u64 = 0;
+        if (avg_bitrate > 0.0 and self.samples.items.len > 1) {
+            const max_bps: u64 = @intFromFloat(@max(1.0, avg_bitrate));
+            var sim = VbvSimulator.init(max_bps * 2, max_bps);
+            sim.current_buffer_bits = @intCast(max_bps);
+            for (self.samples.items, 0..) |sample, i| {
+                const dur_ms: u64 = if (i + 1 < self.samples.items.len and self.samples.items[i + 1].timestamp_ms > sample.timestamp_ms)
+                    self.samples.items[i + 1].timestamp_ms - sample.timestamp_ms
+                else
+                    33;
+                sim.processFrame(@as(u64, sample.frame_size_bytes) * 8, dur_ms);
+            }
+            vbv_violations = sim.getViolations();
+        }
+
         return BitrateStats{
             .average_bitrate_bps = avg_bitrate,
             .min_bitrate_bps = if (self.min_bitrate != std.math.floatMax(f64)) self.min_bitrate else 0.0,
@@ -209,7 +225,7 @@ pub const BitrateAnalyzer = struct {
             .p_frame_avg_size = p_avg,
             .b_frame_avg_size = b_avg,
             .bitrate_variance = variance,
-            .vbv_buffer_violations = 0, // Would need VBV simulation
+            .vbv_buffer_violations = vbv_violations,
         };
     }
 
@@ -277,27 +293,26 @@ pub const VbvSimulator = struct {
         };
     }
 
-    /// Process a frame
+    /// Process a frame (MPEG/H.264 HRD/VBV leaky bucket: decode removes frame, then buffer fills)
     pub fn processFrame(self: *VbvSimulator, frame_size_bits: u64, frame_duration_ms: u64) void {
-        // Add bits from decoder
-        const frame_duration_s = @as(f64, @floatFromInt(frame_duration_ms)) / 1000.0;
-        const bits_from_decoder = @as(i64, @intFromFloat(@as(f64, @floatFromInt(self.max_bitrate_bps)) * frame_duration_s));
-
-        self.current_buffer_bits += bits_from_decoder;
-
-        // Check overflow before removing frame
-        if (self.current_buffer_bits > @as(i64, @intCast(self.buffer_size_bits))) {
-            self.overflow_count += 1;
-            self.current_buffer_bits = @intCast(self.buffer_size_bits);
-        }
-
-        // Remove frame bits
+        // Remove frame bits at decode time
         self.current_buffer_bits -= @as(i64, @intCast(frame_size_bits));
 
         // Check underflow
         if (self.current_buffer_bits < 0) {
             self.underflow_count += 1;
             self.current_buffer_bits = 0;
+        }
+
+        // Fill buffer over frame duration at max_bitrate_bps
+        const frame_duration_s = @as(f64, @floatFromInt(frame_duration_ms)) / 1000.0;
+        const bits_from_decoder = @as(i64, @intFromFloat(@as(f64, @floatFromInt(self.max_bitrate_bps)) * frame_duration_s));
+        self.current_buffer_bits += bits_from_decoder;
+
+        // Check overflow
+        if (self.current_buffer_bits > @as(i64, @intCast(self.buffer_size_bits))) {
+            self.overflow_count += 1;
+            self.current_buffer_bits = @intCast(self.buffer_size_bits);
         }
     }
 
@@ -413,3 +428,28 @@ pub const GopAnalyzer = struct {
         return total_frames / @as(u32, @intCast(self.gops.items.len));
     }
 };
+
+test "BitrateAnalyzer computes VBV buffer violations on bursty streams" {
+    var steady = BitrateAnalyzer.init(std.testing.allocator, 1000);
+    defer steady.deinit();
+
+    // Steady 80 kbps stream (1000 bytes every 100 ms)
+    for (0..11) |i| {
+        try steady.addFrame(@intCast(i * 100), 1000, if (i == 0) .i_frame else .p_frame, i == 0);
+    }
+    const steady_stats = try steady.getStats();
+    try std.testing.expectEqual(@as(u64, 11), steady_stats.total_frames);
+    try std.testing.expectEqual(@as(u64, 1), steady_stats.i_frame_count);
+    try std.testing.expectEqual(@as(u64, 10), steady_stats.p_frame_count);
+    try std.testing.expectEqual(@as(u64, 0), steady_stats.vbv_buffer_violations);
+
+    // Extreme spike far exceeding 2-second VBV buffer at average bitrate
+    var bursty = BitrateAnalyzer.init(std.testing.allocator, 1000);
+    defer bursty.deinit();
+    for (0..20) |i| {
+        const size: u32 = if (i == 5) 500_000 else 1000;
+        try bursty.addFrame(@intCast(i * 1000), size, if (i == 5) .i_frame else .p_frame, i == 5);
+    }
+    const bursty_stats = try bursty.getStats();
+    try std.testing.expect(bursty_stats.vbv_buffer_violations > 0);
+}

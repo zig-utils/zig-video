@@ -353,7 +353,7 @@ pub const Sps = struct {
     pub fn pixelFormat(self: *const Self) PixelFormat {
         if (self.bit_depth_luma > 8 or self.bit_depth_chroma > 8) {
             return switch (self.chroma_format_idc) {
-                0 => .gray16,
+                0 => .gray16le,
                 1 => .yuv420p10le,
                 2 => .yuv422p10le,
                 3 => .yuv444p10le,
@@ -374,8 +374,8 @@ pub const Sps = struct {
         if (self.vui) |vui| {
             if (vui.timing_info_present_flag) {
                 return types.Rational{
-                    .num = vui.time_scale,
-                    .den = vui.num_units_in_tick * 2, // Field timing
+                    .num = @as(i64, vui.time_scale),
+                    .denom = @as(i64, vui.num_units_in_tick) * 2, // Field timing
                 };
             }
         }

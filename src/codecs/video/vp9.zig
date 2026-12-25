@@ -433,16 +433,47 @@ pub const FrameParser = struct {
         header.delta_q_uv_dc = try self.readDeltaQ();
         header.delta_q_uv_ac = try self.readDeltaQ();
 
-        // segmentation_params
+        // segmentation_params (VP9 bitstream spec section 6.2.11)
         header.segmentation_enabled = try self.readBit();
         if (header.segmentation_enabled) {
-            // Skip segmentation parsing for now - complex
-            // Would need to parse segment feature data
+            const update_map = try self.readBit();
+            if (update_map) {
+                for (0..7) |_| {
+                    if (try self.readBit()) {
+                        _ = try self.readBitsU8(); // segmentation_tree_probs
+                    }
+                }
+                const temporal_update = try self.readBit();
+                if (temporal_update) {
+                    for (0..3) |_| {
+                        if (try self.readBit()) {
+                            _ = try self.readBitsU8(); // segmentation_pred_prob
+                        }
+                    }
+                }
+            }
+            const update_data = try self.readBit();
+            if (update_data) {
+                _ = try self.readBit(); // segmentation_abs_or_delta_update
+                for (0..8) |_| { // MAX_SEGMENTS
+                    inline for (.{ 8, 6, 2, 0 }, .{ true, true, false, false }) |bits, is_signed| {
+                        if (try self.readBit()) { // feature_enabled
+                            if (bits > 0) {
+                                _ = try self.readBits(bits);
+                            }
+                            if (is_signed) {
+                                _ = try self.readBit(); // feature_sign
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // tile_info
-        const min_log2_tile_cols = self.tileLog2(64, header.width);
-        const max_log2_tile_cols = self.tileLog2(1, header.width);
+        // tile_info (VP9 bitstream spec section 6.2.13)
+        const sb64_cols: u16 = if (header.width == 0) 1 else (header.width + 63) >> 6;
+        const min_log2_tile_cols = calcMinLog2TileCols(sb64_cols);
+        const max_log2_tile_cols = calcMaxLog2TileCols(sb64_cols);
         header.tile_cols_log2 = min_log2_tile_cols;
 
         while (header.tile_cols_log2 < max_log2_tile_cols) {
@@ -526,12 +557,20 @@ pub const FrameParser = struct {
         return 0;
     }
 
-    fn tileLog2(_: *Self, blk_size: u16, target: u16) u6 {
-        var k: u6 = 0;
-        while ((@as(u32, blk_size) << k) < target) {
-            k += 1;
+    fn calcMinLog2TileCols(sb64_cols: u16) u6 {
+        var min_log2: u6 = 0;
+        while (min_log2 < 16 and (@as(u32, 64) << @as(u5, @intCast(min_log2))) < sb64_cols) {
+            min_log2 += 1;
         }
-        return k;
+        return min_log2;
+    }
+
+    fn calcMaxLog2TileCols(sb64_cols: u16) u6 {
+        var max_log2: u6 = 1;
+        while (max_log2 < 16 and (sb64_cols >> @as(u4, @intCast(max_log2))) >= 4) {
+            max_log2 += 1;
+        }
+        return max_log2 - 1;
     }
 
     // Bit reading helpers
@@ -539,16 +578,16 @@ pub const FrameParser = struct {
         return try self.readBits(1) == 1;
     }
 
-    fn readBits(self: *Self, comptime n: comptime_int) !std.meta.Int(.unsigned, n) {
-        const T = std.meta.Int(.unsigned, n);
-        var result: T = 0;
+    fn readBits(self: *Self, comptime n: comptime_int) !@Int(.unsigned, n) {
+        const T = @Int(.unsigned, n);
+        var result: u64 = 0;
 
         for (0..n) |_| {
             if (self.pos >= self.data.len) {
                 return VideoError.TruncatedData;
             }
 
-            const bit: T = @intCast((self.data[self.pos] >> (7 - @as(u3, @intCast(self.bit_pos)))) & 1);
+            const bit: u64 = (self.data[self.pos] >> (7 - @as(u3, @intCast(self.bit_pos)))) & 1;
             result = (result << 1) | bit;
 
             self.bit_pos += 1;
@@ -558,7 +597,7 @@ pub const FrameParser = struct {
             }
         }
 
-        return result;
+        return @as(T, @intCast(result));
     }
 
     fn readBitsU8(self: *Self) !u8 {
@@ -754,4 +793,89 @@ test "UncompressedHeader methods" {
     const render_size = header.getDisplaySize();
     try std.testing.expectEqual(@as(u16, 1280), render_size.width);
     try std.testing.expectEqual(@as(u16, 720), render_size.height);
+}
+
+test "VP9 uncompressed header parsing with segmentation enabled" {
+    const BitBuf = struct {
+        bytes: [64]u8 = @splat(0),
+        bit_len: usize = 0,
+
+        fn writeBits(self: *@This(), value: u32, count: u6) void {
+            var i: usize = count;
+            while (i > 0) {
+                i -= 1;
+                const bit: u8 = @intCast((value >> @as(u5, @intCast(i))) & 1);
+                const byte_idx = self.bit_len >> 3;
+                const shift: u3 = @intCast(7 - (self.bit_len & 7));
+                self.bytes[byte_idx] |= bit << shift;
+                self.bit_len += 1;
+            }
+        }
+    };
+
+    var bb: BitBuf = .{};
+    // frame_marker=2, profile_low=0, profile_high=0, show_existing=0, key_frame=0, show_frame=1, error_resilient=0
+    bb.writeBits(2, 2);
+    bb.writeBits(0, 1);
+    bb.writeBits(0, 1);
+    bb.writeBits(0, 1);
+    bb.writeBits(0, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(0, 1);
+    // sync code 0x498342
+    bb.writeBits(0x498342, 24);
+    // color_config (profile 0): bt_709 (2), full_range=0
+    bb.writeBits(2, 3);
+    bb.writeBits(0, 1);
+    // frame_size: 640x360, render_size_flag=0
+    bb.writeBits(639, 16);
+    bb.writeBits(359, 16);
+    bb.writeBits(0, 1);
+    // loop_filter_params: level=12, sharpness=1, delta_enabled=0
+    bb.writeBits(12, 6);
+    bb.writeBits(1, 3);
+    bb.writeBits(0, 1);
+    // quantization_params: base_q_idx=42, no delta_q
+    bb.writeBits(42, 8);
+    bb.writeBits(0, 1);
+    bb.writeBits(0, 1);
+    bb.writeBits(0, 1);
+    // segmentation_params: enabled=1, update_map=1, prob[0]=0x80, rest absent, temporal_update=0
+    bb.writeBits(1, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(0x80, 8);
+    bb.writeBits(0, 6);
+    bb.writeBits(0, 1);
+    // update_data=1, abs_or_delta=1, seg 0 feature 0 (8-bit signed) = -20, seg 0 feat 1..3 off, seg 1..7 all off
+    bb.writeBits(1, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(20, 8);
+    bb.writeBits(1, 1);
+    bb.writeBits(0, 3);
+    for (1..8) |_| {
+        bb.writeBits(0, 4);
+    }
+    // tile_info for width=640 (sb64_cols=10 -> min=0, max=1): set tile_cols_log2=1, tile_rows_log2=1 (bit=1, next=0)
+    bb.writeBits(1, 1);
+    bb.writeBits(1, 1);
+    bb.writeBits(0, 1);
+    // header_size_in_bytes = 0x0123
+    bb.writeBits(0x0123, 16);
+
+    const byte_len = (bb.bit_len + 7) >> 3;
+    var parser = FrameParser.init(bb.bytes[0..byte_len]);
+    const header = try parser.parseUncompressedHeader();
+
+    try std.testing.expectEqual(Profile.profile0, header.profile);
+    try std.testing.expectEqual(FrameType.key_frame, header.frame_type);
+    try std.testing.expectEqual(@as(u16, 640), header.width);
+    try std.testing.expectEqual(@as(u16, 360), header.height);
+    try std.testing.expectEqual(@as(u6, 12), header.loop_filter_level);
+    try std.testing.expectEqual(@as(u8, 42), header.base_q_idx);
+    try std.testing.expect(header.segmentation_enabled);
+    try std.testing.expectEqual(@as(u6, 1), header.tile_cols_log2);
+    try std.testing.expectEqual(@as(u2, 1), header.tile_rows_log2);
+    try std.testing.expectEqual(@as(u16, 0x0123), header.header_size_in_bytes);
 }
