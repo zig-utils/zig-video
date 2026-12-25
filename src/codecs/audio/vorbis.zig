@@ -387,3 +387,8 @@ test "Vorbis identification and comment header encode/parse round-trip" {
     try std.testing.expectEqualStrings("Test Track", dec.getComment("title").?);
     try std.testing.expectEqualStrings("zig-video", dec.getComment("ARTIST").?);
 }
+
+test {
+    std.testing.refAllDecls(@import("vorbis_decoder.zig"));
+    std.testing.refAllDecls(@import("vorbis_encoder.zig"));
+}

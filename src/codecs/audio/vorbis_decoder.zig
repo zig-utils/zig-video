@@ -10,7 +10,7 @@ pub const VorbisFullDecoder = struct {
 
     // Decoder state
     identification: vorbis.Vorbis.IdentificationHeader,
-    floor_curves: [2][256]f32,
+    floor_curves: [8][2048]f32,
     residue_vectors: [8][4096]f32,
     mdct_output: [8][4096]f32,
     previous_window: [8][4096]f32,
@@ -136,7 +136,9 @@ pub const VorbisFullDecoder = struct {
             _ = current_length;
 
             while (current_entry < self.codebook_entries[index]) {
-                const number = try reader.readBits(std.math.log2_int(u32, self.codebook_entries[index] - current_entry) + 1);
+                const bits: u5 = @intCast(@min(31, std.math.log2_int(u32, self.codebook_entries[index] - current_entry) + 1));
+                const number = try reader.readBits(bits);
+                if (number == 0) break;
                 current_entry += number;
             }
         } else {
@@ -250,14 +252,15 @@ pub const VorbisFullDecoder = struct {
         if (packet_type) return error.NotAudioPacket;
 
         // Get mode number
-        const mode_bits = std.math.log2_int(u8, self.mode_count);
-        const mode = try reader.readBits(@intCast(mode_bits));
+        const mode_bits: u5 = if (self.mode_count > 1) @intCast(std.math.log2_int(u8, self.mode_count)) else 0;
+        const mode = if (mode_bits > 0) try reader.readBits(mode_bits) else 0;
+        if (mode >= self.mode_blockflag.len) return error.InvalidMode;
 
         const blockflag = self.mode_blockflag[mode];
-        const blocksize = if (blockflag)
-            @as(usize, 1) << self.identification.blocksize_1
-        else
-            @as(usize, 1) << self.identification.blocksize_0;
+        const bs_exp = if (blockflag) self.identification.blocksize_1 else self.identification.blocksize_0;
+        if (bs_exp < 6 or bs_exp > 12) return error.InvalidBlocksize;
+        const blocksize = @as(usize, 1) << @as(u6, @intCast(bs_exp));
+        if (self.channels == 0 or self.channels > 8) return error.InvalidChannelCount;
 
         // Decode floor for each channel
         for (0..self.channels) |ch| {
@@ -421,10 +424,11 @@ const BitstreamReader = struct {
         // Vorbis uses LSB-first bit ordering
         const bit = (self.data[self.byte_pos] >> self.bit_pos) & 1;
 
-        self.bit_pos += 1;
-        if (self.bit_pos == 8) {
+        if (self.bit_pos == 7) {
             self.bit_pos = 0;
             self.byte_pos += 1;
+        } else {
+            self.bit_pos += 1;
         }
 
         return bit == 1;
@@ -443,3 +447,28 @@ const BitstreamReader = struct {
         return result;
     }
 };
+
+test "VorbisFullDecoder decodes short-block audio packet cleanly" {
+    var dec = VorbisFullDecoder.init(std.testing.allocator);
+    defer dec.deinit();
+    dec.identification = .{
+        .version = 0,
+        .channels = 2,
+        .sample_rate = 48000,
+        .bitrate_maximum = 0,
+        .bitrate_nominal = 0,
+        .bitrate_minimum = 0,
+        .blocksize_0 = 6, // 64 samples
+        .blocksize_1 = 8, // 256 samples
+        .framing_flag = true,
+    };
+    dec.channels = 2;
+    dec.sample_rate = 48000;
+    dec.mode_count = 1;
+
+    // Packet type 0 (audio), zero floors and 32 residue indices per channel (256 bytes zero buffer)
+    const pkt: [128]u8 = @splat(0);
+    const pcm = try dec.decodePacket(&pkt);
+    defer std.testing.allocator.free(pcm);
+    try std.testing.expectEqual(@as(usize, 64), pcm.len); // (64 / 2) * 2 channels
+}

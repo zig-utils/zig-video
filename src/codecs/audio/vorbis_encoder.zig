@@ -59,6 +59,7 @@ pub const VorbisFullEncoder = struct {
 
     /// Encode audio samples to Vorbis packet
     pub fn encodeAudio(self: *Self, samples: []const f32) ![]u8 {
+        if (self.channels == 0 or self.channels > 8) return error.InvalidChannelCount;
         // Vorbis encoding pipeline:
         // 1. Determine block size (short/long)
         // 2. Apply windowing
@@ -238,33 +239,35 @@ pub const VorbisFullEncoder = struct {
         // - Floor curves
         // - Residue vectors
 
-        const estimated_size = 4096 * self.channels;
+        const estimated_size: usize = 4096 * @as(usize, self.channels);
         const buffer = try self.allocator.alloc(u8, estimated_size);
+        errdefer self.allocator.free(buffer);
         @memset(buffer, 0);
 
         var bit_offset: usize = 0;
 
         // Packet type (1 bit): 0 for audio
-        self.writeBits(buffer, &bit_offset, 0, 1);
+        self.writeBits(buffer, &bit_offset, @as(u32, 0), 1);
 
         // Block size flag (1 bit)
         const is_long = blocksize == self.blocksize_long;
-        self.writeBits(buffer, &bit_offset, @intFromBool(is_long), 1);
+        self.writeBits(buffer, &bit_offset, @as(u32, @intFromBool(is_long)), 1);
 
         // Mode number (simplified - just write 0)
-        self.writeBits(buffer, &bit_offset, 0, 4);
+        self.writeBits(buffer, &bit_offset, @as(u32, 0), 4);
 
         // For each channel:
         for (0..self.channels) |ch| {
             // Floor curve (256 values, 8 bits each)
             for (0..256) |i| {
-                self.writeBits(buffer, &bit_offset, self.floor_values[ch][i], 8);
+                self.writeBits(buffer, &bit_offset, @as(u32, self.floor_values[ch][i]), 8);
             }
 
             // Residue vectors (blocksize/2 values, 16 bits each)
             const half_blocksize = blocksize / 2;
             for (0..half_blocksize) |i| {
-                self.writeBits(buffer, &bit_offset, @bitCast(self.residue_vectors[ch][i]), 16);
+                const raw: u16 = @bitCast(self.residue_vectors[ch][i]);
+                self.writeBits(buffer, &bit_offset, @as(u32, raw), 16);
             }
         }
 
@@ -273,23 +276,21 @@ pub const VorbisFullEncoder = struct {
         return self.allocator.realloc(buffer, byte_size);
     }
 
-    fn writeBits(self: *const Self, buffer: []u8, bit_offset: *usize, value: anytype, num_bits: u6) void {
+    fn writeBits(self: *const Self, buffer: []u8, bit_offset: *usize, value: u32, num_bits: u6) void {
         _ = self;
-        const T = @TypeOf(value);
-        const val: u32 = if (@typeInfo(T) == .Int) @bitCast(@as(i32, value)) else @intCast(value);
-
         // Vorbis uses LSB-first bit packing
         var bits_written: u6 = 0;
         while (bits_written < num_bits) {
             const byte_idx = bit_offset.* / 8;
-            const bit_idx = @as(u3, @intCast(bit_offset.* % 8));
-            const bits_in_byte = 8 - bit_idx;
-            const bits_to_write = @min(bits_in_byte, num_bits - bits_written);
+            if (byte_idx >= buffer.len) break;
+            const bit_idx: u3 = @intCast(bit_offset.* % 8);
+            const bits_in_byte: u6 = @intCast(8 - @as(u4, bit_idx));
+            const bits_to_write: u6 = @min(bits_in_byte, num_bits - bits_written);
 
-            const mask: u32 = (@as(u32, 1) << bits_to_write) - 1;
-            const bits = (val >> @intCast(bits_written)) & mask;
+            const mask: u32 = (@as(u32, 1) << @as(u5, @intCast(bits_to_write))) - 1;
+            const bits: u32 = (value >> @as(u5, @intCast(bits_written))) & mask;
 
-            buffer[byte_idx] |= @intCast(bits << @intCast(bit_idx));
+            buffer[byte_idx] |= @as(u8, @truncate(bits << bit_idx));
 
             bit_offset.* += bits_to_write;
             bits_written += bits_to_write;
@@ -308,3 +309,20 @@ pub const VorbisFullEncoder = struct {
         }
     }
 };
+
+test "VorbisFullEncoder encodes stereo PCM block without overflow" {
+    var enc = VorbisFullEncoder.init(std.testing.allocator, 48000, 2, 0.5);
+    defer enc.deinit();
+
+    var samples: [512]f32 = undefined;
+    for (0..256) |i| {
+        const s = 0.4 * @sin(2.0 * std.math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 48000.0);
+        samples[i * 2] = s;
+        samples[i * 2 + 1] = s;
+    }
+
+    const packet = try enc.encodeAudio(&samples);
+    defer std.testing.allocator.free(packet);
+    try std.testing.expect(packet.len > 64);
+    try std.testing.expectEqual(@as(u8, 0), packet[0] & 1); // audio packet type bit = 0
+}
