@@ -63,7 +63,8 @@ pub const WaveformGenerator = struct {
         }
 
         // Downsample audio to fit width
-        const samples_per_pixel = @divFloor(samples.len, channel_count * self.width);
+        if (channel_count == 0 or self.width == 0) return pixels;
+        const samples_per_pixel = @divFloor(samples.len, @as(usize, channel_count) * self.width);
         if (samples_per_pixel == 0) return pixels;
 
         var x: u32 = 0;
@@ -141,15 +142,38 @@ pub const WaveformGenerator = struct {
             pixels[i + 3] = @truncate(self.colors.background);
         }
 
-        // Draw center lines at 1/4 and 3/4 height
+        // Draw left waveform in top half (quarter_y) and right in bottom half (three_quarter_y)
         const quarter_y = self.height / 4;
         const three_quarter_y = (self.height * 3) / 4;
-
-        // Implementation similar to generateFromSamples but split for stereo
-        _ = left;
-        _ = right;
-        _ = quarter_y;
-        _ = three_quarter_y;
+        const half_amp = self.height / 4;
+        if (self.width > 0 and half_amp > 0) {
+            const drawChannel = struct {
+                fn run(gen: *const WaveformGenerator, buf: []u8, ch: []const f32, cy: u32, max_h: u32) void {
+                    const spp = @divFloor(ch.len, gen.width);
+                    if (spp == 0) return;
+                    for (0..gen.width) |x| {
+                        var sum: f32 = 0.0;
+                        const start = x * spp;
+                        const end = @min(start + spp, ch.len);
+                        for (ch[start..end]) |s| sum += s * s;
+                        const rms = @min(@sqrt(sum / @as(f32, @floatFromInt(end - start))), 1.0);
+                        const bh: u32 = @intFromFloat(rms * @as(f32, @floatFromInt(max_h)));
+                        const y0 = cy -| bh;
+                        const y1 = @min(cy + bh, gen.height - 1);
+                        var y = y0;
+                        while (y <= y1) : (y += 1) {
+                            const idx = (y * gen.width + @as(u32, @intCast(x))) * 4;
+                            buf[idx] = @truncate(gen.colors.foreground >> 24);
+                            buf[idx + 1] = @truncate(gen.colors.foreground >> 16);
+                            buf[idx + 2] = @truncate(gen.colors.foreground >> 8);
+                            buf[idx + 3] = @truncate(gen.colors.foreground);
+                        }
+                    }
+                }
+            };
+            drawChannel.run(self, pixels, left, quarter_y, half_amp);
+            drawChannel.run(self, pixels, right, three_quarter_y, half_amp);
+        }
 
         return pixels;
     }
@@ -192,12 +216,14 @@ pub const SpectrogramGenerator = struct {
 
         const fft_mod = @import("fft.zig");
 
-        // Perform STFT
-        var stft = fft_mod.STFT.init(self.allocator, 2048, 512, .hann);
+        // Perform STFT using configured fft_size
+        const hop = @max(1, self.fft_size / 4);
+        var stft = fft_mod.STFT.init(self.allocator, self.fft_size, hop, .hann);
         const frames = try stft.compute(samples);
         defer stft.deinit(frames);
+        if (frames.len == 0) return pixels;
 
-        // Render spectrogram
+        // Render spectrogram RGBA pixels
         const freq_bins = frames[0].len / 2; // Use only positive frequencies
 
         for (frames, 0..) |frame, time_idx| {
@@ -211,7 +237,11 @@ pub const SpectrogramGenerator = struct {
                 const normalized_mag = @min(magnitude / 1000.0, 1.0); // Normalize
 
                 const color = self.magnitudeToColor(normalized_mag);
-                pixels[y * self.width + time_idx] = color;
+                const px_idx = (y * self.width + time_idx) * 4;
+                pixels[px_idx] = @truncate(color >> 24);
+                pixels[px_idx + 1] = @truncate(color >> 16);
+                pixels[px_idx + 2] = @truncate(color >> 8);
+                pixels[px_idx + 3] = @truncate(color);
             }
         }
 
@@ -299,23 +329,25 @@ pub const SpectrumAnalyzer = struct {
     pub fn analyze(self: *SpectrumAnalyzer, samples: []const f32) ![]f32 {
         if (samples.len != self.fft_size) return error.InvalidSampleCount;
 
-        // Apply window and copy to FFT buffer
+        const fft_mod = @import("fft.zig");
+        const windowed = try self.allocator.alloc(f32, self.fft_size);
+        defer self.allocator.free(windowed);
+
         for (samples, 0..) |sample, i| {
-            self.fft_buffer[i] = std.math.Complex(f32){
-                .re = sample * self.window[i],
-                .im = 0,
-            };
+            windowed[i] = sample * self.window[i];
         }
 
-        // Perform FFT (simplified - would need actual FFT implementation)
-        // self.fft(self.fft_buffer);
+        const spectrum = try fft_mod.fft(self.allocator, windowed);
+        defer self.allocator.free(spectrum);
+
+        for (spectrum, 0..) |c, i| {
+            self.fft_buffer[i] = std.math.Complex(f32){ .re = c.real, .im = c.imag };
+        }
 
         // Calculate magnitude spectrum
         const magnitudes = try self.allocator.alloc(f32, self.fft_size / 2);
         for (magnitudes, 0..) |*mag, i| {
-            const re = self.fft_buffer[i].re;
-            const im = self.fft_buffer[i].im;
-            mag.* = @sqrt(re * re + im * im);
+            mag.* = spectrum[i].magnitude();
         }
 
         return magnitudes;
@@ -367,7 +399,7 @@ pub const AudioMeter = struct {
             var sum_product: f32 = 0.0;
 
             var i: usize = 0;
-            while (i < samples.len) : (i += 2) {
+            while (i + 1 < samples.len) : (i += 2) {
                 const left = samples[i];
                 const right = samples[i + 1];
                 sum_left += left * left;
@@ -396,3 +428,38 @@ pub const AudioMeter = struct {
         return self.phase_correlation;
     }
 };
+
+test "WaveformGenerator, SpectrogramGenerator, SpectrumAnalyzer, and AudioMeter" {
+    const allocator = std.testing.allocator;
+    var samples: [128]f32 = undefined;
+    for (0..128) |i| {
+        samples[i] = 0.5 * @sin(2.0 * std.math.pi * 8.0 * @as(f32, @floatFromInt(i)) / 64.0);
+    }
+
+    var wf = WaveformGenerator.init(allocator, 16, 16);
+    const wf_px = try wf.generateFromSamples(&samples, 1);
+    defer allocator.free(wf_px);
+    try std.testing.expectEqual(@as(usize, 16 * 16 * 4), wf_px.len);
+
+    const st_px = try wf.generateStereo(samples[0..64], samples[64..128]);
+    defer allocator.free(st_px);
+    try std.testing.expectEqual(@as(usize, 16 * 16 * 4), st_px.len);
+
+    var sg = SpectrogramGenerator.init(allocator, 8, 32, 64);
+    const sg_px = try sg.generateFromSamples(&samples, 48000);
+    defer allocator.free(sg_px);
+    try std.testing.expectEqual(@as(usize, 8 * 32 * 4), sg_px.len);
+
+    var sa = try SpectrumAnalyzer.init(allocator, 64);
+    defer sa.deinit();
+    const mags = try sa.analyze(samples[0..64]);
+    defer allocator.free(mags);
+    // Peak should be at bin 8
+    try std.testing.expect(mags[8] > mags[0] * 5.0);
+
+    var meter = AudioMeter.init();
+    const stereo = [_]f32{ 0.5, 0.5, -0.5, -0.5 };
+    meter.update(&stereo, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), meter.getPhaseCorrelation(), 0.001);
+    try std.testing.expect(meter.getPeakLevelDb() < 0.0);
+}

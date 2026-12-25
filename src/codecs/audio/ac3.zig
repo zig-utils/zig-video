@@ -143,36 +143,29 @@ pub const Ac3Parser = struct {
         // acmod (audio coding mode)
         frame.acmod = @fromBackingInt(@intCast(@as(u3, @truncate(data[6] >> 5))));
 
-        // Additional flags depend on acmod
-        var bit_offset: u8 = 5; // Starting bit position in data[6]
+        // Additional flags depend on acmod (ATSC A/52 Table 5.18, starting at bit 0 of data[6])
+        var bits_consumed: usize = 3; // 3 bits of acmod already read
 
         // Center channel exists in modes 3, 5, 7
-        if (@backingInt(frame.acmod) & 0x01 != 0 and @backingInt(frame.acmod) != 1) {
-            // cmixlev (2 bits) - center mix level
-            bit_offset -= 2;
+        if ((@backingInt(frame.acmod) & 0x01) != 0 and @backingInt(frame.acmod) != 1) {
+            bits_consumed += 2; // cmixlev
         }
 
         // Surround channels exist in modes 4, 5, 6, 7
-        if (@backingInt(frame.acmod) & 0x04 != 0) {
-            // surmixlev (2 bits) - surround mix level
-            bit_offset -= 2;
+        if ((@backingInt(frame.acmod) & 0x04) != 0) {
+            bits_consumed += 2; // surmixlev
         }
 
         // Dolby Surround mode if mode == 2 (stereo)
         if (frame.acmod == .stereo) {
-            // dsurmod (2 bits)
-            bit_offset -= 2;
+            bits_consumed += 2; // dsurmod
         }
 
         // LFE on flag
-        if (data.len > 6) {
-            const byte_offset = 6 + (5 - bit_offset) / 8;
-            const bit_pos = (5 - bit_offset) % 8;
-            if (byte_offset < data.len) {
-                frame.lfeon = (data[byte_offset] & (@as(u8, 1) << @as(u3, @intCast(7 - bit_pos)))) != 0;
-            } else {
-                frame.lfeon = false;
-            }
+        const byte_offset = 6 + bits_consumed / 8;
+        const bit_in_byte: u3 = @intCast(7 - (bits_consumed % 8));
+        if (byte_offset < data.len) {
+            frame.lfeon = ((data[byte_offset] >> bit_in_byte) & 1) != 0;
         } else {
             frame.lfeon = false;
         }
@@ -225,7 +218,7 @@ pub const Ac3Parser = struct {
     }
 
     pub fn getFrameSize(data: []const u8) !u16 {
-        if (data.len < 5) return error.InsufficientData;
+        if (data.len < 6) return error.InsufficientData;
 
         const sync_word = (@as(u16, data[0]) << 8) | data[1];
         if (sync_word != 0x0B77) return error.InvalidSyncWord;
@@ -382,4 +375,31 @@ pub const Ac3Decoder = struct {
 /// Check if data is AC-3 or E-AC-3
 pub fn isAc3OrEac3(data: []const u8) bool {
     return Ac3Parser.isAc3(data) or Ac3Parser.isEac3(data);
+}
+
+test "AC-3 and E-AC-3 syncframe header parsing and channel layout" {
+    // AC-3: 48kHz (fscod=0), frmsizecod=28 (384 kbps, 1536 bytes), bsid=8, bsmod=0, acmod=7 (3/2), cmix=0, surmix=0, lfeon=1 -> byte 6 = 0b1110_0001 = 0xE1
+    const ac3_hdr = [_]u8{ 0x0B, 0x77, 0x12, 0x34, 0x1C, 0x40, 0xE1 };
+    try std.testing.expect(isAc3OrEac3(&ac3_hdr));
+    try std.testing.expect(Ac3Parser.isAc3(&ac3_hdr));
+    try std.testing.expectEqual(@as(u16, 1536), try Ac3Parser.getFrameSize(&ac3_hdr));
+
+    const frame = try Ac3Parser.parseSyncFrame(&ac3_hdr);
+    try std.testing.expectEqual(@as(u32, 48000), Ac3Parser.getSampleRate(frame));
+    try std.testing.expectEqual(Ac3.AudioCodingMode.surround_3_2, frame.acmod);
+    try std.testing.expect(frame.lfeon);
+    try std.testing.expectEqual(@as(u8, 6), Ac3Parser.getChannelCount(frame.acmod, frame.lfeon));
+
+    var dec = Ac3Decoder.init(std.testing.allocator);
+    defer dec.deinit();
+    try dec.detectFormat(&ac3_hdr);
+    try std.testing.expectEqual(Ac3.CodecType.ac3, dec.codec_type);
+    try std.testing.expectEqual(@as(u8, 6), dec.channels);
+
+    // E-AC-3: bsid=16 (0x80 in byte 5), fscod=0 (48kHz), acmod=2 (stereo), lfeon=0 -> byte 4 = 0x04
+    const eac3_hdr = [_]u8{ 0x0B, 0x77, 0x00, 0x7F, 0x04, 0x80 };
+    try std.testing.expect(Ac3Parser.isEac3(&eac3_hdr));
+    try std.testing.expectEqual(@as(u16, 256), try Ac3Parser.getFrameSize(&eac3_hdr));
+    const ef = try Ac3Parser.parseEac3Frame(&eac3_hdr);
+    try std.testing.expectEqual(@as(u32, 48000), Ac3Parser.getEac3SampleRate(ef));
 }

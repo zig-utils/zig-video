@@ -32,7 +32,7 @@ pub const Complex = struct {
     }
 
     pub fn phase(self: Complex) f32 {
-        return std.math.atan2(f32, self.imag, self.real);
+        return std.math.atan2(self.imag, self.real);
     }
 };
 
@@ -218,12 +218,16 @@ pub const STFT = struct {
     }
 
     pub fn compute(self: *STFT, signal: []const f32) ![][]Complex {
+        if (self.window_size == 0 or self.hop_size == 0 or signal.len < self.window_size) {
+            return error.InsufficientData;
+        }
         // Calculate number of frames
         const num_frames = (signal.len - self.window_size) / self.hop_size + 1;
 
         var frames = try self.allocator.alloc([]Complex, num_frames);
+        var built: usize = 0;
         errdefer {
-            for (frames) |frame| self.allocator.free(frame);
+            for (frames[0..built]) |frame| self.allocator.free(frame);
             self.allocator.free(frames);
         }
 
@@ -241,6 +245,7 @@ pub const STFT = struct {
 
             // Compute FFT
             frames[frame_idx] = try fft(self.allocator, window_buffer);
+            built += 1;
         }
 
         return frames;
@@ -277,8 +282,9 @@ pub fn melToHz(mel: f32) f32 {
 /// Generate mel filterbank
 pub fn melFilterbank(allocator: std.mem.Allocator, num_filters: usize, fft_size: usize, sample_rate: u32, low_freq: f32, high_freq: f32) ![][]f32 {
     var filterbank = try allocator.alloc([]f32, num_filters);
+    var built: usize = 0;
     errdefer {
-        for (filterbank) |filter| allocator.free(filter);
+        for (filterbank[0..built]) |filter| allocator.free(filter);
         allocator.free(filterbank);
     }
 
@@ -314,6 +320,7 @@ pub fn melFilterbank(allocator: std.mem.Allocator, num_filters: usize, fft_size:
     // Create triangular filters
     for (0..num_filters) |i| {
         filterbank[i] = try allocator.alloc(f32, fft_size / 2 + 1);
+        built += 1;
         @memset(filterbank[i], 0.0);
 
         const left = bin_points[i];
@@ -321,21 +328,59 @@ pub fn melFilterbank(allocator: std.mem.Allocator, num_filters: usize, fft_size:
         const right = bin_points[i + 2];
 
         // Rising slope
-        for (left..center + 1) |bin| {
-            if (bin < filterbank[i].len) {
-                const val = @as(f32, @floatFromInt(bin - left)) / @as(f32, @floatFromInt(center - left));
-                filterbank[i][bin] = val;
+        if (center > left) {
+            for (left..center + 1) |bin| {
+                if (bin < filterbank[i].len) {
+                    const val = @as(f32, @floatFromInt(bin - left)) / @as(f32, @floatFromInt(center - left));
+                    filterbank[i][bin] = val;
+                }
             }
         }
 
         // Falling slope
-        for (center..right + 1) |bin| {
-            if (bin < filterbank[i].len) {
-                const val = @as(f32, @floatFromInt(right - bin)) / @as(f32, @floatFromInt(right - center));
-                filterbank[i][bin] = val;
+        if (right > center) {
+            for (center..right + 1) |bin| {
+                if (bin < filterbank[i].len) {
+                    const val = @as(f32, @floatFromInt(right - bin)) / @as(f32, @floatFromInt(right - center));
+                    filterbank[i][bin] = val;
+                }
             }
         }
     }
 
     return filterbank;
+}
+
+test "FFT/IFFT round-trip, pure sine peak detection, STFT, and Mel filterbank" {
+    const allocator = std.testing.allocator;
+    const n: usize = 64;
+    var signal: [n]f32 = undefined;
+    // Pure sine wave at bin 8
+    for (0..n) |i| {
+        signal[i] = @sin(2.0 * std.math.pi * 8.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n)));
+    }
+
+    const spectrum = try fft(allocator, &signal);
+    defer allocator.free(spectrum);
+    try std.testing.expectApproxEqAbs(@as(f32, 32.0), spectrum[8].magnitude(), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), spectrum[0].magnitude(), 0.01);
+    _ = spectrum[8].phase();
+
+    const reconstructed = try ifft(allocator, spectrum);
+    defer allocator.free(reconstructed);
+    for (0..n) |i| {
+        try std.testing.expectApproxEqAbs(signal[i], reconstructed[i].real, 0.001);
+    }
+
+    var stft = STFT.init(allocator, 32, 16, .hann);
+    const frames = try stft.compute(&signal);
+    defer stft.deinit(frames);
+    try std.testing.expectEqual(@as(usize, 3), frames.len);
+
+    const mel = try melFilterbank(allocator, 8, 64, 16000, 100.0, 8000.0);
+    defer {
+        for (mel) |f| allocator.free(f);
+        allocator.free(mel);
+    }
+    try std.testing.expectEqual(@as(usize, 8), mel.len);
 }

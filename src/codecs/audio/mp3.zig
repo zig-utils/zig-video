@@ -147,12 +147,15 @@ pub const Mp3Parser = struct {
         var header: Mp3.XingHeader = undefined;
 
         // Look for "Xing" or "Info" marker
-        const offset = if (std.mem.indexOf(u8, data[0..200], "Xing")) |pos|
+        const search_end = @min(data.len, 200);
+        const offset = if (std.mem.indexOf(u8, data[0..search_end], "Xing")) |pos|
             pos
-        else if (std.mem.indexOf(u8, data[0..200], "Info")) |pos|
+        else if (std.mem.indexOf(u8, data[0..search_end], "Info")) |pos|
             pos
         else
             return error.NoXingHeader;
+
+        if (offset + 8 > data.len) return error.InsufficientData;
 
         // Flags
         const flags = (@as(u32, data[offset + 4]) << 24) | (@as(u32, data[offset + 5]) << 16) | (@as(u32, data[offset + 6]) << 8) | data[offset + 7];
@@ -218,6 +221,7 @@ pub const Mp3Parser = struct {
                 const header = try parseFrameHeader(data);
                 const samples_per_frame: u64 = if (header.version == .mpeg_1) 1152 else 576;
                 const sample_rate = header.getSampleRate();
+                if (sample_rate == 0) return 0;
                 const total_samples = samples_per_frame * xing.frames;
                 return (total_samples * 1_000_000) / sample_rate;
             }
@@ -245,6 +249,7 @@ pub const Mp3Parser = struct {
         if (first_header) |header| {
             const samples_per_frame: u64 = if (header.version == .mpeg_1) 1152 else 576;
             const sample_rate = header.getSampleRate();
+            if (sample_rate == 0) return 0;
             const total_samples = samples_per_frame * frame_count;
             return (total_samples * 1_000_000) / sample_rate;
         }
@@ -259,7 +264,11 @@ pub fn isMp3(data: []const u8) bool {
 
     // Check for sync word
     if (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0) {
-        return Mp3Parser.parseFrameHeader(data) != error.InvalidSync;
+        if (Mp3Parser.parseFrameHeader(data)) |hdr| {
+            return hdr.version != .reserved and hdr.layer != .reserved;
+        } else |_| {
+            return false;
+        }
     }
 
     // Check for ID3v2 tag
@@ -288,7 +297,7 @@ pub const Mp3Reader = struct {
         // Skip ID3v2 tag if present
         if (data.len >= 10 and std.mem.eql(u8, data[0..3], "ID3")) {
             const tag_size = (@as(u32, data[6] & 0x7F) << 21) | (@as(u32, data[7] & 0x7F) << 14) | (@as(u32, data[8] & 0x7F) << 7) | (data[9] & 0x7F);
-            reader.audio_offset = 10 + tag_size;
+            reader.audio_offset = @min(data.len, 10 + @as(usize, tag_size));
         }
 
         // Find first frame
@@ -325,3 +334,32 @@ pub const Mp3Reader = struct {
         return Mp3Parser.calculateDuration(self.data[self.audio_offset..]);
     }
 };
+
+test "MP3 frame header, ID3 skip, Xing VBR duration, and isMp3" {
+    // MPEG-1 Layer III, 128 kbps (idx 9), 44100 Hz (idx 0), stereo (mode 0), no padding -> 417 bytes/frame
+    const frame_hdr = [_]u8{ 0xFF, 0xFB, 0x90, 0x00 };
+    try std.testing.expect(isMp3(&frame_hdr));
+    const h = try Mp3Parser.parseFrameHeader(&frame_hdr);
+    try std.testing.expectEqual(Mp3.Version.mpeg_1, h.version);
+    try std.testing.expectEqual(Mp3.Layer.layer_3, h.layer);
+    try std.testing.expectEqual(@as(u32, 44100), h.getSampleRate());
+    try std.testing.expectEqual(@as(u32, 128), h.getBitrate());
+    try std.testing.expectEqual(@as(u32, 417), h.getFrameSize());
+    try std.testing.expectEqual(@as(u8, 2), h.getChannelCount());
+
+    // Build ID3v2 (10-byte empty header) + 128-byte frame containing Xing header (100 frames)
+    var buf: [10 + 140]u8 = @splat(0);
+    @memcpy(buf[0..3], "ID3");
+    buf[3] = 3; // ID3v2.3, size=0
+    @memcpy(buf[10..14], &frame_hdr);
+    @memcpy(buf[10 + 36 .. 10 + 40], "Xing");
+    buf[10 + 43] = 0x01; // frames flag
+    std.mem.writeInt(u32, buf[10 + 44 .. 10 + 48], 100, .big);
+
+    const reader = try Mp3Reader.init(std.testing.allocator, &buf);
+    try std.testing.expectEqual(@as(u32, 44100), reader.getSampleRate());
+    try std.testing.expectEqual(@as(u32, 128), reader.getBitrate());
+    const dur_us = try reader.getDuration();
+    // 100 frames * 1152 samples / 44100 Hz = ~2,612,244 us
+    try std.testing.expectEqual(@as(u64, 2_612_244), dur_us);
+}
