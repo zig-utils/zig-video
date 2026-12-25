@@ -201,30 +201,31 @@ pub const DtsParser = struct {
         // Frame size (14 bits)
         header.frame_size = @truncate(((@as(u16, data[5]) & 0x03) << 12) | (@as(u16, data[6]) << 4) | (data[7] >> 4));
 
-        // Audio mode (6 bits)
-        header.audio_mode = @fromBackingInt(@intCast(@as(u4, @truncate((data[7] & 0x0F)))));
+        // Audio mode (6 bits: data[7][3:0] << 2 | data[8][7:6] per ETSI TS 102 114 Table 5-2)
+        const amode_6bit: u6 = (@as(u6, @truncate(data[7] & 0x0F)) << 2) | @as(u6, @truncate(data[8] >> 6));
+        header.audio_mode = @fromBackingInt(@intCast(@as(u4, @truncate(@min(amode_6bit, 15)))));
 
-        // Sample rate (4 bits)
-        header.sample_rate = @fromBackingInt(@intCast(@as(u4, @truncate(data[8] >> 4))));
+        // Sample rate (4 bits: data[8][5:2])
+        header.sample_rate = @fromBackingInt(@intCast(@as(u4, @truncate((data[8] >> 2) & 0x0F))));
 
-        // Bitrate (5 bits)
-        header.bitrate = @fromBackingInt(@intCast(@as(u5, @truncate(((data[8] & 0x0F) << 1) | (data[9] >> 7)))));
+        // Bitrate (5 bits: data[8][1:0] << 3 | data[9][7:5])
+        header.bitrate = @fromBackingInt(@intCast(@as(u5, @truncate(((@as(u8, data[8] & 0x03)) << 3) | (data[9] >> 5)))));
 
         // Flags
-        header.downmix = (data[9] & 0x40) != 0;
-        header.dynamic_range = (data[9] & 0x20) != 0;
-        header.timestamp = (data[9] & 0x10) != 0;
-        header.auxiliary_data = (data[9] & 0x08) != 0;
-        header.hdcd = (data[9] & 0x04) != 0;
-        header.ext_audio_id = @truncate((data[9] & 0x03) << 1);
+        header.downmix = (data[9] & 0x10) != 0;
+        header.dynamic_range = (data[9] & 0x08) != 0;
+        header.timestamp = (data[9] & 0x04) != 0;
+        header.auxiliary_data = (data[9] & 0x02) != 0;
+        header.hdcd = (data[9] & 0x01) != 0;
 
         if (data.len > 10) {
-            header.ext_audio_id |= @truncate(data[10] >> 7);
-            header.ext_audio = (data[10] & 0x40) != 0;
-            header.aspf = (data[10] & 0x20) != 0;
-            header.lfe = @truncate((data[10] >> 3) & 0x03);
-            header.predictor_history = (data[10] & 0x04) != 0;
+            header.ext_audio_id = @truncate(data[10] >> 5);
+            header.ext_audio = (data[10] & 0x10) != 0;
+            header.aspf = (data[10] & 0x08) != 0;
+            header.lfe = @truncate((data[10] >> 1) & 0x03);
+            header.predictor_history = (data[10] & 0x01) != 0;
         } else {
+            header.ext_audio_id = 0;
             header.ext_audio = false;
             header.aspf = false;
             header.lfe = 0;
@@ -379,4 +380,33 @@ pub const DtsDecoder = struct {
 /// Check if data is DTS stream
 pub fn isDts(data: []const u8) bool {
     return DtsParser.isDts(data);
+}
+
+test "DTS core frame header parsing per ETSI TS 102 114" {
+    // SYNC=0x7FFE8001, FTYPE=1, SHORT=31, CPF=0, NBLKS=15 (512 samples), FSIZE=1007 (1008 bytes),
+    // AMODE=9 (3/2 = 0b001001), SFREQ=13 (48kHz = 0b1101), RATE=24 (1536 kbps = 0b11000), LFE=1
+    // byte 4: 1_11111_0_0 = 0xFC (NBLKS MSB=0)
+    // byte 5: 001111_00 = 0x3C (NBLKS[5:0]=15, FSIZE[13:12]=0)
+    // byte 6: 00111110 = 0x3E (FSIZE[11:4]=0x3E -> 0x3EF = 1007)
+    // byte 7: 1111_0010 = 0xF2 (FSIZE[3:0]=0xF, AMODE[5:2]=0b0010)
+    // byte 8: 01_1101_11 = 0x77 (AMODE[1:0]=0b01, SFREQ=0b1101, RATE[4:3]=0b11)
+    // byte 9: 000_00000 = 0x00 (RATE[2:0]=0b000)
+    // byte 10: 000_0_0_01_0 = 0x02 (LFE=1)
+    const dts_hdr = [_]u8{ 0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3E, 0xF2, 0x77, 0x00, 0x02 };
+    try std.testing.expect(isDts(&dts_hdr));
+
+    const h = try DtsParser.parseCoreFrameHeader(&dts_hdr);
+    try std.testing.expectEqual(@as(u16, 1008), DtsParser.getFrameSize(h));
+    try std.testing.expectEqual(@as(u16, 512), DtsParser.getSampleCount(h));
+    try std.testing.expectEqual(Dts.AudioMode.surround_3_2, h.audio_mode);
+    try std.testing.expectEqual(@as(u32, 48000), DtsParser.getSampleRate(h));
+    try std.testing.expectEqual(@as(u16, 1536), DtsParser.getBitrate(h));
+    try std.testing.expectEqual(@as(u8, 6), DtsParser.getChannelCount(h));
+
+    var dec = DtsDecoder.init(std.testing.allocator);
+    defer dec.deinit();
+    try dec.detectFormat(&dts_hdr);
+    try std.testing.expectEqual(@as(u32, 48000), dec.sample_rate);
+    try std.testing.expectEqual(@as(u8, 6), dec.channels);
+    try std.testing.expectEqual(@as(u16, 1536), dec.bitrate);
 }

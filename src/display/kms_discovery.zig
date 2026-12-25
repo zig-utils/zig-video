@@ -197,3 +197,68 @@ pub const Result = struct {
         if (!resources.same(&after) or !std.mem.eql(u32, plane_ids.ids[0..plane_ids.count], planes_after.ids[0..planes_after.count])) return error.TopologyChanged;
     }
 };
+
+test "KMS discovery scans mock driver topology and rolls back on race" {
+    const MockDriver = struct {
+        pub const Fd = u32;
+        last_errno: i32 = 0,
+        mutate_on_recheck: bool = false,
+        res_calls: u32 = 0,
+
+        pub fn open(_: *@This(), path: [:0]const u8) !Fd {
+            if (!std.mem.eql(u8, path, "/dev/dri/card0")) return error.FileNotFound;
+            return 1;
+        }
+        pub fn close(_: *@This(), _: Fd) void {}
+        pub fn capabilities(_: *@This(), _: Fd) Capabilities {
+            return .{ .atomic = true, .universal = true };
+        }
+        pub fn resources(self: *@This(), _: Fd, out: *Resources) !void {
+            self.res_calls += 1;
+            out.crtcs[0] = 10;
+            out.crtc_count = 1;
+            out.encoders[0] = 20;
+            out.encoder_count = 1;
+            out.connectors[0] = if (self.mutate_on_recheck and self.res_calls > 1) 31 else 30;
+            out.connector_count = 1;
+        }
+        pub fn encoder(_: *@This(), _: Fd, id: u32, out: *Encoder) !void {
+            out.* = .{ .id = id, .crtc = 10, .possible = 1 };
+        }
+        pub fn crtc(_: *@This(), _: Fd, id: u32, out: *Crtc) !void {
+            out.* = .{ .id = id, .active = true, .mode = .{ .width = 1920, .height = 1080, .preferred = true } };
+        }
+        pub fn planes(_: *@This(), _: Fd, out: *PlaneIds) !void {
+            out.ids[0] = 40;
+            out.count = 1;
+        }
+        pub fn plane(_: *@This(), _: Fd, id: u32, out: *Plane) !void {
+            out.* = .{ .id = id, .possible = 1, .formats = .{} };
+        }
+        pub fn connector(_: *@This(), _: Fd, id: u32, out: *Connector) !void {
+            out.id = id;
+            out.kind = 11; // HDMI-A
+            out.number = 1;
+            out.status = 1; // connected
+            out.encoder = 20;
+            out.encoders[0] = 20;
+            out.encoder_count = 1;
+            out.modes[0] = .{ .width = 1920, .height = 1080, .preferred = true };
+            out.mode_count = 1;
+        }
+    };
+
+    var driver: MockDriver = .{};
+    var result: Result = .{};
+    try result.scan(MockDriver, &driver, "/dev/dri/card0");
+    try std.testing.expectEqual(@as(usize, 1), result.display_count);
+    try std.testing.expectEqual(@as(usize, 0), result.issue_count);
+    try std.testing.expectEqual(@as(u32, 1920), result.displays[0].active.width);
+
+    // Race on recheck must roll back display_count and record a .race issue
+    var racing: MockDriver = .{ .mutate_on_recheck = true };
+    try result.scan(MockDriver, &racing, "/dev/dri/card0");
+    try std.testing.expectEqual(@as(usize, 0), result.display_count);
+    try std.testing.expectEqual(@as(usize, 1), result.issue_count);
+    try std.testing.expectEqual(Reason.race, result.issues[0].reason);
+}

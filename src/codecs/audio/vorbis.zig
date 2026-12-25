@@ -114,10 +114,11 @@ pub const VorbisParser = struct {
         const vendor = data[offset .. offset + vendor_length];
         offset += vendor_length;
 
-        // Number of comments
+        // Number of comments (bounds-checked against remaining bytes)
         if (offset + 4 > data.len) return error.InsufficientData;
         const comment_count = std.mem.readInt(u32, data[offset..][0..4], .little);
         offset += 4;
+        if (comment_count > (data.len - offset) / 4) return error.InsufficientData;
 
         // Parse comments
         const comments = try self.allocator.alloc(Vorbis.Comment, comment_count);
@@ -202,6 +203,7 @@ pub const VorbisDecoder = struct {
             },
             3 => {
                 // Comment header
+                if (self.comments) |old| self.allocator.free(old.comments);
                 self.comments = try parser.parseCommentHeader(packet);
             },
             5 => {
@@ -359,3 +361,29 @@ pub const VorbisEncoder = struct {
         return try full_encoder.encodeAudio(samples);
     }
 };
+
+test "Vorbis identification and comment header encode/parse round-trip" {
+    const allocator = std.testing.allocator;
+    var enc = VorbisEncoder.init(allocator, 48000, 2, 0.5);
+
+    const id_pkt = try enc.generateIdentificationHeader();
+    defer allocator.free(id_pkt);
+    try std.testing.expect(VorbisParser.isVorbisPacket(id_pkt));
+    try std.testing.expectEqual(Vorbis.PacketType.identification, VorbisParser.getPacketType(id_pkt).?);
+
+    const tags = [_]Vorbis.Comment{
+        .{ .tag = "TITLE", .value = "Test Track" },
+        .{ .tag = "ARTIST", .value = "zig-video" },
+    };
+    const cmt_pkt = try enc.generateCommentHeader("zig-video", &tags);
+    defer allocator.free(cmt_pkt);
+
+    var dec = VorbisDecoder.init(allocator);
+    defer dec.deinit();
+    try dec.submitPacket(id_pkt);
+    try dec.submitPacket(cmt_pkt);
+    try std.testing.expectEqual(@as(u32, 48000), dec.getSampleRate().?);
+    try std.testing.expectEqual(@as(u8, 2), dec.getChannelCount().?);
+    try std.testing.expectEqualStrings("Test Track", dec.getComment("title").?);
+    try std.testing.expectEqualStrings("zig-video", dec.getComment("ARTIST").?);
+}
