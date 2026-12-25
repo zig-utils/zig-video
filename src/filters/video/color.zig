@@ -111,7 +111,7 @@ pub const ColorFilter = struct {
     /// Apply color adjustment to a video frame
     pub fn apply(self: *const Self, input: *const VideoFrame) !VideoFrame {
         if (self.adjustment.isIdentity()) {
-            return try input.clone(self.allocator);
+            return try input.clone();
         }
 
         var output = try VideoFrame.init(
@@ -131,18 +131,17 @@ pub const ColorFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
 
     fn applyRgb(self: *const Self, input: *const VideoFrame, output: *VideoFrame, bytes_per_pixel: usize) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
+        if (input.getPlane(0) == null or output.getPlane(0) == null) return;
 
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
-        const src_stride = input.linesize[0];
-        const dst_stride = output.linesize[0];
+        const src = input.getPlane(0).?;
+        const dst = output.getPlane(0).?;
+        const src_stride = @as(usize, input.strides[0]);
+        const dst_stride = @as(usize, output.strides[0]);
         const adj = &self.adjustment;
 
         for (0..input.height) |y| {
@@ -195,8 +194,8 @@ pub const ColorFilter = struct {
         const adj = &self.adjustment;
 
         // Apply brightness and contrast to Y plane
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
                 for (0..src.len) |i| {
                     if (i >= dst.len) break;
 
@@ -215,8 +214,8 @@ pub const ColorFilter = struct {
 
         // Apply saturation to UV planes
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
                     for (0..src.len) |i| {
                         if (i >= dst.len) break;
 
@@ -235,10 +234,10 @@ pub const ColorFilter = struct {
     }
 
     fn applyGrayscale(self: *const Self, input: *const VideoFrame, output: *VideoFrame) !void {
-        if (input.data[0] == null or output.data[0] == null) return;
+        if (input.getPlane(0) == null or output.getPlane(0) == null) return;
 
-        const src = input.data[0].?;
-        const dst = output.data[0].?;
+        const src = input.getPlane(0).?;
+        const dst = output.getPlane(0).?;
         const adj = &self.adjustment;
 
         for (0..src.len) |i| {
@@ -278,9 +277,9 @@ pub const InvertFilter = struct {
         errdefer output.deinit();
 
         // Invert Y/RGB plane
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
-                const bytes_per_pixel = switch (input.format) {
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
+                const bytes_per_pixel: usize = switch (input.format) {
                     .rgba32, .bgra32, .argb32, .abgr32 => 4,
                     .rgb24, .bgr24 => 3,
                     else => 1,
@@ -301,8 +300,8 @@ pub const InvertFilter = struct {
 
         // Copy UV planes unchanged (invert only luminance)
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src| {
-                if (output.data[plane_idx]) |dst| {
+            if (input.getPlane(@intCast(plane_idx))) |src| {
+                if (output.getPlane(@intCast(plane_idx))) |dst| {
                     const len = @min(src.len, dst.len);
                     @memcpy(dst[0..len], src[0..len]);
                 }
@@ -310,7 +309,6 @@ pub const InvertFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -350,8 +348,8 @@ pub const GrayscaleFilter = struct {
         );
         errdefer output.deinit();
 
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
                 const bytes_per_pixel: usize = switch (input.format) {
                     .rgba32, .bgra32, .argb32, .abgr32 => 4,
                     else => 3,
@@ -382,7 +380,6 @@ pub const GrayscaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -397,8 +394,8 @@ pub const GrayscaleFilter = struct {
         errdefer output.deinit();
 
         // Copy Y plane
-        if (input.data[0]) |src| {
-            if (output.data[0]) |dst| {
+        if (input.getPlane(0)) |src| {
+            if (output.getPlane(0)) |dst| {
                 const len = @min(src.len, dst.len);
                 @memcpy(dst[0..len], src[0..len]);
             }
@@ -406,13 +403,12 @@ pub const GrayscaleFilter = struct {
 
         // Set UV planes to neutral (128)
         for (1..3) |plane_idx| {
-            if (output.data[plane_idx]) |dst| {
+            if (output.getPlane(@intCast(plane_idx))) |dst| {
                 @memset(dst, 128);
             }
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }

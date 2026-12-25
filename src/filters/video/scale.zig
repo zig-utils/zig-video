@@ -56,7 +56,7 @@ pub const ScaleFilter = struct {
     pub fn apply(self: *const Self, input: *const VideoFrame) !VideoFrame {
         if (input.width == self.width and input.height == self.height) {
             // No scaling needed, return a copy
-            return try input.clone(self.allocator);
+            return try input.clone();
         }
 
         return switch (self.algorithm) {
@@ -84,10 +84,10 @@ pub const ScaleFilter = struct {
         const dst_height = self.height;
 
         // Process Y plane (or RGB if not planar)
-        if (input.data[0]) |src_plane| {
-            if (output.data[0]) |dst_plane| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src_plane| {
+            if (output.getPlane(0)) |dst_plane| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
 
                 for (0..dst_height) |dst_y| {
                     const src_y = @min((dst_y * src_height) / dst_height, src_height - 1);
@@ -118,10 +118,10 @@ pub const ScaleFilter = struct {
             const src_chroma_height = getChromaHeight(input.format, src_height);
 
             for (1..3) |plane_idx| {
-                if (input.data[plane_idx]) |src_plane| {
-                    if (output.data[plane_idx]) |dst_plane| {
-                        const src_stride = input.linesize[plane_idx];
-                        const dst_stride = output.linesize[plane_idx];
+                if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                    if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
+                        const src_stride = @as(usize, input.strides[plane_idx]);
+                        const dst_stride = @as(usize, output.strides[plane_idx]);
 
                         for (0..chroma_height) |dst_y| {
                             const src_y = @min((dst_y * src_chroma_height) / chroma_height, src_chroma_height - 1);
@@ -143,7 +143,6 @@ pub const ScaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -167,10 +166,10 @@ pub const ScaleFilter = struct {
         const scale_y = src_height / dst_height;
 
         // Process Y plane (or RGB)
-        if (input.data[0]) |src_plane| {
-            if (output.data[0]) |dst_plane| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src_plane| {
+            if (output.getPlane(0)) |dst_plane| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
                 // Guard against zero-sized inputs where `width - 1` /
                 // `height - 1` would underflow usize below.
@@ -216,7 +215,6 @@ pub const ScaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -231,10 +229,10 @@ pub const ScaleFilter = struct {
         const scale_y = @as(f32, @floatFromInt(src_chroma_height)) / @as(f32, @floatFromInt(chroma_height));
 
         for (1..3) |plane_idx| {
-            if (input.data[plane_idx]) |src_plane| {
-                if (output.data[plane_idx]) |dst_plane| {
-                    const src_stride = input.linesize[plane_idx];
-                    const dst_stride = output.linesize[plane_idx];
+            if (input.getPlane(@intCast(plane_idx))) |src_plane| {
+                if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
+                    const src_stride = @as(usize, input.strides[plane_idx]);
+                    const dst_stride = @as(usize, output.strides[plane_idx]);
 
                     for (0..chroma_height) |dst_y| {
                         const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
@@ -286,10 +284,10 @@ pub const ScaleFilter = struct {
         const scale_x = src_width / dst_width;
         const scale_y = src_height / dst_height;
 
-        if (input.data[0]) |src_plane| {
-            if (output.data[0]) |dst_plane| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src_plane| {
+            if (output.getPlane(0)) |dst_plane| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
 
                 for (0..self.height) |dst_y| {
@@ -335,7 +333,6 @@ pub const ScaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -360,10 +357,10 @@ pub const ScaleFilter = struct {
 
         const a: i32 = @intFromFloat(self.lanczos_a);
 
-        if (input.data[0]) |src_plane| {
-            if (output.data[0]) |dst_plane| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src_plane| {
+            if (output.getPlane(0)) |dst_plane| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
 
                 for (0..self.height) |dst_y| {
@@ -419,7 +416,6 @@ pub const ScaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -443,10 +439,10 @@ pub const ScaleFilter = struct {
         const scale_x = @as(f32, @floatFromInt(input.width)) / @as(f32, @floatFromInt(self.width));
         const scale_y = @as(f32, @floatFromInt(input.height)) / @as(f32, @floatFromInt(self.height));
 
-        if (input.data[0]) |src_plane| {
-            if (output.data[0]) |dst_plane| {
-                const src_stride = input.linesize[0];
-                const dst_stride = output.linesize[0];
+        if (input.getPlane(0)) |src_plane| {
+            if (output.getPlane(0)) |dst_plane| {
+                const src_stride = @as(usize, input.strides[0]);
+                const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
 
                 for (0..self.height) |dst_y| {
@@ -490,7 +486,6 @@ pub const ScaleFilter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }

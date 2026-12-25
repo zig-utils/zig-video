@@ -75,7 +75,7 @@ pub const ColorSpaceConverter = struct {
     /// Convert a video frame to a different color space
     pub fn convert(self: *const Self, input: *const VideoFrame) !VideoFrame {
         if (input.format == self.target_format) {
-            return try input.clone(self.allocator);
+            return try input.clone();
         }
 
         // Determine conversion direction
@@ -103,15 +103,15 @@ pub const ColorSpaceConverter = struct {
         const coef = Coefficients.fromStandard(self.standard);
 
         // Get planes
-        const y_plane = input.data[0] orelse return VideoError.CorruptFrame;
-        const u_plane = input.data[1] orelse return VideoError.CorruptFrame;
-        const v_plane = input.data[2] orelse return VideoError.CorruptFrame;
-        const out_plane = output.data[0] orelse return VideoError.CorruptFrame;
+        const y_plane = input.getPlane(0) orelse return VideoError.CorruptFrame;
+        const u_plane = input.getPlane(1) orelse return VideoError.CorruptFrame;
+        const v_plane = input.getPlane(2) orelse return VideoError.CorruptFrame;
+        const out_plane = output.getPlane(0) orelse return VideoError.CorruptFrame;
 
-        const y_stride = input.linesize[0];
-        const u_stride = input.linesize[1];
-        const v_stride = input.linesize[2];
-        const out_stride = output.linesize[0];
+        const y_stride = @as(usize, input.strides[0]);
+        const u_stride = @as(usize, input.strides[1]);
+        const v_stride = @as(usize, input.strides[2]);
+        const out_stride = @as(usize, output.strides[0]);
 
         const bytes_per_pixel: usize = switch (self.target_format) {
             .rgba32, .bgra32, .argb32, .abgr32 => 4,
@@ -164,7 +164,6 @@ pub const ColorSpaceConverter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
@@ -180,15 +179,15 @@ pub const ColorSpaceConverter = struct {
 
         const coef = Coefficients.fromStandard(self.standard);
 
-        const in_plane = input.data[0] orelse return VideoError.CorruptFrame;
-        const y_plane = output.data[0] orelse return VideoError.CorruptFrame;
-        const u_plane = output.data[1] orelse return VideoError.CorruptFrame;
-        const v_plane = output.data[2] orelse return VideoError.CorruptFrame;
+        const in_plane = input.getPlane(0) orelse return VideoError.CorruptFrame;
+        const y_plane = output.getPlane(0) orelse return VideoError.CorruptFrame;
+        const u_plane = output.getPlane(1) orelse return VideoError.CorruptFrame;
+        const v_plane = output.getPlane(2) orelse return VideoError.CorruptFrame;
 
-        const in_stride = input.linesize[0];
-        const y_stride = output.linesize[0];
-        const u_stride = output.linesize[1];
-        const v_stride = output.linesize[2];
+        const in_stride = @as(usize, input.strides[0]);
+        const y_stride = @as(usize, output.strides[0]);
+        const u_stride = @as(usize, output.strides[1]);
+        const v_stride = @as(usize, output.strides[2]);
 
         const bytes_per_pixel: usize = switch (input.format) {
             .rgba32, .bgra32, .argb32, .abgr32 => 4,
@@ -219,9 +218,11 @@ pub const ColorSpaceConverter = struct {
             for (0..input.width) |x| {
                 const in_offset = y * in_stride + x * bytes_per_pixel;
 
-                const r: f32 = @floatFromInt(in_plane[in_offset + if (is_bgr) 2 else 0]);
+                const r_off: usize = if (is_bgr) 2 else 0;
+                const b_off: usize = if (is_bgr) 0 else 2;
+                const r: f32 = @floatFromInt(in_plane[in_offset + r_off]);
                 const g: f32 = @floatFromInt(in_plane[in_offset + 1]);
-                const b: f32 = @floatFromInt(in_plane[in_offset + if (is_bgr) 0 else 2]);
+                const b: f32 = @floatFromInt(in_plane[in_offset + b_off]);
 
                 // Compute Y
                 const y_val = coef.kr * r + coef.kg * g + coef.kb * b;
@@ -262,7 +263,6 @@ pub const ColorSpaceConverter = struct {
         }
 
         output.pts = input.pts;
-        output.dts = input.dts;
         output.duration = input.duration;
         return output;
     }
