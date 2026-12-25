@@ -399,10 +399,32 @@ pub const DcpEncryption = struct {
         not_valid_after: []const u8,
 
         pub fn isValid(self: *const Kdm, current_time: i64) bool {
-            // Would need to parse dates and compare
-            _ = self;
-            _ = current_time;
-            return true; // Simplified
+            const start = parseIso8601Utc(self.not_valid_before) orelse return false;
+            const end = parseIso8601Utc(self.not_valid_after) orelse return false;
+            return current_time >= start and current_time <= end;
+        }
+
+        fn parseIso8601Utc(s: []const u8) ?i64 {
+            // Expect YYYY-MM-DDTHH:MM:SSZ (at least 19 chars)
+            if (s.len < 19) return null;
+            if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return null;
+            const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
+            const month = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
+            const day = std.fmt.parseInt(i64, s[8..10], 10) catch return null;
+            const hour = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
+            const minute = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
+            const second = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
+            if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) return null;
+
+            // Howard Hinnant civil-from-days inverse (days since 1970-01-01)
+            const y = year - @as(i64, if (month <= 2) 1 else 0);
+            const era = @divFloor(y, 400);
+            const yoe = y - era * 400;
+            const mp = month + @as(i64, if (month > 2) -3 else 9);
+            const doy = @divFloor(153 * mp + 2, 5) + day - 1;
+            const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+            const days = era * 146097 + doe - 719468;
+            return days * 86400 + hour * 3600 + minute * 60 + second;
         }
     };
 
@@ -468,3 +490,31 @@ pub const DcpUtils = struct {
         return true;
     }
 };
+
+test "DCP package validation, UUID generation, and KDM validity window" {
+    var pkg = DcpPackage.init(std.testing.allocator, "/tmp/dcp", .smpte);
+    defer pkg.deinit();
+
+    var invalid = try pkg.validate();
+    defer invalid.deinit();
+    try std.testing.expect(!invalid.valid);
+    try std.testing.expectEqual(@as(usize, 3), invalid.errors.items.len);
+
+    const uuid = DcpUtils.generateUuid();
+    try std.testing.expect(std.mem.startsWith(u8, &uuid, "urn:uuid:"));
+    try std.testing.expectEqual(@as(u8, '4'), uuid[23]);
+
+    const kdm = DcpEncryption.Kdm{
+        .id = "kdm-1",
+        .annotation = null,
+        .issue_date = "2026-01-01T00:00:00Z",
+        .cpl_id = "cpl-1",
+        .content_title = "Feature",
+        .keys = &.{},
+        .not_valid_before = "2026-01-01T00:00:00Z",
+        .not_valid_after = "2026-12-31T23:59:59Z",
+    };
+    try std.testing.expect(kdm.isValid(1770000000)); // inside 2026
+    try std.testing.expect(!kdm.isValid(1700000000)); // 2023 (before window)
+    try std.testing.expect(!kdm.isValid(1900000000)); // 2030 (after window)
+}

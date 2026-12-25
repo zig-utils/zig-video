@@ -12,7 +12,7 @@ pub const DnxHd = struct {
         dnxhd_1080p_185 = 1242, // 1920x1080p 185 Mbps
         dnxhd_1080p_365 = 1243, // 1920x1080p 365 Mbps (10-bit)
         dnxhd_1080i_120 = 1241, // 1920x1080i 120 Mbps
-        dnxhd_1080i_185 = 1242, // 1920x1080i 185 Mbps
+        dnxhd_1080i_185 = 1244, // 1920x1080i 185 Mbps
         dnxhd_720p_90 = 1250, // 1280x720p 90 Mbps
         dnxhd_720p_180 = 1251, // 1280x720p 180 Mbps (10-bit)
 
@@ -126,6 +126,7 @@ pub const DnxParser = struct {
     /// Parse frame header
     pub fn parseFrameHeader(data: []const u8) !DnxHd.FrameHeader {
         if (data.len < 640) return error.InsufficientData; // DNx header is 640 bytes
+        if (!isDnx(data)) return error.InvalidHeader;
 
         var header: DnxHd.FrameHeader = undefined;
 
@@ -288,3 +289,33 @@ pub const DnxRecommendations = struct {
         return mb_per_minute;
     }
 };
+
+test "DNxHD and DNxHR header parsing, FourCCs, and recommendations" {
+    try std.testing.expectEqualSlices(u8, "AVdn", &DnxContainer.getCodecFourCC(.dnxhd));
+    try std.testing.expectEqualSlices(u8, "AVdh", &DnxContainer.getCodecFourCC(.dnxhr));
+    try std.testing.expect(DnxContainer.isDnxFourCC(.{ 'A', 'V', 'd', 'n' }));
+    try std.testing.expect(!DnxContainer.isDnxFourCC(.{ 'a', 'p', 'c', 'n' }));
+
+    var buf: [640]u8 = @splat(0);
+    // DNxHR prefix: 0x00 0x00 0x02 0x80 0x02 0x00
+    buf[2] = 0x02;
+    buf[3] = 0x80;
+    buf[4] = 0x02;
+    buf[5] = 0x00;
+    std.mem.writeInt(u16, buf[27..29], 3840, .big);
+    std.mem.writeInt(u16, buf[29..31], 2160, .big);
+    buf[40] = 4; // DNxHR 444
+    buf[46] = 0x01; // 10-bit progressive
+
+    try std.testing.expect(DnxParser.isDnx(&buf));
+    try std.testing.expect(DnxParser.validateFrame(&buf));
+    const info = try DnxParser.getFrameInfo(&buf);
+    try std.testing.expectEqual(DnxHd.Profile.dnxhr, info.profile);
+    try std.testing.expectEqual(@as(u16, 3840), info.width);
+    try std.testing.expectEqual(@as(u16, 2160), info.height);
+    try std.testing.expectEqual(@as(u8, 10), info.bit_depth);
+    try std.testing.expectEqual(DnxHd.ChromaFormat.yuv444, info.chroma_format);
+
+    try std.testing.expectEqual(DnxHd.CompressionId.dnxhd_1080p_185, DnxRecommendations.getRecommendedProfile(.high_quality_delivery, 1920));
+    try std.testing.expect(DnxRecommendations.getStoragePerMinute(.dnxhr_hqx, 3840, 2160, 24.0) > 0);
+}

@@ -5,7 +5,7 @@ const std = @import("std");
 pub const ProRes = struct {
     /// ProRes codec types
     pub const CodecType = enum(u32) {
-        proxy = 0x61707063, // 'apco' - ProRes 422 Proxy
+        proxy = 0x6170636F, // 'apco' - ProRes 422 Proxy
         lt = 0x61706373, // 'apcs' - ProRes 422 LT
         standard = 0x6170636E, // 'apcn' - ProRes 422
         hq = 0x61706368, // 'apch' - ProRes 422 HQ
@@ -101,7 +101,7 @@ pub const ProResParser = struct {
 
         const codec_tag = std.mem.readInt(u32, data[4..8], .big);
         return switch (codec_tag) {
-            0x61707063, // apco - Proxy
+            0x6170636F, // apco - Proxy
             0x61706373, // apcs - LT
             0x6170636E, // apcn - Standard
             0x61706368, // apch - HQ
@@ -117,6 +117,7 @@ pub const ProResParser = struct {
     /// Parse ProRes frame header
     pub fn parseFrameHeader(data: []const u8) !ProRes.FrameHeader {
         if (data.len < 20) return error.InsufficientData;
+        if (!isProRes(data)) return error.InvalidCodecTag;
 
         var header: ProRes.FrameHeader = undefined;
 
@@ -127,7 +128,7 @@ pub const ProResParser = struct {
         const codec_tag = std.mem.readInt(u32, data[4..8], .big);
         header.codec_tag = @fromBackingInt(@intCast(codec_tag));
 
-        if (data.len < header.frame_size) return error.InsufficientData;
+        if (header.frame_size < 20 or data.len < header.frame_size) return error.InsufficientData;
 
         // Header size and version
         const header_size = std.mem.readInt(u16, data[8..10], .big);
@@ -168,7 +169,7 @@ pub const ProResParser = struct {
             header.alpha_channel_type = 0;
         }
 
-        if (data.len > 22) {
+        if (data.len >= 24) {
             header.flags = std.mem.readInt(u16, data[22..24], .big);
         } else {
             header.flags = 0;
@@ -232,7 +233,7 @@ pub const ProResContainer = struct {
             @as(u32, fourcc[3]);
 
         return switch (val) {
-            0x61707063,
+            0x6170636F,
             0x61706373,
             0x6170636E,
             0x61706368,
@@ -294,3 +295,40 @@ pub const ProResRecommendations = struct {
         return mb_per_minute;
     }
 };
+
+test "ProRes header parsing, FourCC validation, and recommendations" {
+    try std.testing.expectEqualSlices(u8, "apco", &ProResContainer.getCodecFourCC(.proxy));
+    try std.testing.expect(ProResContainer.isProResFourCC(.{ 'a', 'p', 'c', 'o' }));
+    try std.testing.expect(ProResContainer.isProResFourCC(.{ 'a', 'p', 'c', 'h' }));
+    try std.testing.expect(!ProResContainer.isProResFourCC(.{ 'a', 'v', 'c', '1' }));
+
+    var frame: [24]u8 = @splat(0);
+    std.mem.writeInt(u32, frame[0..4], 24, .big);
+    @memcpy(frame[4..8], "ap4h");
+    std.mem.writeInt(u16, frame[14..16], 1920, .big);
+    std.mem.writeInt(u16, frame[16..18], 1080, .big);
+    frame[21] = 1; // alpha present
+
+    try std.testing.expect(ProResParser.isProRes(&frame));
+    try std.testing.expect(ProResParser.validateFrame(&frame));
+    const info = try ProResParser.getFrameInfo(&frame);
+    try std.testing.expectEqual(ProRes.CodecType.@"4444", info.codec_type);
+    try std.testing.expectEqual(@as(u16, 1920), info.width);
+    try std.testing.expectEqual(@as(u16, 1080), info.height);
+    try std.testing.expect(info.has_alpha);
+    try std.testing.expectEqual(ProRes.ChromaFormat.yuv444_10bit, info.chroma_format);
+
+    // Reject unknown codec tag without enum panic
+    var bad = frame;
+    @memcpy(bad[4..8], "XXXX");
+    try std.testing.expectError(error.InvalidCodecTag, ProResParser.parseFrameHeader(&bad));
+
+    // 23-byte truncated buffer does not overread flags
+    var short_frame: [23]u8 = @splat(0);
+    std.mem.writeInt(u32, short_frame[0..4], 23, .big);
+    @memcpy(short_frame[4..8], "apcn");
+    const sh = try ProResParser.parseFrameHeader(&short_frame);
+    try std.testing.expectEqual(@as(u16, 0), sh.flags);
+
+    try std.testing.expect(ProResRecommendations.getStoragePerMinute(.hq, 1920, 1080, 24.0) > 0);
+}

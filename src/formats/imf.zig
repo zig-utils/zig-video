@@ -191,17 +191,17 @@ pub const ImfPackage = struct {
 
         // Check for required files
         if (self.asset_map == null) {
-            try result.errors.append(self.allocator, "Missing ASSETMAP.xml");
+            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "Missing ASSETMAP.xml"));
             result.valid = false;
         }
 
         if (self.packing_lists.items.len == 0) {
-            try result.errors.append(self.allocator, "No packing lists found");
+            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "No packing lists found"));
             result.valid = false;
         }
 
         if (self.compositions.items.len == 0) {
-            try result.errors.append(self.allocator, "No composition playlists found");
+            try result.errors.append(self.allocator, try self.allocator.dupe(u8, "No composition playlists found"));
             result.valid = false;
         }
 
@@ -220,11 +220,11 @@ pub const ImfPackage = struct {
                                 }
                             }
                             if (!found) {
-                                const msg = std.fmt.allocPrint(
+                                const msg = try std.fmt.allocPrint(
                                     self.allocator,
                                     "CPL resource {s} not found in AssetMap",
                                     .{resource.track_file_id},
-                                ) catch "Asset reference error";
+                                );
                                 try result.errors.append(self.allocator, msg);
                                 result.valid = false;
                             }
@@ -242,11 +242,11 @@ pub const ImfPackage = struct {
                     defer self.allocator.free(full_path);
 
                     std.Io.Dir.cwd().access(io, full_path, .{}) catch {
-                        const msg = std.fmt.allocPrint(
+                        const msg = try std.fmt.allocPrint(
                             self.allocator,
                             "Asset file not found: {s}",
                             .{chunk.path},
-                        ) catch "Missing file";
+                        );
                         try result.warnings.append(self.allocator, msg);
                     };
                 }
@@ -263,11 +263,11 @@ pub const ImfPackage = struct {
                     .sha512 => 128, // 512 bits = 128 hex chars
                 };
                 if (asset.hash.len != expected_len) {
-                    const msg = std.fmt.allocPrint(
+                    const msg = try std.fmt.allocPrint(
                         self.allocator,
                         "Invalid hash length for asset {s}: expected {d}, got {d}",
                         .{ asset.id, expected_len, asset.hash.len },
-                    ) catch "Hash error";
+                    );
                     try result.warnings.append(self.allocator, msg);
                 }
             }
@@ -283,6 +283,8 @@ pub const ImfPackage = struct {
         warnings: std.ArrayList([]const u8),
 
         pub fn deinit(self: *ValidationResult) void {
+            for (self.errors.items) |msg| self.allocator.free(msg);
+            for (self.warnings.items) |msg| self.allocator.free(msg);
             self.errors.deinit(self.allocator);
             self.warnings.deinit(self.allocator);
         }
@@ -388,6 +390,9 @@ pub const ImfUuid = struct {
     /// Parse UUID string
     pub fn parse(uuid_str: []const u8) ![16]u8 {
         if (uuid_str.len != 36) return error.InvalidUuidLength;
+        if (uuid_str[8] != '-' or uuid_str[13] != '-' or uuid_str[18] != '-' or uuid_str[23] != '-') {
+            return error.InvalidUuidFormat;
+        }
 
         var bytes: [16]u8 = undefined;
         var byte_idx: usize = 0;
@@ -395,6 +400,7 @@ pub const ImfUuid = struct {
         var i: usize = 0;
         while (i < uuid_str.len) : (i += 1) {
             if (uuid_str[i] == '-') continue;
+            if (i + 1 >= uuid_str.len or byte_idx >= 16) return error.InvalidUuidFormat;
 
             const high = try hexCharToByte(uuid_str[i]);
             i += 1;
@@ -403,6 +409,7 @@ pub const ImfUuid = struct {
             bytes[byte_idx] = (high << 4) | low;
             byte_idx += 1;
         }
+        if (byte_idx != 16) return error.InvalidUuidFormat;
 
         return bytes;
     }
@@ -428,17 +435,18 @@ pub const ImfUtils = struct {
         const seconds = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
         const frames = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
 
-        const fps = edit_rate.toFloat();
+        const fps = @round(edit_rate.toFloat());
+        const fps_int: u64 = @intFromFloat(@max(1.0, fps));
         const total_seconds = hours * 3600 + minutes * 60 + seconds;
-        const total_frames = @as(u64, total_seconds) * @as(u64, @intFromFloat(fps)) + frames;
+        const total_frames = @as(u64, total_seconds) * fps_int + frames;
 
         return total_frames;
     }
 
     /// Convert edit units to timecode
     pub fn editUnitsToTimecode(edit_units: u64, edit_rate: Imf.EditRate, allocator: std.mem.Allocator) ![]u8 {
-        const fps = edit_rate.toFloat();
-        const fps_int: u64 = @intFromFloat(fps);
+        const fps = @round(edit_rate.toFloat());
+        const fps_int: u64 = @intFromFloat(@max(1.0, fps));
 
         const frames = edit_units % fps_int;
         const total_seconds = edit_units / fps_int;
@@ -449,3 +457,25 @@ pub const ImfUtils = struct {
         return std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds, frames });
     }
 };
+
+test "IMF UUID, timecode conversion, and leak-free package validation" {
+    const uuid = ImfUuid.generate();
+    const parsed = try ImfUuid.parse(&uuid);
+    try std.testing.expectEqual(@as(u8, 0x40), parsed[6] & 0xF0);
+    try std.testing.expectEqual(@as(u8, 0x80), parsed[8] & 0xC0);
+    try std.testing.expectError(error.InvalidUuidFormat, ImfUuid.parse("------------------------------------"));
+
+    const rate = Imf.EditRate.fromFramerate(23.976);
+    const units = try ImfUtils.timecodeToEditUnits("01:00:02:12", rate);
+    try std.testing.expectEqual(@as(u64, 3602 * 24 + 12), units);
+    const tc = try ImfUtils.editUnitsToTimecode(units, rate, std.testing.allocator);
+    defer std.testing.allocator.free(tc);
+    try std.testing.expectEqualStrings("01:00:02:12", tc);
+
+    var pkg = ImfPackage.init(std.testing.allocator, "/nonexistent-imf-root");
+    defer pkg.deinit();
+    var res = try pkg.validate();
+    defer res.deinit();
+    try std.testing.expect(!res.valid);
+    try std.testing.expectEqual(@as(usize, 3), res.errors.items.len);
+}
