@@ -318,16 +318,18 @@ pub fn removeEmulationPrevention(data: []const u8, allocator: Allocator) ![]u8 {
 
 /// Add emulation prevention bytes where needed
 pub fn addEmulationPrevention(data: []const u8, allocator: Allocator) ![]u8 {
-    // Count bytes needed (pessimistic)
-    var count: usize = data.len;
+    // Count exact bytes needed using the same step logic as the write pass so
+    // the returned slice matches the full allocation length for allocator.free.
+    var count: usize = 0;
     var i: usize = 0;
-    while (i + 1 < data.len) {
-        if (data[i] == 0 and data[i + 1] == 0) {
-            if (i + 2 < data.len and data[i + 2] <= 3) {
-                count += 1;
-            }
+    while (i < data.len) {
+        if (i + 2 < data.len and data[i] == 0 and data[i + 1] == 0 and data[i + 2] <= 3) {
+            count += 3;
+            i += 2;
+        } else {
+            count += 1;
+            i += 1;
         }
-        i += 1;
     }
 
     const output = try allocator.alloc(u8, count);
@@ -349,7 +351,7 @@ pub fn addEmulationPrevention(data: []const u8, allocator: Allocator) ![]u8 {
         }
     }
 
-    return output[0..out_idx];
+    return output;
 }
 
 // ============================================================================

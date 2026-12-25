@@ -199,23 +199,21 @@ pub const Picture = struct {
         const mime_len = std.mem.readInt(u32, data[pos..][0..4], .big);
         pos += 4;
 
-        if (pos + mime_len > data.len) return VideoError.TruncatedData;
+        if (mime_len > data.len - pos) return VideoError.TruncatedData;
         const mime_type = try allocator.dupe(u8, data[pos..][0..mime_len]);
         errdefer allocator.free(mime_type);
         pos += mime_len;
 
-        if (pos + 4 > data.len) return VideoError.TruncatedData;
+        if (data.len - pos < 4) return VideoError.TruncatedData;
         const desc_len = std.mem.readInt(u32, data[pos..][0..4], .big);
         pos += 4;
 
-        if (pos + desc_len > data.len) return VideoError.TruncatedData;
+        if (desc_len > data.len - pos) return VideoError.TruncatedData;
         const description = try allocator.dupe(u8, data[pos..][0..desc_len]);
         errdefer allocator.free(description);
         pos += desc_len;
 
-        if (pos + 20 > data.len) {
-            allocator.free(description);
-            allocator.free(mime_type);
+        if (data.len - pos < 20) {
             return VideoError.TruncatedData;
         }
 
@@ -230,9 +228,7 @@ pub const Picture = struct {
         const pic_data_len = std.mem.readInt(u32, data[pos..][0..4], .big);
         pos += 4;
 
-        if (pos + pic_data_len > data.len) {
-            allocator.free(description);
-            allocator.free(mime_type);
+        if (pic_data_len > data.len - pos) {
             return VideoError.TruncatedData;
         }
         const pic_data = try allocator.dupe(u8, data[pos..][0..pic_data_len]);
@@ -271,7 +267,7 @@ pub const ChannelAssignment = enum(u4) {
 
 pub const FrameHeader = struct {
     blocking_strategy: bool, // false = fixed, true = variable
-    block_size: u16,
+    block_size: u32,
     sample_rate: u32,
     channel_assignment: ChannelAssignment,
     channels: u8,
@@ -279,7 +275,7 @@ pub const FrameHeader = struct {
     frame_or_sample_number: u64,
     crc8: u8,
 
-    pub fn getBlockSize(code: u4, extended_data: []const u8) u16 {
+    pub fn getBlockSize(code: u4, extended_data: []const u8) u32 {
         return switch (code) {
             0 => 0, // reserved
             1 => 192,
@@ -287,8 +283,8 @@ pub const FrameHeader = struct {
             3 => 1152,
             4 => 2304,
             5 => 4608,
-            6 => if (extended_data.len >= 1) @as(u16, extended_data[0]) + 1 else 0,
-            7 => if (extended_data.len >= 2) std.mem.readInt(u16, extended_data[0..2], .big) + 1 else 0,
+            6 => if (extended_data.len >= 1) @as(u32, extended_data[0]) + 1 else 0,
+            7 => if (extended_data.len >= 2) @as(u32, std.mem.readInt(u16, extended_data[0..2], .big)) + 1 else 0,
             8 => 256,
             9 => 512,
             10 => 1024,
@@ -356,6 +352,7 @@ pub const FlacReader = struct {
             .seek_points = .empty,
             .allocator = allocator,
         };
+        errdefer reader.deinit();
 
         try reader.parse();
         return reader;
@@ -380,10 +377,10 @@ pub const FlacReader = struct {
 
             is_last = header.is_last;
 
-            const block_end = self.pos + header.length;
-            if (block_end > self.data.len) {
+            if (header.length > self.data.len - self.pos) {
                 return VideoError.TruncatedData;
             }
+            const block_end = self.pos + header.length;
 
             const block_data = self.data[self.pos..block_end];
 
@@ -516,8 +513,20 @@ test "isFlac detection" {
 }
 
 test "FrameHeader block size" {
-    try std.testing.expectEqual(@as(u16, 192), FrameHeader.getBlockSize(1, &[_]u8{}));
-    try std.testing.expectEqual(@as(u16, 4096), FrameHeader.getBlockSize(12, &[_]u8{}));
+    try std.testing.expectEqual(@as(u32, 192), FrameHeader.getBlockSize(1, &[_]u8{}));
+    try std.testing.expectEqual(@as(u32, 4096), FrameHeader.getBlockSize(12, &[_]u8{}));
+    try std.testing.expectEqual(@as(u32, 65536), FrameHeader.getBlockSize(7, &[_]u8{ 0xFF, 0xFF }));
+}
+
+test "Picture parse truncated does not double-free" {
+    const allocator = std.testing.allocator;
+    // Valid type(4) + mime_len=4 + "img/" + desc_len=2 + "hi" + truncated header (< 20 bytes)
+    var buf: [32]u8 = @splat(0);
+    buf[7] = 4; // mime_len = 4
+    @memcpy(buf[8..12], "img/");
+    buf[15] = 2; // desc_len = 2
+    @memcpy(buf[16..18], "hi");
+    try std.testing.expectError(VideoError.TruncatedData, Picture.parse(allocator, &buf));
 }
 
 test "FrameHeader sample rate" {

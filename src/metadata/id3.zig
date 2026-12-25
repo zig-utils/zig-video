@@ -240,14 +240,21 @@ pub const Id3v2Parser = struct {
         };
 
         var offset: usize = 10;
+        const tag_end = @min(std.math.add(usize, 10, header.size) catch data.len, data.len);
 
         // Skip extended header if present
-        if (header.hasExtendedHeader() and offset + 4 <= data.len) {
-            const ext_size = if (header.version_major == 4)
-                parseSyncsafe(data[offset..][0..4])
-            else
-                std.mem.readInt(u32, data[offset..][0..4], .big);
-            offset += ext_size;
+        if (header.hasExtendedHeader() and tag_end - offset >= 4) {
+            if (header.version_major == 4) {
+                // ID3v2.4: size includes the 4 size bytes (minimum 6)
+                const ext_size = parseSyncsafe(data[offset..][0..4]);
+                const step = @max(@as(usize, ext_size), 4);
+                offset = @min(std.math.add(usize, offset, step) catch tag_end, tag_end);
+            } else {
+                // ID3v2.3: size excludes the 4 size bytes themselves
+                const ext_size = std.mem.readInt(u32, data[offset..][0..4], .big);
+                const step = std.math.add(usize, 4, ext_size) catch tag_end;
+                offset = @min(std.math.add(usize, offset, step) catch tag_end, tag_end);
+            }
         }
 
         return Id3v2Parser{
@@ -269,9 +276,9 @@ pub const Id3v2Parser = struct {
 
     /// Parse next frame
     pub fn nextFrame(self: *Id3v2Parser) ?Id3v2Frame {
-        const tag_end = 10 + self.header.size;
+        const tag_end = @min(std.math.add(usize, 10, self.header.size) catch self.data.len, self.data.len);
 
-        if (self.offset + 10 > tag_end or self.offset + 10 > self.data.len) {
+        if (self.offset > tag_end or tag_end - self.offset < 10) {
             return null;
         }
 
@@ -299,9 +306,9 @@ pub const Id3v2Parser = struct {
         frame.flags = std.mem.readInt(u16, self.data[self.offset + 8 ..][0..2], .big);
 
         const data_start = self.offset + 10;
-        const data_end = data_start + frame.size;
+        const data_end = std.math.add(usize, data_start, frame.size) catch return null;
 
-        if (data_end > self.data.len) {
+        if (data_end > tag_end) {
             return null;
         }
 
@@ -311,12 +318,13 @@ pub const Id3v2Parser = struct {
         return frame;
     }
 
-    /// Get all frames as a map
+    /// Get all frames as a map (caller owns both keys and values)
     pub fn getAllFrames(self: *Id3v2Parser) !std.StringHashMap([]u8) {
         var frames = std.StringHashMap([]u8).init(self.allocator);
         errdefer {
             var it = frames.iterator();
             while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
                 self.allocator.free(entry.value_ptr.*);
             }
             frames.deinit();
@@ -325,8 +333,15 @@ pub const Id3v2Parser = struct {
         while (self.nextFrame()) |frame| {
             if (frame.id[0] == 'T') {
                 const content = frame.getTextContent(self.allocator) catch continue;
-                const key = try self.allocator.dupe(u8, &frame.id);
-                try frames.put(key, content);
+                errdefer self.allocator.free(content);
+                if (frames.getPtr(&frame.id)) |existing| {
+                    self.allocator.free(existing.*);
+                    existing.* = content;
+                } else {
+                    const key = try self.allocator.dupe(u8, &frame.id);
+                    errdefer self.allocator.free(key);
+                    try frames.put(key, content);
+                }
             }
         }
 

@@ -166,6 +166,9 @@ pub const SimpleTag = struct {
     nested_tags: std.ArrayListUnmanaged(SimpleTag) = .empty,
 
     pub fn deinit(self: *SimpleTag, allocator: Allocator) void {
+        for (self.nested_tags.items) |*nested| {
+            nested.deinit(allocator);
+        }
         self.nested_tags.deinit(allocator);
     }
 };
@@ -224,103 +227,121 @@ pub const MatroskaTagsParser = struct {
         self.tags.deinit(self.allocator);
     }
 
+    const MAX_TAG_DEPTH: u8 = 16;
+
     /// Parse tags from data
     pub fn parse(self: *MatroskaTagsParser) !void {
         while (self.offset < self.data.len) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(self.data.len) orelse break;
 
             if (element.id == @backingInt(ElementId.tags)) {
-                try self.parseTags(element.data_offset, element.data_offset + element.size);
+                try self.parseTags(element.data_offset, element.end);
             } else if (element.id == @backingInt(ElementId.segment)) {
                 // Continue into segment
                 continue;
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = element.end;
         }
     }
 
     fn parseTags(self: *MatroskaTagsParser, start: usize, end: usize) !void {
+        const clamped_end = @min(end, self.data.len);
         self.offset = start;
 
-        while (self.offset < end) {
-            const element = self.readElement() orelse break;
+        while (self.offset < clamped_end) {
+            const element = self.readElement(clamped_end) orelse break;
 
             if (element.id == @backingInt(ElementId.tag)) {
-                const tag = try self.parseTag(element.data_offset, element.data_offset + element.size);
+                var tag = try self.parseTag(element.data_offset, element.end);
+                errdefer tag.deinit(self.allocator);
                 try self.tags.append(self.allocator, tag);
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = element.end;
         }
     }
 
     fn parseTag(self: *MatroskaTagsParser, start: usize, end: usize) !Tag {
+        const clamped_end = @min(end, self.data.len);
         var tag = Tag{};
+        errdefer tag.deinit(self.allocator);
         self.offset = start;
 
-        while (self.offset < end) {
-            const element = self.readElement() orelse break;
+        while (self.offset < clamped_end) {
+            const element = self.readElement(clamped_end) orelse break;
 
             if (element.id == @backingInt(ElementId.targets)) {
-                tag.targets = try self.parseTargets(element.data_offset, element.data_offset + element.size);
+                const new_targets = try self.parseTargets(element.data_offset, element.end);
+                tag.targets.deinit(self.allocator);
+                tag.targets = new_targets;
             } else if (element.id == @backingInt(ElementId.simple_tag)) {
-                const st = try self.parseSimpleTag(element.data_offset, element.data_offset + element.size);
+                var st = try self.parseSimpleTag(element.data_offset, element.end, 0);
+                errdefer st.deinit(self.allocator);
                 try tag.simple_tags.append(self.allocator, st);
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = element.end;
         }
 
         return tag;
     }
 
     fn parseTargets(self: *MatroskaTagsParser, start: usize, end: usize) !TagTarget {
+        const clamped_end = @min(end, self.data.len);
         var targets = TagTarget{};
+        errdefer targets.deinit(self.allocator);
         self.offset = start;
 
-        while (self.offset < end) {
-            const element = self.readElement() orelse break;
+        while (self.offset < clamped_end) {
+            const element = self.readElement(clamped_end) orelse break;
 
             if (element.id == @backingInt(ElementId.target_type_value)) {
                 targets.target_type_value = self.readUint(element.data_offset, element.size);
             } else if (element.id == @backingInt(ElementId.target_type)) {
-                targets.target_type = self.data[element.data_offset..][0..element.size];
+                targets.target_type = self.data[element.data_offset..element.end];
             } else if (element.id == @backingInt(ElementId.tag_track_uid)) {
                 try targets.track_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
             } else if (element.id == @backingInt(ElementId.tag_chapter_uid)) {
                 try targets.chapter_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
+            } else if (element.id == @backingInt(ElementId.tag_edition_uid)) {
+                try targets.edition_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
+            } else if (element.id == @backingInt(ElementId.tag_attachment_uid)) {
+                try targets.attachment_uids.append(self.allocator, self.readUint(element.data_offset, element.size));
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = element.end;
         }
 
         return targets;
     }
 
-    fn parseSimpleTag(self: *MatroskaTagsParser, start: usize, end: usize) !SimpleTag {
+    fn parseSimpleTag(self: *MatroskaTagsParser, start: usize, end: usize, depth: u8) !SimpleTag {
+        const clamped_end = @min(end, self.data.len);
         var st = SimpleTag{ .name = "" };
+        errdefer st.deinit(self.allocator);
         self.offset = start;
 
-        while (self.offset < end) {
-            const element = self.readElement() orelse break;
+        while (self.offset < clamped_end) {
+            const element = self.readElement(clamped_end) orelse break;
 
             if (element.id == @backingInt(ElementId.tag_name)) {
-                st.name = self.data[element.data_offset..][0..element.size];
+                st.name = self.data[element.data_offset..element.end];
             } else if (element.id == @backingInt(ElementId.tag_string)) {
-                st.value = self.data[element.data_offset..][0..element.size];
+                st.value = self.data[element.data_offset..element.end];
             } else if (element.id == @backingInt(ElementId.tag_binary)) {
-                st.binary = self.data[element.data_offset..][0..element.size];
+                st.binary = self.data[element.data_offset..element.end];
             } else if (element.id == @backingInt(ElementId.tag_language)) {
-                st.language = self.data[element.data_offset..][0..element.size];
+                st.language = self.data[element.data_offset..element.end];
             } else if (element.id == @backingInt(ElementId.tag_default)) {
                 st.is_default = self.readUint(element.data_offset, element.size) != 0;
-            } else if (element.id == @backingInt(ElementId.simple_tag)) {
-                const nested = try self.parseSimpleTag(element.data_offset, element.data_offset + element.size);
+            } else if (element.id == @backingInt(ElementId.simple_tag) and depth < MAX_TAG_DEPTH) {
+                var nested = try self.parseSimpleTag(element.data_offset, element.end, depth + 1);
+                errdefer nested.deinit(self.allocator);
                 try st.nested_tags.append(self.allocator, nested);
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = element.end;
         }
 
         return st;
@@ -330,37 +351,41 @@ pub const MatroskaTagsParser = struct {
         id: u32,
         size: usize,
         data_offset: usize,
+        end: usize,
     };
 
-    fn readElement(self: *MatroskaTagsParser) ?Element {
-        if (self.offset >= self.data.len) return null;
+    fn readElement(self: *MatroskaTagsParser, limit: usize) ?Element {
+        const bound = @min(limit, self.data.len);
+        if (self.offset >= bound) return null;
 
-        // Read EBML ID (variable length, 1-4 bytes)
-        const id_result = readVint(self.data[self.offset..]) orelse return null;
-        const id = id_result.value;
+        // Read EBML Element ID (1-4 bytes, keeping the VINT width marker bit per RFC 8794)
+        const id_result = readElementId(self.data[self.offset..bound]) orelse return null;
         self.offset += id_result.length;
 
-        // Read size (variable length)
-        if (self.offset >= self.data.len) return null;
-        const size_result = readVint(self.data[self.offset..]) orelse return null;
-
-        // Handle unknown size
-        var size = size_result.value;
-        if (size == (@as(u64, 1) << @intCast(size_result.length * 7)) - 1) {
-            size = self.data.len - self.offset - size_result.length;
-        }
-
+        // Read size (variable length, 1-8 bytes, marker bit stripped)
+        if (self.offset >= bound) return null;
+        const size_result = readVint(self.data[self.offset..bound]) orelse return null;
         self.offset += size_result.length;
 
+        const remaining = bound - self.offset;
+        const unknown_marker = (@as(u64, 1) << @intCast(size_result.length * 7)) - 1;
+        const size: usize = if (size_result.value == unknown_marker)
+            remaining
+        else if (size_result.value > remaining)
+            return null
+        else
+            @intCast(size_result.value);
+
         return Element{
-            .id = @intCast(id),
-            .size = @intCast(size),
+            .id = id_result.id,
+            .size = size,
             .data_offset = self.offset,
+            .end = self.offset + size,
         };
     }
 
     fn readUint(self: *MatroskaTagsParser, offset: usize, size: usize) u64 {
-        if (offset + size > self.data.len) return 0;
+        if (size > 8 or offset > self.data.len or size > self.data.len - offset) return 0;
 
         var value: u64 = 0;
         var i: usize = 0;
@@ -397,6 +422,31 @@ pub const MatroskaTagsParser = struct {
         return self.getValue(TagName.GENRE);
     }
 };
+
+/// Read EBML Element ID (1-4 bytes, preserving the VINT marker bit)
+fn readElementId(data: []const u8) ?struct { id: u32, length: usize } {
+    if (data.len == 0) return null;
+
+    const first = data[0];
+    if (first == 0) return null;
+
+    var length: usize = 1;
+    var mask: u8 = 0x80;
+    while (mask > 0 and (first & mask) == 0) {
+        length += 1;
+        mask >>= 1;
+    }
+
+    if (length > 4 or length > data.len) return null;
+
+    var id: u32 = first;
+    var i: usize = 1;
+    while (i < length) : (i += 1) {
+        id = (id << 8) | data[i];
+    }
+
+    return .{ .id = id, .length = length };
+}
 
 /// Read variable-length integer (EBML VINT)
 fn readVint(data: []const u8) ?struct { value: u64, length: usize } {
@@ -459,4 +509,23 @@ test "Tag name constants" {
     try testing.expectEqualStrings("TITLE", TagName.TITLE);
     try testing.expectEqualStrings("ARTIST", TagName.ARTIST);
     try testing.expectEqualStrings("GENRE", TagName.GENRE);
+}
+
+test "MatroskaTagsParser parses real EBML Tag IDs with marker bits" {
+    const testing = std.testing;
+    // Tags (0x1254C367) -> Tag (0x7373) -> SimpleTag (0x67C8) ->
+    //   TagName (0x45A3) "TITLE", TagString (0x4487) "Demo"
+    const payload = [_]u8{
+        0x12, 0x54, 0xC3, 0x67, 0x99, // Tags, len 25
+        0x73, 0x73, 0x96, // Tag, len 22
+        0x67, 0xC8, 0x93, // SimpleTag, len 19
+        0x45, 0xA3, 0x85, 'T', 'I', 'T', 'L', 'E', // TagName = "TITLE" (8 bytes)
+        0x44, 0x87, 0x84, 'D', 'e', 'm', 'o', // TagString = "Demo" (7 bytes)
+        // Remaining 4 bytes padding inside SimpleTag: nested empty SimpleTag (0x67C8, len 1, unknown)
+        0x44, 0x84, 0x81, 0x01, // TagDefault = 1 (4 bytes)
+    };
+    var parser = MatroskaTagsParser.init(&payload, testing.allocator);
+    defer parser.deinit();
+    try parser.parse();
+    try testing.expectEqualStrings("Demo", parser.getTitle().?);
 }
