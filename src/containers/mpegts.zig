@@ -59,6 +59,7 @@ pub const StreamType = enum(u8) {
     dts_hd_master = 0x86,
     dolby_digital_plus_atmos = 0x87,
     unknown = 0xFF,
+    _,
 
     pub fn isVideo(self: StreamType) bool {
         return switch (self) {
@@ -342,11 +343,13 @@ pub const TsReader = struct {
 
         // Skip adaptation field
         if (header.hasAdaptationField()) {
-            offset += 1 + packet[offset];
+            if (offset >= TS_PACKET_SIZE) return;
+            offset += 1 + @as(usize, packet[offset]);
         }
 
         // Skip pointer field
-        offset += 1 + packet[offset];
+        if (offset >= TS_PACKET_SIZE) return;
+        offset += 1 + @as(usize, packet[offset]);
 
         if (offset + 8 > TS_PACKET_SIZE) return;
 
@@ -355,6 +358,7 @@ pub const TsReader = struct {
         if (table_id != 0x00) return;
 
         const section_length = ((@as(u16, packet[offset + 1] & 0x0F) << 8) | packet[offset + 2]);
+        if (section_length < 9) return;
         const transport_stream_id = (@as(u16, packet[offset + 3]) << 8) | packet[offset + 4];
         const version_info = packet[offset + 5];
 
@@ -368,9 +372,9 @@ pub const TsReader = struct {
 
         // Parse program entries (4 bytes each, skip first 5 header bytes and last 4 CRC bytes)
         offset += 8;
-        const programs_end = offset + section_length - 5 - 4;
+        const programs_end = @min(offset + @as(usize, section_length - 9), TS_PACKET_SIZE);
 
-        while (offset + 4 <= programs_end and offset + 4 <= TS_PACKET_SIZE) {
+        while (offset + 4 <= programs_end) {
             const program_number = (@as(u16, packet[offset]) << 8) | packet[offset + 1];
             const pid = (@as(u16, packet[offset + 2] & 0x1F) << 8) | packet[offset + 3];
 
@@ -390,18 +394,21 @@ pub const TsReader = struct {
         var offset: usize = 4;
 
         if (header.hasAdaptationField()) {
-            offset += 1 + packet[offset];
+            if (offset >= TS_PACKET_SIZE) return;
+            offset += 1 + @as(usize, packet[offset]);
         }
 
-        offset += 1 + packet[offset];
+        if (offset >= TS_PACKET_SIZE) return;
+        offset += 1 + @as(usize, packet[offset]);
 
         if (offset + 12 > TS_PACKET_SIZE) return;
 
+        const section_start = offset;
         const table_id = packet[offset];
         if (table_id != 0x02) return;
 
         const section_length = (@as(u16, packet[offset + 1] & 0x0F) << 8) | packet[offset + 2];
-        _ = section_length;
+        if (section_length < 13) return;
         const version_info = packet[offset + 5];
         const pcr_pid = (@as(u16, packet[offset + 8] & 0x1F) << 8) | packet[offset + 9];
         const program_info_length = (@as(u16, packet[offset + 10] & 0x0F) << 8) | packet[offset + 11];
@@ -412,23 +419,30 @@ pub const TsReader = struct {
             .current_next = (version_info & 0x01) != 0,
             .pcr_pid = pcr_pid,
         };
+        errdefer pmt.deinit(self.allocator);
 
-        offset += 12 + program_info_length;
+        offset += 12 + @as(usize, program_info_length);
+        const section_end = @min(section_start + 3 + @as(usize, section_length - 4), TS_PACKET_SIZE);
 
-        // Parse elementary streams
-        while (offset + 5 <= TS_PACKET_SIZE - 4) {
+        // Parse elementary streams bounded strictly by section_end (before CRC-32)
+        while (offset + 5 <= section_end) {
             const stream_type_raw = packet[offset];
             const es_pid = (@as(u16, packet[offset + 1] & 0x1F) << 8) | packet[offset + 2];
             const es_info_length = (@as(u16, packet[offset + 3] & 0x0F) << 8) | packet[offset + 4];
+            if (offset + 5 + es_info_length > section_end) break;
 
             try pmt.streams.append(self.allocator, .{
                 .stream_type = @enumFromInt(stream_type_raw),
                 .pid = es_pid,
             });
 
-            offset += 5 + es_info_length;
+            offset += 5 + @as(usize, es_info_length);
         }
 
+        if (self.pmts.fetchRemove(header.pid)) |old| {
+            var prev = old.value;
+            prev.deinit(self.allocator);
+        }
         try self.pmts.put(header.pid, pmt);
     }
 
@@ -484,8 +498,230 @@ pub fn isMpegTs(data: []const u8) bool {
 }
 
 // ============================================================================
+// MPEG-TS Muxer (ISO/IEC 13818-1)
+// ============================================================================
+
+/// ISO/IEC 13818-1 MPEG-2 CRC-32 (polynomial 0x04C11DB7, MSB-first, init 0xFFFFFFFF).
+pub fn mpeg2Crc32(data: []const u8) u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    for (data) |byte| {
+        crc ^= @as(u32, byte) << 24;
+        for (0..8) |_| {
+            if ((crc & 0x80000000) != 0) {
+                crc = (crc << 1) ^ 0x04C11DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    return crc;
+}
+
+pub const TsMuxer = struct {
+    allocator: Allocator,
+    buffer: std.ArrayList(u8),
+    pmt_pid: u16 = 0x1000,
+    pcr_pid: u16 = 0x0100,
+    program_number: u16 = 1,
+    streams: std.ArrayList(MuxStream),
+    pat_cc: u4 = 0,
+    pmt_cc: u4 = 0,
+
+    pub const MuxStream = struct {
+        pid: u16,
+        stream_type: StreamType,
+        stream_id: u8,
+        cc: u4 = 0,
+    };
+
+    pub fn init(allocator: Allocator) TsMuxer {
+        return .{
+            .allocator = allocator,
+            .buffer = .empty,
+            .streams = .empty,
+        };
+    }
+
+    pub fn deinit(self: *TsMuxer) void {
+        self.buffer.deinit(self.allocator);
+        self.streams.deinit(self.allocator);
+    }
+
+    pub fn addStream(self: *TsMuxer, stream_type: StreamType) !u16 {
+        const pid: u16 = @intCast(0x0100 + self.streams.items.len);
+        const stream_id: u8 = if (stream_type.isVideo()) 0xE0 else 0xC0;
+        if (self.streams.items.len == 0) self.pcr_pid = pid;
+        try self.streams.append(self.allocator, .{
+            .pid = pid,
+            .stream_type = stream_type,
+            .stream_id = stream_id,
+        });
+        return pid;
+    }
+
+    /// Emit PAT (PID 0x0000) and PMT (PID pmt_pid) 188-byte TS packets.
+    pub fn writeTables(self: *TsMuxer) !void {
+        // PAT section
+        var pat_sec: [64]u8 = undefined;
+        const pat_section_len: u16 = 5 + 4 + 4; // header after length (5) + 1 program (4) + CRC (4)
+        pat_sec[0] = 0x00; // table_id = PAT
+        pat_sec[1] = 0xB0 | @as(u8, @truncate(pat_section_len >> 8));
+        pat_sec[2] = @truncate(pat_section_len);
+        pat_sec[3] = 0x00;
+        pat_sec[4] = 0x01; // transport_stream_id
+        pat_sec[5] = 0xC1; // version=0, current_next=1
+        pat_sec[6] = 0x00; // section_number
+        pat_sec[7] = 0x00; // last_section_number
+        pat_sec[8] = @truncate(self.program_number >> 8);
+        pat_sec[9] = @truncate(self.program_number);
+        pat_sec[10] = 0xE0 | @as(u8, @truncate(self.pmt_pid >> 8));
+        pat_sec[11] = @truncate(self.pmt_pid);
+        const pat_crc = mpeg2Crc32(pat_sec[0..12]);
+        std.mem.writeInt(u32, pat_sec[12..16], pat_crc, .big);
+
+        try self.emitSectionPacket(PID.PAT, pat_sec[0..16], &self.pat_cc);
+
+        // PMT section
+        var pmt_sec: [180]u8 = undefined;
+        const streams_bytes: usize = self.streams.items.len * 5;
+        const pmt_section_len: u16 = @intCast(9 + streams_bytes + 4);
+        pmt_sec[0] = 0x02; // table_id = PMT
+        pmt_sec[1] = 0xB0 | @as(u8, @truncate(pmt_section_len >> 8));
+        pmt_sec[2] = @truncate(pmt_section_len);
+        pmt_sec[3] = @truncate(self.program_number >> 8);
+        pmt_sec[4] = @truncate(self.program_number);
+        pmt_sec[5] = 0xC1; // version=0, current_next=1
+        pmt_sec[6] = 0x00;
+        pmt_sec[7] = 0x00;
+        pmt_sec[8] = 0xE0 | @as(u8, @truncate(self.pcr_pid >> 8));
+        pmt_sec[9] = @truncate(self.pcr_pid);
+        pmt_sec[10] = 0xF0; // program_info_length = 0
+        pmt_sec[11] = 0x00;
+
+        var pos: usize = 12;
+        for (self.streams.items) |s| {
+            pmt_sec[pos] = @intFromEnum(s.stream_type);
+            pmt_sec[pos + 1] = 0xE0 | @as(u8, @truncate(s.pid >> 8));
+            pmt_sec[pos + 2] = @truncate(s.pid);
+            pmt_sec[pos + 3] = 0xF0; // es_info_length = 0
+            pmt_sec[pos + 4] = 0x00;
+            pos += 5;
+        }
+        const pmt_crc = mpeg2Crc32(pmt_sec[0..pos]);
+        std.mem.writeInt(u32, pmt_sec[pos..][0..4], pmt_crc, .big);
+        pos += 4;
+
+        try self.emitSectionPacket(self.pmt_pid, pmt_sec[0..pos], &self.pmt_cc);
+    }
+
+    fn emitSectionPacket(self: *TsMuxer, pid: u16, section: []const u8, cc: *u4) !void {
+        var pkt: [TS_PACKET_SIZE]u8 = @splat(0xFF);
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = 0x40 | @as(u8, @truncate(pid >> 8)); // PUSI = 1
+        pkt[2] = @truncate(pid);
+        pkt[3] = 0x10 | @as(u8, cc.*); // payload only
+        cc.* +%= 1;
+        pkt[4] = 0x00; // pointer_field = 0
+        const copy_len = @min(section.len, TS_PACKET_SIZE - 5);
+        @memcpy(pkt[5 .. 5 + copy_len], section[0..copy_len]);
+        try self.buffer.appendSlice(self.allocator, &pkt);
+    }
+
+    /// Packetize an elementary stream payload into PES + 188-byte TS packets.
+    pub fn writePes(self: *TsMuxer, pid: u16, pts_90khz: u64, payload: []const u8) !void {
+        const stream = blk: {
+            for (self.streams.items) |*s| {
+                if (s.pid == pid) break :blk s;
+            }
+            return error.UnknownPid;
+        };
+
+        // Build PES header (14 bytes: 6-byte start + 3-byte flags + 5-byte PTS)
+        var pes_hdr: [14]u8 = undefined;
+        pes_hdr[0] = 0x00;
+        pes_hdr[1] = 0x00;
+        pes_hdr[2] = 0x01;
+        pes_hdr[3] = stream.stream_id;
+        const pes_len: u16 = if (payload.len + 8 <= 0xFFFF) @intCast(payload.len + 8) else 0;
+        std.mem.writeInt(u16, pes_hdr[4..6], pes_len, .big);
+        pes_hdr[6] = 0x80; // marker bits '10'
+        pes_hdr[7] = 0x80; // PTS present
+        pes_hdr[8] = 5; // PES_header_data_length
+        const pts: u33 = @truncate(pts_90khz);
+        pes_hdr[9] = 0x21 | @as(u8, @truncate((pts >> 29) & 0x0E));
+        pes_hdr[10] = @truncate(pts >> 22);
+        pes_hdr[11] = 0x01 | @as(u8, @truncate((pts >> 14) & 0xFE));
+        pes_hdr[12] = @truncate(pts >> 7);
+        pes_hdr[13] = 0x01 | @as(u8, @truncate((pts << 1) & 0xFE));
+
+        var pes_buf = try self.allocator.alloc(u8, pes_hdr.len + payload.len);
+        defer self.allocator.free(pes_buf);
+        @memcpy(pes_buf[0..pes_hdr.len], &pes_hdr);
+        @memcpy(pes_buf[pes_hdr.len..], payload);
+
+        var offset: usize = 0;
+        var first = true;
+        while (offset < pes_buf.len) {
+            var pkt: [TS_PACKET_SIZE]u8 = @splat(0xFF);
+            const rem = pes_buf.len - offset;
+            pkt[0] = TS_SYNC_BYTE;
+            pkt[1] = (if (first) @as(u8, 0x40) else 0x00) | @as(u8, @truncate(pid >> 8));
+            pkt[2] = @truncate(pid);
+
+            if (rem >= TS_PACKET_SIZE - 4) {
+                pkt[3] = 0x10 | @as(u8, stream.cc);
+                @memcpy(pkt[4..], pes_buf[offset .. offset + (TS_PACKET_SIZE - 4)]);
+                offset += TS_PACKET_SIZE - 4;
+            } else {
+                const pad_total = (TS_PACKET_SIZE - 4) - rem;
+                pkt[3] = 0x30 | @as(u8, stream.cc); // adaptation + payload
+                pkt[4] = @intCast(pad_total - 1);
+                if (pad_total >= 2) pkt[5] = 0x00; // adaptation flags
+                @memcpy(pkt[TS_PACKET_SIZE - rem ..], pes_buf[offset..]);
+                offset += rem;
+            }
+
+            stream.cc +%= 1;
+            first = false;
+            try self.buffer.appendSlice(self.allocator, &pkt);
+        }
+    }
+
+    pub fn getData(self: *const TsMuxer) []const u8 {
+        return self.buffer.items;
+    }
+};
+
+// ============================================================================
 // Tests
 // ============================================================================
+
+test "TsMuxer round-trips PAT, PMT, and PES streams with TsReader" {
+    const allocator = std.testing.allocator;
+    var muxer = TsMuxer.init(allocator);
+    defer muxer.deinit();
+
+    const vid_pid = try muxer.addStream(.h264);
+    const aud_pid = try muxer.addStream(.aac);
+    try muxer.writeTables();
+    try muxer.writePes(vid_pid, 90_000, &.{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88 });
+    try muxer.writePes(aud_pid, 90_000, &.{ 0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC });
+
+    const data = muxer.getData();
+    try std.testing.expectEqual(@as(usize, 0), data.len % TS_PACKET_SIZE);
+    try std.testing.expect(isMpegTs(data));
+
+    var reader = try TsReader.init(data, allocator);
+    defer reader.deinit();
+    try reader.parseTables();
+
+    const pat = reader.pat orelse return error.MissingPat;
+    try std.testing.expectEqual(@as(usize, 1), pat.programs.items.len);
+    const pmt = reader.pmts.get(pat.programs.items[0].pid) orelse return error.MissingPmt;
+    try std.testing.expectEqual(@as(usize, 2), pmt.streams.items.len);
+    try std.testing.expectEqual(StreamType.h264, pmt.streams.items[0].stream_type);
+    try std.testing.expectEqual(StreamType.aac, pmt.streams.items[1].stream_type);
+}
 
 test "TS packet header parsing" {
     const testing = std.testing;

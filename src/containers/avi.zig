@@ -428,3 +428,288 @@ pub fn isAvi(data: []const u8) bool {
 
     return riff_fourcc == .riff and form_type == .avi;
 }
+
+// ============================================================================
+// AVI Muxer / Writer
+// ============================================================================
+
+pub const AviWriter = struct {
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    video_fourcc: [4]u8,
+    has_audio: bool = false,
+    audio_sample_rate: u32 = 0,
+    audio_channels: u16 = 0,
+    audio_bits: u16 = 16,
+    video_frames: u32 = 0,
+    audio_bytes: u32 = 0,
+    movi_payload: std.ArrayList(u8),
+    index: std.ArrayList(Avi.IndexEntry),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        video_fourcc: [4]u8,
+    ) AviWriter {
+        return .{
+            .allocator = allocator,
+            .width = width,
+            .height = height,
+            .fps_num = fps_num,
+            .fps_den = fps_den,
+            .video_fourcc = video_fourcc,
+            .movi_payload = .empty,
+            .index = .empty,
+        };
+    }
+
+    pub fn deinit(self: *AviWriter) void {
+        self.movi_payload.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+    }
+
+    pub fn enableAudio(self: *AviWriter, sample_rate: u32, channels: u16, bits_per_sample: u16) void {
+        self.has_audio = true;
+        self.audio_sample_rate = sample_rate;
+        self.audio_channels = channels;
+        self.audio_bits = bits_per_sample;
+    }
+
+    pub fn writeVideoFrame(self: *AviWriter, data: []const u8, is_keyframe: bool) !void {
+        const chunk_offset: u32 = @intCast(self.movi_payload.items.len + 4); // offset from 'movi'
+        try self.movi_payload.appendSlice(self.allocator, "00dc");
+        var sz: [4]u8 = undefined;
+        std.mem.writeInt(u32, &sz, @intCast(data.len), .little);
+        try self.movi_payload.appendSlice(self.allocator, &sz);
+        try self.movi_payload.appendSlice(self.allocator, data);
+        if ((data.len & 1) != 0) try self.movi_payload.append(self.allocator, 0);
+
+        try self.index.append(self.allocator, .{
+            .chunk_id = "00dc".*,
+            .flags = if (is_keyframe) 0x10 else 0x00,
+            .offset = chunk_offset,
+            .size = @intCast(data.len),
+        });
+        self.video_frames += 1;
+    }
+
+    pub fn writeAudioChunk(self: *AviWriter, data: []const u8) !void {
+        const chunk_offset: u32 = @intCast(self.movi_payload.items.len + 4);
+        try self.movi_payload.appendSlice(self.allocator, "01wb");
+        var sz: [4]u8 = undefined;
+        std.mem.writeInt(u32, &sz, @intCast(data.len), .little);
+        try self.movi_payload.appendSlice(self.allocator, &sz);
+        try self.movi_payload.appendSlice(self.allocator, data);
+        if ((data.len & 1) != 0) try self.movi_payload.append(self.allocator, 0);
+
+        try self.index.append(self.allocator, .{
+            .chunk_id = "01wb".*,
+            .flags = 0x10,
+            .offset = chunk_offset,
+            .size = @intCast(data.len),
+        });
+        self.audio_bytes += @intCast(data.len);
+    }
+
+    fn appendU16Le(allocator: std.mem.Allocator, list: *std.ArrayList(u8), v: u16) !void {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, v, .little);
+        try list.appendSlice(allocator, &b);
+    }
+
+    fn appendU32Le(allocator: std.mem.Allocator, list: *std.ArrayList(u8), v: u32) !void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        try list.appendSlice(allocator, &b);
+    }
+
+    fn appendI32Le(allocator: std.mem.Allocator, list: *std.ArrayList(u8), v: i32) !void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(i32, &b, v, .little);
+        try list.appendSlice(allocator, &b);
+    }
+
+    pub fn finalize(self: *const AviWriter) ![]u8 {
+        var hdrl: std.ArrayList(u8) = .empty;
+        defer hdrl.deinit(self.allocator);
+
+        // avih (56 bytes)
+        const us_per_frame: u32 = if (self.fps_num > 0)
+            @intCast((@as(u64, self.fps_den) * 1_000_000) / self.fps_num)
+        else
+            33_333;
+        const stream_count: u32 = if (self.has_audio) 2 else 1;
+
+        try hdrl.appendSlice(self.allocator, "avih");
+        try appendU32Le(self.allocator, &hdrl, 56);
+        try appendU32Le(self.allocator, &hdrl, us_per_frame);
+        try appendU32Le(self.allocator, &hdrl, 0); // max_bytes_per_sec
+        try appendU32Le(self.allocator, &hdrl, 0); // padding
+        try appendU32Le(self.allocator, &hdrl, 0x10); // AVIF_HASINDEX
+        try appendU32Le(self.allocator, &hdrl, self.video_frames);
+        try appendU32Le(self.allocator, &hdrl, 0); // initial_frames
+        try appendU32Le(self.allocator, &hdrl, stream_count);
+        try appendU32Le(self.allocator, &hdrl, 0); // suggested_buffer_size
+        try appendU32Le(self.allocator, &hdrl, self.width);
+        try appendU32Le(self.allocator, &hdrl, self.height);
+        for (0..4) |_| try appendU32Le(self.allocator, &hdrl, 0);
+
+        // Video LIST strl
+        var v_strl: std.ArrayList(u8) = .empty;
+        defer v_strl.deinit(self.allocator);
+        // strh (56 bytes)
+        try v_strl.appendSlice(self.allocator, "strh");
+        try appendU32Le(self.allocator, &v_strl, 56);
+        try v_strl.appendSlice(self.allocator, "vids");
+        try v_strl.appendSlice(self.allocator, &self.video_fourcc);
+        try appendU32Le(self.allocator, &v_strl, 0); // flags
+        try appendU16Le(self.allocator, &v_strl, 0); // priority
+        try appendU16Le(self.allocator, &v_strl, 0); // language
+        try appendU32Le(self.allocator, &v_strl, 0); // initial_frames
+        try appendU32Le(self.allocator, &v_strl, self.fps_den);
+        try appendU32Le(self.allocator, &v_strl, self.fps_num);
+        try appendU32Le(self.allocator, &v_strl, 0); // start
+        try appendU32Le(self.allocator, &v_strl, self.video_frames);
+        try appendU32Le(self.allocator, &v_strl, 0); // suggested_buffer_size
+        try appendU32Le(self.allocator, &v_strl, 10000); // quality
+        try appendU32Le(self.allocator, &v_strl, 0); // sample_size
+        try appendU16Le(self.allocator, &v_strl, 0);
+        try appendU16Le(self.allocator, &v_strl, 0);
+        try appendU16Le(self.allocator, &v_strl, @intCast(self.width));
+        try appendU16Le(self.allocator, &v_strl, @intCast(self.height));
+
+        // strf BITMAPINFOHEADER (40 bytes)
+        try v_strl.appendSlice(self.allocator, "strf");
+        try appendU32Le(self.allocator, &v_strl, 40);
+        try appendU32Le(self.allocator, &v_strl, 40);
+        try appendI32Le(self.allocator, &v_strl, @intCast(self.width));
+        try appendI32Le(self.allocator, &v_strl, @intCast(self.height));
+        try appendU16Le(self.allocator, &v_strl, 1); // planes
+        try appendU16Le(self.allocator, &v_strl, 24); // bit_count
+        try v_strl.appendSlice(self.allocator, &self.video_fourcc);
+        try appendU32Le(self.allocator, &v_strl, self.width * self.height * 3);
+        try appendI32Le(self.allocator, &v_strl, 0);
+        try appendI32Le(self.allocator, &v_strl, 0);
+        try appendU32Le(self.allocator, &v_strl, 0);
+        try appendU32Le(self.allocator, &v_strl, 0);
+
+        try hdrl.appendSlice(self.allocator, "LIST");
+        try appendU32Le(self.allocator, &hdrl, @intCast(4 + v_strl.items.len));
+        try hdrl.appendSlice(self.allocator, "strl");
+        try hdrl.appendSlice(self.allocator, v_strl.items);
+
+        // Optional Audio LIST strl
+        if (self.has_audio) {
+            var a_strl: std.ArrayList(u8) = .empty;
+            defer a_strl.deinit(self.allocator);
+            const block_align: u16 = self.audio_channels * (self.audio_bits / 8);
+            const avg_bps: u32 = self.audio_sample_rate * block_align;
+
+            try a_strl.appendSlice(self.allocator, "strh");
+            try appendU32Le(self.allocator, &a_strl, 56);
+            try a_strl.appendSlice(self.allocator, "auds");
+            try a_strl.appendSlice(self.allocator, &.{ 0, 0, 0, 0 });
+            try appendU32Le(self.allocator, &a_strl, 0);
+            try appendU16Le(self.allocator, &a_strl, 0);
+            try appendU16Le(self.allocator, &a_strl, 0);
+            try appendU32Le(self.allocator, &a_strl, 0);
+            try appendU32Le(self.allocator, &a_strl, block_align);
+            try appendU32Le(self.allocator, &a_strl, avg_bps);
+            try appendU32Le(self.allocator, &a_strl, 0);
+            try appendU32Le(self.allocator, &a_strl, if (block_align > 0) self.audio_bytes / block_align else 0);
+            try appendU32Le(self.allocator, &a_strl, 0);
+            try appendU32Le(self.allocator, &a_strl, 0);
+            try appendU32Le(self.allocator, &a_strl, block_align);
+            for (0..4) |_| try appendU16Le(self.allocator, &a_strl, 0);
+
+            try a_strl.appendSlice(self.allocator, "strf");
+            try appendU32Le(self.allocator, &a_strl, 18);
+            try appendU16Le(self.allocator, &a_strl, 1); // PCM
+            try appendU16Le(self.allocator, &a_strl, self.audio_channels);
+            try appendU32Le(self.allocator, &a_strl, self.audio_sample_rate);
+            try appendU32Le(self.allocator, &a_strl, avg_bps);
+            try appendU16Le(self.allocator, &a_strl, block_align);
+            try appendU16Le(self.allocator, &a_strl, self.audio_bits);
+            try appendU16Le(self.allocator, &a_strl, 0);
+
+            try hdrl.appendSlice(self.allocator, "LIST");
+            try appendU32Le(self.allocator, &hdrl, @intCast(4 + a_strl.items.len));
+            try hdrl.appendSlice(self.allocator, "strl");
+            try hdrl.appendSlice(self.allocator, a_strl.items);
+        }
+
+        // Assemble final RIFF AVI file
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+
+        const idx_bytes: u32 = @intCast(self.index.items.len * 16);
+        const riff_body_size: u32 = @intCast(
+            4 + // "AVI "
+                8 + 4 + hdrl.items.len +
+                8 + 4 + self.movi_payload.items.len +
+                8 + idx_bytes,
+        );
+
+        try out.appendSlice(self.allocator, "RIFF");
+        try appendU32Le(self.allocator, &out, riff_body_size);
+        try out.appendSlice(self.allocator, "AVI ");
+
+        // LIST hdrl
+        try out.appendSlice(self.allocator, "LIST");
+        try appendU32Le(self.allocator, &out, @intCast(4 + hdrl.items.len));
+        try out.appendSlice(self.allocator, "hdrl");
+        try out.appendSlice(self.allocator, hdrl.items);
+
+        // LIST movi
+        try out.appendSlice(self.allocator, "LIST");
+        try appendU32Le(self.allocator, &out, @intCast(4 + self.movi_payload.items.len));
+        try out.appendSlice(self.allocator, "movi");
+        try out.appendSlice(self.allocator, self.movi_payload.items);
+
+        // idx1
+        try out.appendSlice(self.allocator, "idx1");
+        try appendU32Le(self.allocator, &out, idx_bytes);
+        for (self.index.items) |entry| {
+            try out.appendSlice(self.allocator, &entry.chunk_id);
+            try appendU32Le(self.allocator, &out, entry.flags);
+            try appendU32Le(self.allocator, &out, entry.offset);
+            try appendU32Le(self.allocator, &out, entry.size);
+        }
+
+        return out.toOwnedSlice(self.allocator);
+    }
+};
+
+test "AviWriter round-trips video and audio streams with AviReader" {
+    const allocator = std.testing.allocator;
+    var writer = AviWriter.init(allocator, 320, 240, 30, 1, "MJPG".*);
+    defer writer.deinit();
+    writer.enableAudio(44_100, 2, 16);
+
+    try writer.writeVideoFrame(&.{ 0xFF, 0xD8, 0xFF, 0xD9 }, true);
+    try writer.writeAudioChunk(&.{ 0x01, 0x00, 0x02, 0x00 });
+    try writer.writeVideoFrame(&.{ 0xFF, 0xD8, 0x00, 0xFF, 0xD9 }, true);
+
+    const bytes = try writer.finalize();
+    defer allocator.free(bytes);
+
+    try std.testing.expect(isAvi(bytes));
+    var reader = try AviReader.init(allocator, bytes);
+    defer reader.deinit();
+
+    const mh = reader.main_header orelse return error.MissingMainHeader;
+    try std.testing.expectEqual(@as(u32, 320), mh.width);
+    try std.testing.expectEqual(@as(u32, 240), mh.height);
+    try std.testing.expectEqual(@as(u32, 2), mh.total_frames);
+    try std.testing.expectEqual(@as(usize, 1), reader.video_streams.items.len);
+    try std.testing.expectEqual(@as(usize, 1), reader.audio_streams.items.len);
+    try std.testing.expectEqualStrings("MJPG", &reader.video_streams.items[0].format.compression);
+    try std.testing.expectEqual(@as(u32, 44_100), reader.audio_streams.items[0].format.samples_per_sec);
+    try std.testing.expectEqual(@as(usize, 3), reader.index_entries.items.len);
+}
