@@ -87,12 +87,12 @@ pub const Level = enum(u5) {
     _,
 
     pub fn getMajor(self: Level) u8 {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return 2 + val / 4;
     }
 
     pub fn getMinor(self: Level) u8 {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return val % 4;
     }
 };
@@ -256,8 +256,8 @@ pub const Av1CRecord = struct {
         }
 
         const byte1 = data[1];
-        const seq_profile: Profile = @enumFromInt(@as(u3, @truncate(byte1 >> 5)));
-        const seq_level_idx_0: Level = @enumFromInt(@as(u5, @truncate(byte1 & 0x1F)));
+        const seq_profile: Profile = @fromBackingInt(@intCast(@as(u3, @truncate(byte1 >> 5))));
+        const seq_level_idx_0: Level = @fromBackingInt(@intCast(@as(u5, @truncate(byte1 & 0x1F))));
 
         const byte2 = data[2];
         const seq_tier_0: u1 = @intCast(byte2 >> 7);
@@ -340,7 +340,7 @@ pub const ObuParser = struct {
             return VideoError.InvalidHeader;
         }
 
-        const obu_type: ObuType = @enumFromInt(@as(u4, @truncate((header_byte >> 3) & 0x0F)));
+        const obu_type: ObuType = @fromBackingInt(@intCast(@as(u4, @truncate((header_byte >> 3) & 0x0F))));
         const extension_flag = ((header_byte >> 2) & 1) != 0;
         const has_size_field = ((header_byte >> 1) & 1) != 0;
 

@@ -84,7 +84,7 @@ pub const NalUnitType = enum(u6) {
     unspec63 = 63,
 
     pub fn isVcl(self: NalUnitType) bool {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return val <= 31;
     }
 
@@ -93,7 +93,7 @@ pub const NalUnitType = enum(u6) {
     }
 
     pub fn isIrap(self: NalUnitType) bool {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return val >= 16 and val <= 23;
     }
 
@@ -102,7 +102,7 @@ pub const NalUnitType = enum(u6) {
     }
 
     pub fn isReference(self: NalUnitType) bool {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         // Odd numbers in VCL range are reference pictures
         return val <= 31 and (val % 2 == 1);
     }
@@ -151,7 +151,7 @@ pub const NalUnitHeader = struct {
 
         return Self{
             .forbidden_zero_bit = @intCast((byte0 >> 7) & 0x01),
-            .nal_unit_type = @enumFromInt(@as(u6, @truncate((byte0 >> 1) & 0x3F))),
+            .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate((byte0 >> 1) & 0x3F)))),
             .nuh_layer_id = @intCast(((byte0 & 0x01) << 5) | ((byte1 >> 3) & 0x1F)),
             .nuh_temporal_id_plus1 = @intCast(byte1 & 0x07),
         };
@@ -160,7 +160,7 @@ pub const NalUnitHeader = struct {
     pub fn toBytes(self: *const Self) [2]u8 {
         return .{
             (@as(u8, self.forbidden_zero_bit) << 7) |
-                (@as(u8, @intFromEnum(self.nal_unit_type)) << 1) |
+                (@as(u8, @backingInt(self.nal_unit_type)) << 1) |
                 @as(u8, self.nuh_layer_id >> 5),
             (@as(u8, self.nuh_layer_id & 0x1F) << 3) |
                 @as(u8, self.nuh_temporal_id_plus1),
@@ -204,7 +204,7 @@ pub const ProfileTierLevel = struct {
 
         if (profile_present) {
             ptl.general_profile_space = @intCast(try reader.readBits(2));
-            ptl.general_tier_flag = @enumFromInt(try reader.readBit());
+            ptl.general_tier_flag = @fromBackingInt(@intCast(try reader.readBit()));
             ptl.general_profile_idc = @intCast(try reader.readBits(5));
             ptl.general_profile_compatibility_flags = try reader.readBits(32);
             ptl.general_progressive_source_flag = try reader.readBit() == 1;
@@ -520,7 +520,7 @@ pub const HvccRecord = struct {
 
             var array = NalArray{
                 .array_completeness = ((data[offset] >> 7) & 0x01) == 1,
-                .nal_unit_type = @enumFromInt(@as(u6, @truncate(data[offset] & 0x3F))),
+                .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate(data[offset] & 0x3F)))),
                 .nal_units = .empty,
             };
             offset += 1;

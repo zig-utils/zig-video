@@ -223,7 +223,7 @@ pub const MjpegParser = struct {
             }
 
             const marker: u16 = 0xFF00 | @as(u16, marker_byte);
-            if (marker == @intFromEnum(Mjpeg.Marker.sof0) or marker == @intFromEnum(Mjpeg.Marker.sof2)) {
+            if (marker == @backingInt(Mjpeg.Marker.sof0) or marker == @backingInt(Mjpeg.Marker.sof2)) {
                 return try parseSof(data[offset .. offset + segment_length]);
             }
 
@@ -924,10 +924,14 @@ pub const MjpegEncoder = struct {
         // SOI + APP0 (JFIF 1.01)
         try out.appendSlice(self.allocator, &.{
             0xFF, 0xD8,
-            0xFF, 0xE0, 0x00, 16,
-            'J',  'F',  'I',  'F', 0x00,
-            0x01, 0x01, 0x00,
-            0x00, 0x01, 0x00, 0x01,
+            0xFF, 0xE0,
+            0x00, 16,
+            'J',  'F',
+            'I',  'F',
+            0x00, 0x01,
+            0x01, 0x00,
+            0x00, 0x01,
+            0x00, 0x01,
             0x00, 0x00,
         });
 
@@ -947,13 +951,10 @@ pub const MjpegEncoder = struct {
 
         // SOF0 (Baseline DCT, 8-bit, 3 components YCbCr)
         try out.appendSlice(self.allocator, &.{
-            0xFF, 0xC0, 0x00, 17, 8,
-            @truncate(height >> 8), @truncate(height),
-            @truncate(width >> 8),  @truncate(width),
-            3,
-            1, y_hv, 0,
-            2, 0x11, 1,
-            3, 0x11, 1,
+            0xFF,                   0xC0,              0x00,                  17,               8,
+            @truncate(height >> 8), @truncate(height), @truncate(width >> 8), @truncate(width), 3,
+            1,                      y_hv,              0,                     2,                0x11,
+            1,                      3,                 0x11,                  1,
         });
 
         // DHT (DC0, AC0, DC1, AC1)
@@ -965,11 +966,9 @@ pub const MjpegEncoder = struct {
         // SOS
         try out.appendSlice(self.allocator, &.{
             0xFF, 0xDA, 0x00, 12,
-            3,
-            1, 0x00,
-            2, 0x11,
-            3, 0x11,
-            0x00, 0x3F, 0x00,
+            3,    1,    0x00, 2,
+            0x11, 3,    0x11, 0x00,
+            0x3F, 0x00,
         });
 
         // Encode MCUs

@@ -45,7 +45,7 @@ pub const NalUnitType = enum(u5) {
     _,
 
     pub fn isVcl(self: NalUnitType) bool {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return val >= 1 and val <= 5;
     }
 
@@ -70,7 +70,7 @@ pub const SliceType = enum(u8) {
     _,
 
     pub fn isIntra(self: SliceType) bool {
-        const val = @intFromEnum(self);
+        const val = @backingInt(self);
         return val == 2 or val == 4 or val == 7 or val == 9;
     }
 };
@@ -137,14 +137,14 @@ pub const NalUnitHeader = struct {
         return Self{
             .forbidden_zero_bit = @intCast((byte >> 7) & 0x01),
             .nal_ref_idc = @intCast((byte >> 5) & 0x03),
-            .nal_unit_type = @enumFromInt(@as(u5, @truncate(byte & 0x1F))),
+            .nal_unit_type = @fromBackingInt(@intCast(@as(u5, @truncate(byte & 0x1F)))),
         };
     }
 
     pub fn toByte(self: *const Self) u8 {
         return (@as(u8, self.forbidden_zero_bit) << 7) |
             (@as(u8, self.nal_ref_idc) << 5) |
-            @as(u8, @intFromEnum(self.nal_unit_type));
+            @as(u8, @backingInt(self.nal_unit_type));
     }
 
     pub fn isReference(self: *const Self) bool {
