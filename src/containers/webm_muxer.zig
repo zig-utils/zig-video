@@ -219,7 +219,7 @@ pub const WebmMuxer = struct {
 
             try writeUintElement(self.allocator, &entry_body, 0xD7, track.number);
             try writeUintElement(self.allocator, &entry_body, 0x73C5, track.uid);
-            try writeUintElement(self.allocator, &entry_body, 0x83, @intFromEnum(track.track_type));
+            try writeUintElement(self.allocator, &entry_body, 0x83, @backingInt(track.track_type));
             try writeStringElement(self.allocator, &entry_body, 0x86, track.codec_id);
             if (track.codec_private) |cp| {
                 try writeMasterElement(self.allocator, &entry_body, 0x63A2, cp);

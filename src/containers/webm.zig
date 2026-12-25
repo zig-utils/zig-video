@@ -147,7 +147,7 @@ pub const ElementId = enum(u32) {
     _,
 
     pub fn isKnown(id: u32) bool {
-        return @as(?ElementId, @enumFromInt(id)) != null;
+        return @as(?ElementId, @fromBackingInt(@intCast(id))) != null;
     }
 };
 
@@ -346,7 +346,7 @@ pub const WebmReader = struct {
     fn parse(self: *Self) !void {
         // Parse EBML header
         const ebml_element = try self.readElement();
-        if (ebml_element.id != @intFromEnum(ElementId.ebml)) {
+        if (ebml_element.id != @backingInt(ElementId.ebml)) {
             return VideoError.InvalidMagicBytes;
         }
 
@@ -355,7 +355,7 @@ pub const WebmReader = struct {
 
         // Parse Segment
         const segment_element = try self.readElement();
-        if (segment_element.id != @intFromEnum(ElementId.segment)) {
+        if (segment_element.id != @backingInt(ElementId.segment)) {
             return VideoError.InvalidContainer;
         }
 
@@ -371,7 +371,7 @@ pub const WebmReader = struct {
             const element = self.readElement() catch break;
             const element_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .info => try self.parseSegmentInfo(element),
                 .tracks => try self.parseTracks(element),
                 .cues => try self.parseCues(element),
@@ -393,7 +393,7 @@ pub const WebmReader = struct {
             const element = try self.readElement();
             const data_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .timecode_scale => {
                     self.segment_info.timecode_scale = try self.readUint(element.size);
                 },
@@ -425,7 +425,7 @@ pub const WebmReader = struct {
         while (self.pos < end) {
             const element = try self.readElement();
 
-            if (@as(ElementId, @enumFromInt(element.id)) == .track_entry) {
+            if (@as(ElementId, @fromBackingInt(@intCast(element.id))) == .track_entry) {
                 const track = try self.parseTrackEntry(element);
                 try self.tracks.append(self.allocator, track);
             } else {
@@ -459,7 +459,7 @@ pub const WebmReader = struct {
             const element = try self.readElement();
             const data_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .track_number => {
                     track.track_number = try self.readUint(element.size);
                 },
@@ -468,7 +468,7 @@ pub const WebmReader = struct {
                 },
                 .track_type => {
                     const type_val = try self.readUint(element.size);
-                    track.track_type = @enumFromInt(@as(u8, @intCast(type_val)));
+                    track.track_type = @fromBackingInt(@intCast(@as(u8, @intCast(type_val))));
                 },
                 .codec_id => {
                     track.codec_id = try self.readString(element.size);
@@ -528,7 +528,7 @@ pub const WebmReader = struct {
             const element = try self.readElement();
             const data_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .pixel_width => {
                     video.pixel_width = @intCast(try self.readUint(element.size));
                 },
@@ -573,7 +573,7 @@ pub const WebmReader = struct {
             const element = try self.readElement();
             const data_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .sampling_frequency => {
                     audio.sampling_frequency = try self.readFloat(element.size);
                 },
@@ -601,7 +601,7 @@ pub const WebmReader = struct {
         while (self.pos < end) {
             const element = try self.readElement();
 
-            if (@as(ElementId, @enumFromInt(element.id)) == .cue_point) {
+            if (@as(ElementId, @fromBackingInt(@intCast(element.id))) == .cue_point) {
                 const cue = try self.parseCuePoint(element);
                 try self.cue_points.append(self.allocator, cue);
             } else {
@@ -626,7 +626,7 @@ pub const WebmReader = struct {
             const element = try self.readElement();
             const data_end = @as(usize, @intCast(element.data_offset + element.size));
 
-            switch (@as(ElementId, @enumFromInt(element.id))) {
+            switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .cue_time => {
                     cue.time = try self.readUint(element.size);
                 },
@@ -637,7 +637,7 @@ pub const WebmReader = struct {
                         const pos_element = try self.readElement();
                         const pos_data_end = @as(usize, @intCast(pos_element.data_offset + pos_element.size));
 
-                        switch (@as(ElementId, @enumFromInt(pos_element.id))) {
+                        switch (@as(ElementId, @fromBackingInt(@intCast(pos_element.id)))) {
                             .cue_track => {
                                 cue.track = try self.readUint(pos_element.size);
                             },
@@ -866,15 +866,15 @@ pub fn isMatroska(data: []const u8) bool {
 // ============================================================================
 
 test "ElementId values" {
-    try std.testing.expectEqual(@as(u32, 0x1A45DFA3), @intFromEnum(ElementId.ebml));
-    try std.testing.expectEqual(@as(u32, 0x18538067), @intFromEnum(ElementId.segment));
-    try std.testing.expectEqual(@as(u32, 0x1654AE6B), @intFromEnum(ElementId.tracks));
+    try std.testing.expectEqual(@as(u32, 0x1A45DFA3), @backingInt(ElementId.ebml));
+    try std.testing.expectEqual(@as(u32, 0x18538067), @backingInt(ElementId.segment));
+    try std.testing.expectEqual(@as(u32, 0x1654AE6B), @backingInt(ElementId.tracks));
 }
 
 test "TrackType values" {
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(TrackType.video));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(TrackType.audio));
-    try std.testing.expectEqual(@as(u8, 17), @intFromEnum(TrackType.subtitle));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(TrackType.video));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(TrackType.audio));
+    try std.testing.expectEqual(@as(u8, 17), @backingInt(TrackType.subtitle));
 }
 
 test "isWebm detection" {

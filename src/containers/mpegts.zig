@@ -432,7 +432,7 @@ pub const TsReader = struct {
             if (offset + 5 + es_info_length > section_end) break;
 
             try pmt.streams.append(self.allocator, .{
-                .stream_type = @enumFromInt(stream_type_raw),
+                .stream_type = @fromBackingInt(@intCast(stream_type_raw)),
                 .pid = es_pid,
             });
 
@@ -600,7 +600,7 @@ pub const TsMuxer = struct {
 
         var pos: usize = 12;
         for (self.streams.items) |s| {
-            pmt_sec[pos] = @intFromEnum(s.stream_type);
+            pmt_sec[pos] = @backingInt(s.stream_type);
             pmt_sec[pos + 1] = 0xE0 | @as(u8, @truncate(s.pid >> 8));
             pmt_sec[pos + 2] = @truncate(s.pid);
             pmt_sec[pos + 3] = 0xF0; // es_info_length = 0

@@ -194,7 +194,7 @@ pub const PartitionPack = struct {
         };
 
         // Parse partition pack values
-        const status: PartitionStatus = @enumFromInt(data[16]);
+        const status: PartitionStatus = @fromBackingInt(@intCast(data[16]));
         const major = std.mem.readInt(u16, data[17..19], .big);
         const minor = std.mem.readInt(u16, data[19..21], .big);
         const kag = std.mem.readInt(u32, data[21..25], .big);
