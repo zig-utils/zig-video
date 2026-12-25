@@ -219,16 +219,30 @@ pub const ProfileTierLevel = struct {
 
         ptl.general_level_idc = @intCast(try reader.readBits(8));
 
-        // Skip sub-layer info
+        // Skip sub-layer info per ITU-T H.265 7.3.3 (profile_tier_level)
         if (max_sub_layers > 1) {
-            var i: u8 = 0;
-            while (i < max_sub_layers - 1) : (i += 1) {
-                _ = try reader.readBit(); // sub_layer_profile_present_flag
-                _ = try reader.readBit(); // sub_layer_level_present_flag
+            const sub_count: usize = @min(@as(usize, max_sub_layers - 1), 7);
+            var sub_profile_present: [7]bool = @splat(false);
+            var sub_level_present: [7]bool = @splat(false);
+
+            for (0..sub_count) |i| {
+                sub_profile_present[i] = try reader.readBit() == 1;
+                sub_level_present[i] = try reader.readBit() == 1;
             }
-            if (max_sub_layers - 1 < 8) {
-                const padding = (8 - (max_sub_layers - 1)) * 2;
+            if (max_sub_layers > 1 and sub_count < 8) {
+                const padding = (8 - sub_count) * 2;
                 _ = try reader.readBits(@intCast(padding));
+            }
+            for (0..sub_count) |i| {
+                if (sub_profile_present[i]) {
+                    // 2+1+5 + 32 + 4 + 44 = 88 bits
+                    _ = try reader.readBits(32);
+                    _ = try reader.readBits(32);
+                    _ = try reader.readBits(24);
+                }
+                if (sub_level_present[i]) {
+                    _ = try reader.readBits(8);
+                }
             }
         }
 
@@ -261,8 +275,8 @@ pub const Vps = struct {
     vps_video_parameter_set_id: u4,
     vps_base_layer_internal_flag: bool,
     vps_base_layer_available_flag: bool,
-    vps_max_layers: u6,
-    vps_max_sub_layers: u3,
+    vps_max_layers: u8,
+    vps_max_sub_layers: u8,
     vps_temporal_id_nesting_flag: bool,
     profile_tier_level: ProfileTierLevel,
 
@@ -275,8 +289,8 @@ pub const Vps = struct {
             .vps_video_parameter_set_id = @intCast(try reader.readBits(4)),
             .vps_base_layer_internal_flag = try reader.readBit() == 1,
             .vps_base_layer_available_flag = try reader.readBit() == 1,
-            .vps_max_layers = @intCast(try reader.readBits(6) + 1),
-            .vps_max_sub_layers = @intCast(try reader.readBits(3) + 1),
+            .vps_max_layers = @intCast((try reader.readBits(6)) + 1),
+            .vps_max_sub_layers = @intCast((try reader.readBits(3)) + 1),
             .vps_temporal_id_nesting_flag = try reader.readBit() == 1,
             .profile_tier_level = undefined,
         };
@@ -296,7 +310,7 @@ pub const Vps = struct {
 
 pub const Sps = struct {
     sps_video_parameter_set_id: u4,
-    sps_max_sub_layers: u3,
+    sps_max_sub_layers: u8,
     sps_temporal_id_nesting_flag: bool,
     profile_tier_level: ProfileTierLevel,
     sps_seq_parameter_set_id: u8,
@@ -315,12 +329,24 @@ pub const Sps = struct {
 
     const Self = @This();
 
+    fn readUeBounded(reader: *BitstreamReader, max_val: u32) !u32 {
+        const v = try reader.readUE();
+        if (v > max_val) return VideoError.InvalidHeader;
+        return v;
+    }
+
+    fn readSeBounded(reader: *BitstreamReader, min_val: i32, max_val: i32) !i32 {
+        const v = try reader.readSE();
+        if (v < min_val or v > max_val) return VideoError.InvalidHeader;
+        return v;
+    }
+
     pub fn parse(data: []const u8) !Self {
         var reader = BitstreamReader.init(data);
 
         var sps = Self{
             .sps_video_parameter_set_id = @intCast(try reader.readBits(4)),
-            .sps_max_sub_layers = @intCast(try reader.readBits(3) + 1),
+            .sps_max_sub_layers = @intCast((try reader.readBits(3)) + 1),
             .sps_temporal_id_nesting_flag = try reader.readBit() == 1,
             .profile_tier_level = undefined,
             .sps_seq_parameter_set_id = 0,
@@ -340,8 +366,8 @@ pub const Sps = struct {
 
         sps.profile_tier_level = try ProfileTierLevel.parse(&reader, true, sps.sps_max_sub_layers);
 
-        sps.sps_seq_parameter_set_id = @intCast(try reader.readUE());
-        sps.chroma_format_idc = @intCast(try reader.readUE());
+        sps.sps_seq_parameter_set_id = @intCast(try readUeBounded(&reader, 15));
+        sps.chroma_format_idc = @intCast(try readUeBounded(&reader, 3));
 
         if (sps.chroma_format_idc == 3) {
             sps.separate_colour_plane_flag = try reader.readBit() == 1;
@@ -358,25 +384,27 @@ pub const Sps = struct {
             sps.conf_win_bottom_offset = try reader.readUE();
         }
 
-        sps.bit_depth_luma = @intCast(try reader.readUE() + 8);
-        sps.bit_depth_chroma = @intCast(try reader.readUE() + 8);
-        sps.log2_max_pic_order_cnt_lsb = @intCast(try reader.readUE() + 4);
+        sps.bit_depth_luma = @intCast((try readUeBounded(&reader, 8)) + 8);
+        sps.bit_depth_chroma = @intCast((try readUeBounded(&reader, 8)) + 8);
+        sps.log2_max_pic_order_cnt_lsb = @intCast((try readUeBounded(&reader, 12)) + 4);
 
         return sps;
     }
 
     /// Get display width
     pub fn width(self: *const Self) u32 {
-        const sub_width_c: u32 = if (self.chroma_format_idc == 1 or self.chroma_format_idc == 2) 2 else 1;
-        return self.pic_width_in_luma_samples -
-            (self.conf_win_left_offset + self.conf_win_right_offset) * sub_width_c;
+        const sub_width_c: u64 = if (self.chroma_format_idc == 1 or self.chroma_format_idc == 2) 2 else 1;
+        const crop: u64 = (@as(u64, self.conf_win_left_offset) + @as(u64, self.conf_win_right_offset)) * sub_width_c;
+        if (crop >= self.pic_width_in_luma_samples) return 0;
+        return self.pic_width_in_luma_samples - @as(u32, @intCast(crop));
     }
 
     /// Get display height
     pub fn height(self: *const Self) u32 {
-        const sub_height_c: u32 = if (self.chroma_format_idc == 1) 2 else 1;
-        return self.pic_height_in_luma_samples -
-            (self.conf_win_top_offset + self.conf_win_bottom_offset) * sub_height_c;
+        const sub_height_c: u64 = if (self.chroma_format_idc == 1) 2 else 1;
+        const crop: u64 = (@as(u64, self.conf_win_top_offset) + @as(u64, self.conf_win_bottom_offset)) * sub_height_c;
+        if (crop >= self.pic_height_in_luma_samples) return 0;
+        return self.pic_height_in_luma_samples - @as(u32, @intCast(crop));
     }
 
     /// Get pixel format
@@ -425,8 +453,8 @@ pub const Pps = struct {
         var reader = BitstreamReader.init(data);
 
         var pps = Self{
-            .pps_pic_parameter_set_id = @intCast(try reader.readUE()),
-            .pps_seq_parameter_set_id = @intCast(try reader.readUE()),
+            .pps_pic_parameter_set_id = @intCast(try Sps.readUeBounded(&reader, 63)),
+            .pps_seq_parameter_set_id = @intCast(try Sps.readUeBounded(&reader, 15)),
             .dependent_slice_segments_enabled_flag = try reader.readBit() == 1,
             .output_flag_present_flag = try reader.readBit() == 1,
             .num_extra_slice_header_bits = @intCast(try reader.readBits(3)),
@@ -440,9 +468,9 @@ pub const Pps = struct {
             .cu_qp_delta_enabled_flag = false,
         };
 
-        pps.num_ref_idx_l0_default_active = @intCast(try reader.readUE() + 1);
-        pps.num_ref_idx_l1_default_active = @intCast(try reader.readUE() + 1);
-        pps.init_qp = @intCast(try reader.readSE() + 26);
+        pps.num_ref_idx_l0_default_active = @intCast((try Sps.readUeBounded(&reader, 14)) + 1);
+        pps.num_ref_idx_l1_default_active = @intCast((try Sps.readUeBounded(&reader, 14)) + 1);
+        pps.init_qp = @intCast((try Sps.readSeBounded(&reader, -62, 25)) + 26);
         pps.constrained_intra_pred_flag = try reader.readBit() == 1;
         pps.transform_skip_enabled_flag = try reader.readBit() == 1;
         pps.cu_qp_delta_enabled_flag = try reader.readBit() == 1;
@@ -466,8 +494,8 @@ pub const HvccRecord = struct {
     min_spatial_segmentation_idc: u12,
     parallelism_type: u2,
     chroma_format_idc: u2,
-    bit_depth_luma: u3,
-    bit_depth_chroma: u3,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
     avg_frame_rate: u16,
     constant_frame_rate: u2,
     num_temporal_layers: u3,
@@ -500,8 +528,8 @@ pub const HvccRecord = struct {
             .min_spatial_segmentation_idc = @intCast(std.mem.readInt(u16, data[13..15], .big) & 0x0FFF),
             .parallelism_type = @intCast(data[15] & 0x03),
             .chroma_format_idc = @intCast(data[16] & 0x03),
-            .bit_depth_luma = @intCast((data[17] & 0x07) + 8),
-            .bit_depth_chroma = @intCast((data[18] & 0x07) + 8),
+            .bit_depth_luma = (data[17] & 0x07) + 8,
+            .bit_depth_chroma = (data[18] & 0x07) + 8,
             .avg_frame_rate = std.mem.readInt(u16, data[19..21], .big),
             .constant_frame_rate = @intCast((data[21] >> 6) & 0x03),
             .num_temporal_layers = @intCast((data[21] >> 3) & 0x07),
@@ -510,6 +538,7 @@ pub const HvccRecord = struct {
             .nal_arrays = .empty,
             .allocator = allocator,
         };
+        errdefer config.deinit();
 
         const num_arrays = data[22];
         var offset: usize = 23;
@@ -523,6 +552,10 @@ pub const HvccRecord = struct {
                 .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate(data[offset] & 0x3F)))),
                 .nal_units = .empty,
             };
+            errdefer {
+                for (array.nal_units.items) |nalu| allocator.free(nalu);
+                array.nal_units.deinit(allocator);
+            }
             offset += 1;
 
             const num_nalus = std.mem.readInt(u16, data[offset..][0..2], .big);
@@ -533,9 +566,10 @@ pub const HvccRecord = struct {
                 if (offset + 2 > data.len) break;
                 const nalu_len = std.mem.readInt(u16, data[offset..][0..2], .big);
                 offset += 2;
-                if (offset + nalu_len > data.len) break;
+                if (nalu_len > data.len - offset) break;
 
                 const nalu_data = try allocator.dupe(u8, data[offset .. offset + nalu_len]);
+                errdefer allocator.free(nalu_data);
                 try array.nal_units.append(allocator, nalu_data);
                 offset += nalu_len;
             }
@@ -610,14 +644,14 @@ pub const HevcNalIterator = struct {
     }
 
     pub fn next(self: *Self) ?struct { header: NalUnitHeader, data: []const u8 } {
-        // Find start code
-        while (self.offset + 5 < self.data.len) {
+        // Find start code (supports 3-byte 0x000001 and 4-byte 0x00000001, including 2-byte final NALs)
+        while (self.offset + 4 < self.data.len) {
             if (self.data[self.offset] == 0 and
                 self.data[self.offset + 1] == 0)
             {
                 const start_code_len: usize = if (self.data[self.offset + 2] == 1)
                     3
-                else if (self.data[self.offset + 2] == 0 and self.data[self.offset + 3] == 1)
+                else if (self.offset + 3 < self.data.len and self.data[self.offset + 2] == 0 and self.data[self.offset + 3] == 1)
                     4
                 else {
                     self.offset += 1;
@@ -625,21 +659,21 @@ pub const HevcNalIterator = struct {
                 };
 
                 const nal_start = self.offset + start_code_len;
-                if (nal_start + 2 >= self.data.len) return null;
+                if (nal_start + 2 > self.data.len) return null;
 
                 // Find next start code or end
                 var nal_end = nal_start + 2;
-                while (nal_end + 3 < self.data.len) {
+                while (nal_end + 2 < self.data.len) {
                     if (self.data[nal_end] == 0 and
                         self.data[nal_end + 1] == 0 and
                         (self.data[nal_end + 2] == 1 or
-                            (self.data[nal_end + 2] == 0 and self.data[nal_end + 3] == 1)))
+                            (nal_end + 3 < self.data.len and self.data[nal_end + 2] == 0 and self.data[nal_end + 3] == 1)))
                     {
                         break;
                     }
                     nal_end += 1;
                 }
-                if (nal_end + 3 >= self.data.len) {
+                if (nal_end + 2 >= self.data.len) {
                     nal_end = self.data.len;
                 }
 
@@ -692,4 +726,27 @@ test "NalUnitHeader roundtrip" {
     const header = try NalUnitHeader.parse(&original);
     const serialized = header.toBytes();
     try std.testing.expectEqualSlices(u8, &original, &serialized);
+}
+
+test "HvccRecord parses 8-bit and 10-bit bit depths without integer overflow" {
+    var hvcc: [23]u8 = @splat(0);
+    hvcc[0] = 1; // configurationVersion
+    hvcc[1] = 0x01; // general_profile_idc = 1 (Main)
+    hvcc[12] = 93; // level 3.1
+    hvcc[16] = 0xFD; // chroma_format_idc = 1
+    hvcc[17] = 0xF8; // bitDepthLumaMinus8 = 0 -> 8-bit
+    hvcc[18] = 0xFA; // bitDepthChromaMinus8 = 2 -> 10-bit
+    hvcc[21] = 0x03; // lengthSizeMinusOne = 3
+    hvcc[22] = 0; // numOfArrays = 0
+    var rec = try HvccRecord.parse(std.testing.allocator, &hvcc);
+    defer rec.deinit();
+    try std.testing.expectEqual(@as(u8, 8), rec.bit_depth_luma);
+    try std.testing.expectEqual(@as(u8, 10), rec.bit_depth_chroma);
+
+    // 2-byte final HEVC NAL (EOB) must be yielded
+    const eob = [_]u8{ 0x00, 0x00, 0x01, 0x4A, 0x01 };
+    var it = HevcNalIterator.init(&eob);
+    const nal = it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(NalUnitType.eob, nal.header.nal_unit_type);
+    try std.testing.expectEqual(@as(usize, 2), nal.data.len);
 }

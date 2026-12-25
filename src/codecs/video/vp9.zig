@@ -190,7 +190,7 @@ pub const VpcCRecord = struct {
     codec_initialization_data: ?[]const u8,
 
     pub fn parse(data: []const u8) !VpcCRecord {
-        if (data.len < 8) {
+        if (data.len < 9) {
             return VideoError.TruncatedData;
         }
 
@@ -200,7 +200,8 @@ pub const VpcCRecord = struct {
         }
 
         const flags = data[1];
-        const profile: Profile = @fromBackingInt(@intCast(@as(u3, @truncate(flags >> 4))));
+        const profile_raw: u3 = @truncate(flags >> 4);
+        const profile: Profile = std.enums.fromInt(Profile, profile_raw) orelse return VideoError.InvalidHeader;
         const level = data[2];
         const bit_depth_byte = data[3];
         const bit_depth: u8 = @truncate(bit_depth_byte >> 4);
@@ -214,7 +215,8 @@ pub const VpcCRecord = struct {
         const init_data_size: u16 = (@as(u16, data[7]) << 8) | data[8];
 
         var codec_init_data: ?[]const u8 = null;
-        if (init_data_size > 0 and data.len >= 9 + init_data_size) {
+        if (init_data_size > 0) {
+            if (data.len - 9 < init_data_size) return VideoError.TruncatedData;
             codec_init_data = data[9..][0..init_data_size];
         }
 
@@ -662,6 +664,8 @@ pub fn parseSuperframeIndex(data: []const u8) !SuperframeIndex {
 
     index.frame_count = frames_in_superframe;
     var offset = data.len - index_size + 1;
+    const payload_budget: u64 = data.len - index_size;
+    var total: u64 = 0;
 
     for (0..frames_in_superframe) |i| {
         var frame_size: u32 = 0;
@@ -669,9 +673,13 @@ pub fn parseSuperframeIndex(data: []const u8) !SuperframeIndex {
             frame_size |= @as(u32, data[offset + j]) << @intCast(j * 8);
         }
         index.frame_sizes[i] = frame_size;
-        index.total_size += frame_size;
+        total += frame_size;
+        if (total > payload_budget or total > std.math.maxInt(u32)) {
+            return VideoError.InvalidHeader;
+        }
         offset += bytes_per_size;
     }
+    index.total_size = @intCast(total);
 
     return index;
 }
@@ -700,8 +708,8 @@ pub const SuperframeIterator = struct {
             return null;
         }
 
-        const frame_size = self.index.frame_sizes[self.current_frame];
-        if (self.current_offset + frame_size > self.data.len) {
+        const frame_size: usize = self.index.frame_sizes[self.current_frame];
+        if (frame_size > self.data.len - self.current_offset) {
             return null;
         }
 
@@ -747,6 +755,13 @@ test "VpcC record parsing" {
     try std.testing.expectEqual(@as(u8, 8), record.bit_depth);
     try std.testing.expect(record.video_full_range_flag);
     try std.testing.expectEqualStrings("4:2:0", record.getChromaSubsamplingString());
+
+    // 8-byte truncated vpcC must fail cleanly without OOB
+    try std.testing.expectError(VideoError.TruncatedData, VpcCRecord.parse(vpcc_data[0..8]));
+    // Invalid profile value (5) must return InvalidHeader rather than panicking
+    var bad_profile = vpcc_data;
+    bad_profile[1] = 0x50;
+    try std.testing.expectError(VideoError.InvalidHeader, VpcCRecord.parse(&bad_profile));
 }
 
 test "Superframe index - single frame" {

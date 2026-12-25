@@ -206,6 +206,18 @@ pub const Sps = struct {
 
     const Self = @This();
 
+    fn readUeBounded(reader: *BitstreamReader, max_val: u32) !u32 {
+        const v = try reader.readUE();
+        if (v > max_val) return VideoError.InvalidHeader;
+        return v;
+    }
+
+    fn readSeBounded(reader: *BitstreamReader, min_val: i32, max_val: i32) !i32 {
+        const v = try reader.readSE();
+        if (v < min_val or v > max_val) return VideoError.InvalidHeader;
+        return v;
+    }
+
     /// Parse SPS from RBSP data (after removing emulation prevention bytes)
     pub fn parse(data: []const u8) !Self {
         var reader = BitstreamReader.init(data);
@@ -214,7 +226,7 @@ pub const Sps = struct {
             .profile_idc = @intCast(try reader.readBits(8)),
             .constraint_set_flags = @intCast(try reader.readBits(8)),
             .level_idc = @intCast(try reader.readBits(8)),
-            .seq_parameter_set_id = @intCast(try reader.readUE()),
+            .seq_parameter_set_id = @intCast(try readUeBounded(&reader, 31)),
             .chroma_format_idc = 1, // Default 4:2:0
             .separate_colour_plane_flag = false,
             .bit_depth_luma = 8,
@@ -252,12 +264,12 @@ pub const Sps = struct {
             sps.profile_idc == 128 or sps.profile_idc == 138 or
             sps.profile_idc == 139 or sps.profile_idc == 134)
         {
-            sps.chroma_format_idc = @intCast(try reader.readUE());
+            sps.chroma_format_idc = @intCast(try readUeBounded(&reader, 3));
             if (sps.chroma_format_idc == 3) {
                 sps.separate_colour_plane_flag = try reader.readBit() == 1;
             }
-            sps.bit_depth_luma = @intCast(try reader.readUE() + 8);
-            sps.bit_depth_chroma = @intCast(try reader.readUE() + 8);
+            sps.bit_depth_luma = @intCast((try readUeBounded(&reader, 6)) + 8);
+            sps.bit_depth_chroma = @intCast((try readUeBounded(&reader, 6)) + 8);
             sps.qpprime_y_zero_transform_bypass_flag = try reader.readBit() == 1;
 
             // Scaling matrix
@@ -275,26 +287,26 @@ pub const Sps = struct {
             }
         }
 
-        sps.log2_max_frame_num = @intCast(try reader.readUE() + 4);
-        sps.pic_order_cnt_type = @intCast(try reader.readUE());
+        sps.log2_max_frame_num = @intCast((try readUeBounded(&reader, 12)) + 4);
+        sps.pic_order_cnt_type = @intCast(try readUeBounded(&reader, 2));
 
         if (sps.pic_order_cnt_type == 0) {
-            sps.log2_max_pic_order_cnt_lsb = @intCast(try reader.readUE() + 4);
+            sps.log2_max_pic_order_cnt_lsb = @intCast((try readUeBounded(&reader, 12)) + 4);
         } else if (sps.pic_order_cnt_type == 1) {
             sps.delta_pic_order_always_zero_flag = try reader.readBit() == 1;
             sps.offset_for_non_ref_pic = try reader.readSE();
             sps.offset_for_top_to_bottom_field = try reader.readSE();
-            sps.num_ref_frames_in_pic_order_cnt_cycle = @intCast(try reader.readUE());
-            var i: u8 = 0;
+            sps.num_ref_frames_in_pic_order_cnt_cycle = @intCast(try readUeBounded(&reader, 255));
+            var i: u16 = 0;
             while (i < sps.num_ref_frames_in_pic_order_cnt_cycle) : (i += 1) {
                 sps.offset_for_ref_frame[i] = try reader.readSE();
             }
         }
 
-        sps.max_num_ref_frames = @intCast(try reader.readUE());
+        sps.max_num_ref_frames = @intCast(try readUeBounded(&reader, 16));
         sps.gaps_in_frame_num_value_allowed_flag = try reader.readBit() == 1;
-        sps.pic_width_in_mbs = @intCast(try reader.readUE() + 1);
-        sps.pic_height_in_map_units = @intCast(try reader.readUE() + 1);
+        sps.pic_width_in_mbs = @intCast((try readUeBounded(&reader, std.math.maxInt(u16) - 1)) + 1);
+        sps.pic_height_in_map_units = @intCast((try readUeBounded(&reader, std.math.maxInt(u16) - 1)) + 1);
         sps.frame_mbs_only_flag = try reader.readBit() == 1;
 
         if (!sps.frame_mbs_only_flag) {
@@ -305,10 +317,10 @@ pub const Sps = struct {
 
         sps.frame_cropping_flag = try reader.readBit() == 1;
         if (sps.frame_cropping_flag) {
-            sps.frame_crop_left_offset = @intCast(try reader.readUE());
-            sps.frame_crop_right_offset = @intCast(try reader.readUE());
-            sps.frame_crop_top_offset = @intCast(try reader.readUE());
-            sps.frame_crop_bottom_offset = @intCast(try reader.readUE());
+            sps.frame_crop_left_offset = @intCast(try readUeBounded(&reader, std.math.maxInt(u16)));
+            sps.frame_crop_right_offset = @intCast(try readUeBounded(&reader, std.math.maxInt(u16)));
+            sps.frame_crop_top_offset = @intCast(try readUeBounded(&reader, std.math.maxInt(u16)));
+            sps.frame_crop_bottom_offset = @intCast(try readUeBounded(&reader, std.math.maxInt(u16)));
         }
 
         sps.vui_parameters_present_flag = try reader.readBit() == 1;
@@ -325,7 +337,7 @@ pub const Sps = struct {
         var i: u8 = 0;
         while (i < size) : (i += 1) {
             if (next_scale != 0) {
-                const delta = try reader.readSE();
+                const delta = try readSeBounded(reader, -128, 127);
                 next_scale = @mod(last_scale + delta + 256, 256);
             }
             last_scale = if (next_scale == 0) last_scale else next_scale;
@@ -336,8 +348,8 @@ pub const Sps = struct {
     pub fn width(self: *const Self) u32 {
         const crop_unit_x: u32 = if (self.chroma_format_idc == 0) 1 else if (self.chroma_format_idc == 3 and self.separate_colour_plane_flag) 1 else 2;
         const raw_width = @as(u32, self.pic_width_in_mbs) * 16;
-        const crop = (self.frame_crop_left_offset + self.frame_crop_right_offset) * crop_unit_x;
-        return raw_width - crop;
+        const crop = (@as(u32, self.frame_crop_left_offset) + @as(u32, self.frame_crop_right_offset)) * crop_unit_x;
+        return if (crop >= raw_width) 0 else raw_width - crop;
     }
 
     /// Get height in pixels
@@ -345,8 +357,8 @@ pub const Sps = struct {
         const crop_unit_y: u32 = if (self.chroma_format_idc == 0) 1 else if (self.chroma_format_idc == 3 and self.separate_colour_plane_flag) 1 else 2;
         const frame_height_factor: u32 = if (self.frame_mbs_only_flag) 1 else 2;
         const raw_height = @as(u32, self.pic_height_in_map_units) * 16 * frame_height_factor;
-        const crop = (self.frame_crop_top_offset + self.frame_crop_bottom_offset) * crop_unit_y * frame_height_factor;
-        return raw_height - crop;
+        const crop = (@as(u32, self.frame_crop_top_offset) + @as(u32, self.frame_crop_bottom_offset)) * crop_unit_y * frame_height_factor;
+        return if (crop >= raw_height) 0 else raw_height - crop;
     }
 
     /// Get pixel format
@@ -372,7 +384,7 @@ pub const Sps = struct {
     /// Get frame rate from VUI (if present)
     pub fn frameRate(self: *const Self) ?types.Rational {
         if (self.vui) |vui| {
-            if (vui.timing_info_present_flag) {
+            if (vui.timing_info_present_flag and vui.num_units_in_tick > 0) {
                 return types.Rational{
                     .num = @as(i64, vui.time_scale),
                     .denom = @as(i64, vui.num_units_in_tick) * 2, // Field timing
@@ -441,8 +453,8 @@ pub const Pps = struct {
         var reader = BitstreamReader.init(data);
 
         var pps = Self{
-            .pic_parameter_set_id = @intCast(try reader.readUE()),
-            .seq_parameter_set_id = @intCast(try reader.readUE()),
+            .pic_parameter_set_id = @intCast(try Sps.readUeBounded(&reader, 255)),
+            .seq_parameter_set_id = @intCast(try Sps.readUeBounded(&reader, 31)),
             .entropy_coding_mode_flag = try reader.readBit() == 1,
             .bottom_field_pic_order_in_frame_present_flag = try reader.readBit() == 1,
             .num_slice_groups = 1,
@@ -462,19 +474,19 @@ pub const Pps = struct {
             .second_chroma_qp_index_offset = 0,
         };
 
-        pps.num_slice_groups = @intCast(try reader.readUE() + 1);
+        pps.num_slice_groups = @intCast((try Sps.readUeBounded(&reader, 7)) + 1);
         if (pps.num_slice_groups > 1) {
-            pps.slice_group_map_type = @intCast(try reader.readUE());
+            pps.slice_group_map_type = @intCast(try Sps.readUeBounded(&reader, 6));
             // Skip slice group mapping - complex and rarely used
         }
 
-        pps.num_ref_idx_l0_default_active = @intCast(try reader.readUE() + 1);
-        pps.num_ref_idx_l1_default_active = @intCast(try reader.readUE() + 1);
+        pps.num_ref_idx_l0_default_active = @intCast((try Sps.readUeBounded(&reader, 31)) + 1);
+        pps.num_ref_idx_l1_default_active = @intCast((try Sps.readUeBounded(&reader, 31)) + 1);
         pps.weighted_pred_flag = try reader.readBit() == 1;
         pps.weighted_bipred_idc = @intCast(try reader.readBits(2));
-        pps.pic_init_qp = @intCast(try reader.readSE() + 26);
-        pps.pic_init_qs = @intCast(try reader.readSE() + 26);
-        pps.chroma_qp_index_offset = @intCast(try reader.readSE());
+        pps.pic_init_qp = @intCast((try Sps.readSeBounded(&reader, -62, 25)) + 26);
+        pps.pic_init_qs = @intCast((try Sps.readSeBounded(&reader, -26, 25)) + 26);
+        pps.chroma_qp_index_offset = @intCast(try Sps.readSeBounded(&reader, -12, 12));
         pps.deblocking_filter_control_present_flag = try reader.readBit() == 1;
         pps.constrained_intra_pred_flag = try reader.readBit() == 1;
         pps.redundant_pic_cnt_present_flag = try reader.readBit() == 1;
@@ -486,7 +498,7 @@ pub const Pps = struct {
             if (pps.pic_scaling_matrix_present_flag) {
                 // Skip scaling matrices
             }
-            pps.second_chroma_qp_index_offset = @intCast(try reader.readSE());
+            pps.second_chroma_qp_index_offset = @intCast(try Sps.readSeBounded(&reader, -12, 12));
         }
 
         return pps;
@@ -582,8 +594,8 @@ pub const VuiParameters = struct {
 
         vui.chroma_loc_info_present_flag = try reader.readBit() == 1;
         if (vui.chroma_loc_info_present_flag) {
-            vui.chroma_sample_loc_type_top_field = @intCast(try reader.readUE());
-            vui.chroma_sample_loc_type_bottom_field = @intCast(try reader.readUE());
+            vui.chroma_sample_loc_type_top_field = @intCast(try Sps.readUeBounded(reader, 5));
+            vui.chroma_sample_loc_type_bottom_field = @intCast(try Sps.readUeBounded(reader, 5));
         }
 
         vui.timing_info_present_flag = try reader.readBit() == 1;
@@ -640,6 +652,7 @@ pub const AvcDecoderConfigRecord = struct {
             .sps_ext_list = null,
             .allocator = allocator,
         };
+        errdefer config.deinit();
 
         var offset: usize = 5;
 
@@ -720,6 +733,7 @@ pub const AvcDecoderConfigRecord = struct {
     /// Get first SPS (parsed)
     pub fn getSps(self: *const Self) !?Sps {
         if (self.sps_list.items.len == 0) return null;
+        if (self.sps_list.items[0].len < 2) return VideoError.TruncatedData;
         const rbsp = try bitstream.removeEmulationPrevention(self.allocator, self.sps_list.items[0][1..]); // Skip NAL header
         defer self.allocator.free(rbsp);
         return try Sps.parse(rbsp);
@@ -728,6 +742,7 @@ pub const AvcDecoderConfigRecord = struct {
     /// Get first PPS (parsed)
     pub fn getPps(self: *const Self) !?Pps {
         if (self.pps_list.items.len == 0) return null;
+        if (self.pps_list.items[0].len < 2) return VideoError.TruncatedData;
         const rbsp = try bitstream.removeEmulationPrevention(self.allocator, self.pps_list.items[0][1..]); // Skip NAL header
         defer self.allocator.free(rbsp);
         return try Pps.parse(rbsp);
@@ -752,14 +767,14 @@ pub const H264NalIterator = struct {
     }
 
     pub fn next(self: *Self) ?struct { header: NalUnitHeader, data: []const u8 } {
-        // Find start code
-        while (self.offset + 4 < self.data.len) {
+        // Find start code (supports 3-byte 0x000001 and 4-byte 0x00000001, including short final NALs)
+        while (self.offset + 3 < self.data.len) {
             if (self.data[self.offset] == 0 and
                 self.data[self.offset + 1] == 0)
             {
                 const start_code_len: usize = if (self.data[self.offset + 2] == 1)
                     3
-                else if (self.data[self.offset + 2] == 0 and self.data[self.offset + 3] == 1)
+                else if (self.offset + 3 < self.data.len and self.data[self.offset + 2] == 0 and self.data[self.offset + 3] == 1)
                     4
                 else {
                     self.offset += 1;
@@ -771,17 +786,17 @@ pub const H264NalIterator = struct {
 
                 // Find next start code or end
                 var nal_end = nal_start + 1;
-                while (nal_end + 3 < self.data.len) {
+                while (nal_end + 2 < self.data.len) {
                     if (self.data[nal_end] == 0 and
                         self.data[nal_end + 1] == 0 and
                         (self.data[nal_end + 2] == 1 or
-                            (self.data[nal_end + 2] == 0 and self.data[nal_end + 3] == 1)))
+                            (nal_end + 3 < self.data.len and self.data[nal_end + 2] == 0 and self.data[nal_end + 3] == 1)))
                     {
                         break;
                     }
                     nal_end += 1;
                 }
-                if (nal_end + 3 >= self.data.len) {
+                if (nal_end + 2 >= self.data.len) {
                     nal_end = self.data.len;
                 }
 
@@ -828,4 +843,27 @@ test "SliceType" {
     try std.testing.expect(SliceType.i_only.isIntra());
     try std.testing.expect(!SliceType.p.isIntra());
     try std.testing.expect(!SliceType.b.isIntra());
+}
+
+test "H264NalIterator yields short final NAL and Sps rejects oversized crop without underflow" {
+    const stream = [_]u8{ 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x09 };
+    var it = H264NalIterator.init(&stream);
+    const first = it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(NalUnitType.sps, first.header.nal_unit_type);
+    const second = it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(NalUnitType.access_unit_delimiter, second.header.nal_unit_type);
+    try std.testing.expectEqual(@as(usize, 1), second.data.len);
+    try std.testing.expect(it.next() == null);
+
+    var sps = std.mem.zeroes(Sps);
+    sps.chroma_format_idc = 1;
+    sps.pic_width_in_mbs = 1;
+    sps.pic_height_in_map_units = 1;
+    sps.frame_mbs_only_flag = true;
+    sps.frame_crop_left_offset = 60000;
+    sps.frame_crop_right_offset = 60000;
+    sps.frame_crop_top_offset = 60000;
+    sps.frame_crop_bottom_offset = 60000;
+    try std.testing.expectEqual(@as(u32, 0), sps.width());
+    try std.testing.expectEqual(@as(u32, 0), sps.height());
 }

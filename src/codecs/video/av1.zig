@@ -144,7 +144,9 @@ pub const TimingInfo = struct {
     num_ticks_per_picture: ?u32,
 
     pub fn getFrameRate(self: *const TimingInfo) f64 {
+        if (self.num_units_in_display_tick == 0) return 0.0;
         if (self.num_ticks_per_picture) |ticks| {
+            if (ticks == 0) return 0.0;
             return @as(f64, @floatFromInt(self.time_scale)) /
                 (@as(f64, @floatFromInt(self.num_units_in_display_tick)) * @as(f64, @floatFromInt(ticks)));
         }
@@ -195,6 +197,7 @@ pub const SequenceHeader = struct {
     film_grain_params_present: bool,
 
     pub fn getAspectRatio(self: *const SequenceHeader) f64 {
+        if (self.max_frame_height == 0) return 0.0;
         return @as(f64, @floatFromInt(self.max_frame_width)) / @as(f64, @floatFromInt(self.max_frame_height));
     }
 };
@@ -256,7 +259,8 @@ pub const Av1CRecord = struct {
         }
 
         const byte1 = data[1];
-        const seq_profile: Profile = @fromBackingInt(@intCast(@as(u3, @truncate(byte1 >> 5))));
+        const profile_raw: u3 = @truncate(byte1 >> 5);
+        const seq_profile: Profile = std.enums.fromInt(Profile, profile_raw) orelse return VideoError.InvalidHeader;
         const seq_level_idx_0: Level = @fromBackingInt(@intCast(@as(u5, @truncate(byte1 & 0x1F))));
 
         const byte2 = data[2];
@@ -377,10 +381,11 @@ pub const ObuParser = struct {
 
     /// Get the data for the current OBU (after header)
     pub fn getObuData(self: *Self, header: *const ObuHeader) ![]const u8 {
-        const size: usize = @intCast(header.size);
-        if (self.pos + size > self.data.len) {
+        const remaining = self.data.len - self.pos;
+        if (header.size > remaining) {
             return VideoError.TruncatedData;
         }
+        const size: usize = @intCast(header.size);
         const data = self.data[self.pos..][0..size];
         self.pos += size;
         return data;
@@ -388,8 +393,9 @@ pub const ObuParser = struct {
 
     /// Skip the current OBU
     pub fn skipObu(self: *Self, header: *const ObuHeader) void {
-        const size: usize = @intCast(header.size);
-        self.pos = @min(self.pos + size, self.data.len);
+        const remaining = self.data.len - self.pos;
+        const skip: usize = if (header.size >= remaining) remaining else @intCast(header.size);
+        self.pos += skip;
     }
 
     fn readLeb128(self: *Self) !u64 {
@@ -407,12 +413,14 @@ pub const ObuParser = struct {
             value |= @as(u64, byte & 0x7F) << (i * 7);
 
             if ((byte & 0x80) == 0) {
-                break;
+                if (value > std.math.maxInt(u32)) return VideoError.InvalidHeader;
+                return value;
             }
             i += 1;
         }
 
-        return value;
+        // More than 8 continuation bytes is invalid per AV1 spec 4.10.5
+        return VideoError.InvalidHeader;
     }
 
     pub fn hasMore(self: *const Self) bool {
