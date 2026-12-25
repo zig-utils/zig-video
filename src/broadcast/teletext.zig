@@ -291,14 +291,14 @@ pub const TeletextDecoder = struct {
             // Control codes (0x00-0x1F)
             if (char < 0x20) {
                 switch (char) {
-                    0x01...0x07 => current_attr.foreground = @enumFromInt(char), // Alpha color
+                    0x01...0x07 => current_attr.foreground = @fromBackingInt(@intCast(char)), // Alpha color
                     0x08 => current_attr.flash = true,
                     0x09 => {
                         current_attr.flash = false;
                     }, // Steady
                     0x0C => current_attr.double_height = false,
                     0x0D => current_attr.double_height = true,
-                    0x11...0x17 => current_attr.foreground = @enumFromInt(char - 0x10), // Graphics color
+                    0x11...0x17 => current_attr.foreground = @fromBackingInt(@intCast(char - 0x10)), // Graphics color
                     0x18 => current_attr.concealed = true,
                     0x19 => current_attr.boxed = true,
                     0x1A => current_attr.separated = true,

@@ -170,14 +170,14 @@ pub const WssDecoder = struct {
         const helper_signals_bit: u1 = @truncate((bits >> 13) & 0x01);
 
         return .{
-            .aspect_ratio = @enumFromInt(aspect_bits),
-            .camera_mode = @enumFromInt(camera_mode_bit),
-            .color_coding = @enumFromInt(color_coding_bit),
-            .helper_signals = @enumFromInt(helper_signals_bit),
-            .subtitles = @enumFromInt(subtitles_bit),
-            .surround_sound = @enumFromInt(surround_bit),
-            .copyright = @enumFromInt(copyright_bit),
-            .copy_protection = @enumFromInt(copy_protection_bit),
+            .aspect_ratio = @fromBackingInt(@intCast(aspect_bits)),
+            .camera_mode = @fromBackingInt(@intCast(camera_mode_bit)),
+            .color_coding = @fromBackingInt(@intCast(color_coding_bit)),
+            .helper_signals = @fromBackingInt(@intCast(helper_signals_bit)),
+            .subtitles = @fromBackingInt(@intCast(subtitles_bit)),
+            .surround_sound = @fromBackingInt(@intCast(surround_bit)),
+            .copyright = @fromBackingInt(@intCast(copyright_bit)),
+            .copy_protection = @fromBackingInt(@intCast(copy_protection_bit)),
         };
     }
 
@@ -216,14 +216,14 @@ pub const WssDecoder = struct {
     pub fn encode(data: Wss.Data) u14 {
         var bits: u14 = 0;
 
-        bits |= @intFromEnum(data.aspect_ratio);
-        bits |= @as(u14, @intFromEnum(data.subtitles)) << 5;
-        bits |= @as(u14, @intFromEnum(data.surround_sound)) << 7;
-        bits |= @as(u14, @intFromEnum(data.copyright)) << 8;
-        bits |= @as(u14, @intFromEnum(data.copy_protection)) << 9;
-        bits |= @as(u14, @intFromEnum(data.camera_mode)) << 11;
-        bits |= @as(u14, @intFromEnum(data.color_coding)) << 12;
-        bits |= @as(u14, @intFromEnum(data.helper_signals)) << 13;
+        bits |= @backingInt(data.aspect_ratio);
+        bits |= @as(u14, @backingInt(data.subtitles)) << 5;
+        bits |= @as(u14, @backingInt(data.surround_sound)) << 7;
+        bits |= @as(u14, @backingInt(data.copyright)) << 8;
+        bits |= @as(u14, @backingInt(data.copy_protection)) << 9;
+        bits |= @as(u14, @backingInt(data.camera_mode)) << 11;
+        bits |= @as(u14, @backingInt(data.color_coding)) << 12;
+        bits |= @as(u14, @backingInt(data.helper_signals)) << 13;
 
         return bits;
     }
@@ -313,7 +313,7 @@ pub const WssDetector = struct {
                 self.valid_wss_count += 1;
 
                 if (self.current_wss) |current| {
-                    if (@intFromEnum(current.aspect_ratio) != @intFromEnum(wss.aspect_ratio) or
+                    if (@backingInt(current.aspect_ratio) != @backingInt(wss.aspect_ratio) or
                         current.camera_mode != wss.camera_mode or
                         current.subtitles != wss.subtitles or
                         current.surround_sound != wss.surround_sound or

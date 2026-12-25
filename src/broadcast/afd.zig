@@ -220,7 +220,7 @@ pub const AfdParser = struct {
 
         // AFD data byte
         const afd_byte = data[8];
-        const active_format: Afd.Code = @enumFromInt(@as(u4, @truncate(afd_byte & 0x0F)));
+        const active_format: Afd.Code = @fromBackingInt(@intCast(@as(u4, @truncate(afd_byte & 0x0F))));
         const aspect_ratio_flag = (afd_byte & 0x40) != 0;
 
         return Afd.Data{
@@ -235,7 +235,7 @@ pub const AfdParser = struct {
 
         // Direct AFD byte encoding
         const afd_byte = data[0];
-        const active_format: Afd.Code = @enumFromInt(@as(u4, @truncate(afd_byte & 0x0F)));
+        const active_format: Afd.Code = @fromBackingInt(@intCast(@as(u4, @truncate(afd_byte & 0x0F))));
         const aspect_ratio_flag = (afd_byte & 0x40) != 0;
 
         return Afd.Data{
@@ -266,7 +266,7 @@ pub const AfdParser = struct {
 
         // AFD data byte
         var afd_byte: u8 = 0;
-        afd_byte |= @intFromEnum(afd.active_format);
+        afd_byte |= @backingInt(afd.active_format);
         if (afd.aspect_ratio_flag) {
             afd_byte |= 0x40;
         }
@@ -298,7 +298,7 @@ pub const AfdDetector = struct {
             const afd = AfdParser.parseFromSeiUserData(data) catch return;
 
             if (self.current_afd) |current| {
-                if (@intFromEnum(current.active_format) != @intFromEnum(afd.active_format) or
+                if (@backingInt(current.active_format) != @backingInt(afd.active_format) or
                     current.aspect_ratio_flag != afd.aspect_ratio_flag)
                 {
                     self.afd_change_count += 1;

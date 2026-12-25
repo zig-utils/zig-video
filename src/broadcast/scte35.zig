@@ -304,7 +304,7 @@ pub const Scte35Parser = struct {
         section.splice_command_length = @truncate(cmd_len_bytes & 0x0FFF);
 
         const cmd_type_byte = try r.readByte();
-        section.splice_command_type = @enumFromInt(cmd_type_byte);
+        section.splice_command_type = @fromBackingInt(@intCast(cmd_type_byte));
 
         // Parse command based on type
         section.splice_command = try self.parseCommand(r, section.splice_command_type);
@@ -524,7 +524,7 @@ pub const Scte35Parser = struct {
         const length = try r.readByte();
         const identifier = try r.readInt(u32, .big);
 
-        const tag: Scte35.DescriptorTag = @enumFromInt(tag_byte);
+        const tag: Scte35.DescriptorTag = @fromBackingInt(@intCast(tag_byte));
 
         const data = switch (tag) {
             .segmentation_descriptor => Scte35.DescriptorData{
@@ -665,7 +665,7 @@ pub const Scte35Parser = struct {
         desc.segmentation_upid = upid;
 
         const type_id = try r.readByte();
-        desc.segmentation_type_id = @enumFromInt(type_id);
+        desc.segmentation_type_id = @fromBackingInt(@intCast(type_id));
 
         desc.segment_num = try r.readByte();
         desc.segments_expected = try r.readByte();
