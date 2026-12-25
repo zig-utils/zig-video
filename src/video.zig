@@ -446,6 +446,415 @@ pub const DcpPackage = dcp.DcpPackage;
 pub const DcpEssence = dcp.DcpEssence;
 pub const DcpUtils = dcp.DcpUtils;
 
+// ============================================================================
+// Video & Audio Filters
+// ============================================================================
+
+pub const video_filters = @import("filters/video.zig");
+pub const ScaleFilter = video_filters.ScaleFilter;
+pub const ScaleAlgorithm = video_filters.ScaleAlgorithm;
+pub const CropFilter = video_filters.CropFilter;
+pub const ColorFilter = video_filters.ColorFilter;
+pub const ColorAdjustment = video_filters.ColorAdjustment;
+pub const InvertFilter = video_filters.InvertFilter;
+pub const GrayscaleFilter = video_filters.GrayscaleFilter;
+pub const ColorSpaceConverter = video_filters.ColorSpaceConverter;
+pub const ColorStandard = video_filters.ColorStandard;
+pub const RotateFilter = video_filters.RotateFilter;
+pub const RotationAngle = video_filters.RotationAngle;
+pub const FlipFilter = video_filters.FlipFilter;
+pub const FlipDirection = video_filters.FlipDirection;
+pub const TransposeFilter = video_filters.TransposeFilter;
+pub const BlurFilter = video_filters.BlurFilter;
+pub const SharpenFilter = video_filters.SharpenFilter;
+pub const EdgeDetectionFilter = video_filters.EdgeDetectionFilter;
+pub const ConvolutionFilter = video_filters.ConvolutionFilter;
+pub const Kernel = video_filters.Kernel;
+pub const Kernels = video_filters.Kernels;
+pub const DeinterlaceFilter = video_filters.DeinterlaceFilter;
+pub const DeinterlaceMethod = video_filters.DeinterlaceMethod;
+pub const FieldOrder = video_filters.FieldOrder;
+pub const FieldSeparator = video_filters.FieldSeparator;
+pub const DenoiseFilter = video_filters.DenoiseFilter;
+pub const DenoiseMethod = video_filters.DenoiseMethod;
+
+pub const audio_filters = @import("filters/audio.zig");
+pub const VolumeFilter = audio_filters.VolumeFilter;
+pub const NormalizeFilter = audio_filters.NormalizeFilter;
+pub const ResampleFilter = audio_filters.ResampleFilter;
+pub const ResampleQuality = audio_filters.ResampleQuality;
+pub const ChannelMixer = audio_filters.ChannelMixer;
+
+// ============================================================================
+// Color LUT, HDR, Thumbnails, Overlay, Stabilization, Analysis, Audio
+// ============================================================================
+
+pub const lut = @import("color/lut.zig");
+pub const Lut1D = lut.Lut1D;
+pub const Lut3D = lut.Lut3D;
+pub const LutType = lut.LutType;
+pub const LutColorSpace = lut.ColorSpace;
+pub const LutProcessor = lut.LutProcessor;
+pub const LutGenerator = lut.LutGenerator;
+pub const LutWriter = lut.LutWriter;
+pub const parseCube = lut.parseCube;
+pub const parse3dl = lut.parse3dl;
+pub const parseCsp = lut.parseCsp;
+
+pub const hdr = @import("hdr/hdr.zig");
+pub const HdrFormat = hdr.HdrFormat;
+pub const HdrMetadata = hdr.HdrMetadata;
+pub const MasteringDisplayColorVolume = hdr.MasteringDisplayColorVolume;
+pub const ContentLightLevel = hdr.ContentLightLevel;
+pub const Hdr10PlusMetadata = hdr.Hdr10PlusMetadata;
+pub const DolbyVisionConfiguration = hdr.DolbyVisionConfiguration;
+pub const DolbyVisionProfile = hdr.DolbyVisionProfile;
+pub const DolbyVisionLevel = hdr.DolbyVisionLevel;
+pub const HdrPresets = hdr.HdrPresets;
+pub const parseHdr10Plus = hdr.parseHdr10Plus;
+pub const parseDolbyVisionConfig = hdr.parseDolbyVisionConfig;
+pub const parseMasteringDisplaySei = hdr.parseMasteringDisplaySei;
+pub const parseContentLightLevelSei = hdr.parseContentLightLevelSei;
+
+pub const thumbnail = @import("thumbnail/thumbnail.zig");
+pub const ExtractedFrame = thumbnail.ExtractedFrame;
+pub const ThumbnailOptions = thumbnail.ThumbnailOptions;
+pub const ThumbnailFormat = thumbnail.ThumbnailFormat;
+pub const SpriteSheet = thumbnail.SpriteSheet;
+pub const createSpriteSheet = thumbnail.createSpriteSheet;
+
+pub const overlay = @import("overlay/overlay.zig");
+pub const TextOverlay = overlay.TextOverlay;
+pub const TextStyle = overlay.TextStyle;
+pub const TimecodeOverlay = overlay.TimecodeOverlay;
+pub const ImageOverlay = overlay.ImageOverlay;
+
+pub const stabilization = @import("stabilization/stabilization.zig");
+pub const VideoStabilizer = stabilization.VideoStabilizer;
+pub const FeatureDetector = stabilization.FeatureDetector;
+pub const FeatureTracker = stabilization.FeatureTracker;
+pub const TransformSmoother = stabilization.TransformSmoother;
+
+pub const quality = @import("analysis/quality.zig");
+pub const QualityLevel = quality.QualityLevel;
+pub const PsnrResult = quality.PsnrResult;
+pub const SsimResult = quality.SsimResult;
+pub const VmafResult = quality.VmafResult;
+pub const calculatePsnr = quality.calculatePsnr;
+pub const calculateSsim = quality.calculateSsim;
+pub const calculateVmafLike = quality.calculateVmafLike;
+
+pub const detection = @import("analysis/detection.zig");
+pub const BlackFrameOptions = detection.BlackFrameOptions;
+pub const BlackFrameResult = detection.BlackFrameResult;
+pub const detectBlackFrame = detection.detectBlackFrame;
+pub const FreezeFrameDetector = detection.FreezeFrameDetector;
+pub const SilenceDetector = detection.SilenceDetector;
+
+pub const scenecut = @import("analysis/scenecut.zig");
+pub const ScenecutDetector = scenecut.ScenecutDetector;
+pub const ScenecutMethod = scenecut.ScenecutMethod;
+pub const ScenecutOptions = scenecut.ScenecutOptions;
+
+pub const metering = @import("audio/metering.zig");
+pub const LoudnessMeter = metering.LoudnessMeter;
+pub const KWeightingFilter = metering.KWeightingFilter;
+pub const LoudnessResult = metering.LoudnessResult;
+pub const LoudnessTarget = metering.LoudnessTarget;
+pub const lufsToGain = metering.lufsToGain;
+pub const gainToLufs = metering.gainToLufs;
+
+pub const audio_processing = @import("audio/processing.zig");
+pub const Ducker = audio_processing.Ducker;
+pub const ParametricEq = audio_processing.ParametricEq;
+pub const GraphicEq = audio_processing.GraphicEq;
+pub const normalizeAudioBuffer = audio_processing.normalizeAudio;
+pub const PitchShifter = audio_processing.PitchShifter;
+pub const TempoAdjuster = audio_processing.TempoAdjuster;
+
+pub const audio_viz = @import("audio/visualization.zig");
+pub const WaveformGenerator = audio_viz.WaveformGenerator;
+pub const SpectrogramGenerator = audio_viz.SpectrogramGenerator;
+pub const SpectrumAnalyzer = audio_viz.SpectrumAnalyzer;
+pub const AudioMeter = audio_viz.AudioMeter;
+
+// ============================================================================
+// Subtitles, Captions, Chapters, Metadata, Timecode, Timeline
+// ============================================================================
+
+pub const srt = @import("subtitles/srt.zig");
+pub const SrtParser = srt.SrtParser;
+pub const SrtWriter = srt.SrtWriter;
+pub const SrtCue = srt.Cue;
+
+pub const vtt = @import("subtitles/vtt.zig");
+pub const VttParser = vtt.VttParser;
+pub const VttWriter = vtt.VttWriter;
+pub const VttCue = vtt.Cue;
+pub const VttCueSettings = vtt.CueSettings;
+pub const isVtt = vtt.isVtt;
+
+pub const ass = @import("subtitles/ass.zig");
+pub const AssParser = ass.AssParser;
+pub const AssWriter = ass.AssWriter;
+pub const AssDialogue = ass.Dialogue;
+pub const AssStyle = ass.Style;
+pub const AssScriptInfo = ass.ScriptInfo;
+pub const isAss = ass.isAss;
+
+pub const ttml = @import("subtitles/ttml.zig");
+pub const TtmlParser = ttml.TtmlParser;
+pub const TtmlWriter = ttml.TtmlWriter;
+pub const TtmlCue = ttml.Cue;
+pub const TtmlStyle = ttml.Style;
+pub const TtmlRegion = ttml.Region;
+pub const isTtml = ttml.isTtml;
+
+pub const subtitle_convert = @import("subtitles/convert.zig");
+pub const SubtitleFormatType = subtitle_convert.SubtitleFormat;
+pub const UniversalCue = subtitle_convert.UniversalCue;
+pub const UniversalSubtitle = subtitle_convert.UniversalSubtitle;
+pub const UniversalStyle = subtitle_convert.UniversalStyle;
+pub const detectSubtitleFormat = subtitle_convert.detectFormat;
+pub const srtToVtt = subtitle_convert.srtToVtt;
+pub const vttToSrt = subtitle_convert.vttToSrt;
+pub const srtToAss = subtitle_convert.srtToAss;
+pub const assToSrt = subtitle_convert.assToSrt;
+pub const convertSubtitle = subtitle_convert.convert;
+
+pub const pgs = @import("subtitles/pgs.zig");
+pub const Pgs = pgs.Pgs;
+pub const PgsParser = pgs.PgsParser;
+pub const PgsDecoder = pgs.PgsDecoder;
+pub const isPgs = pgs.isPgs;
+
+pub const vobsub = @import("subtitles/vobsub.zig");
+pub const VobSub = vobsub.VobSub;
+pub const VobSubIdx = vobsub.VobSubIdx;
+pub const VobSubParser = vobsub.VobSubParser;
+pub const VobSubDecoder = vobsub.VobSubDecoder;
+
+pub const cea608 = @import("captions/cea608.zig");
+pub const Cea608Decoder = cea608.Cea608Decoder;
+pub const Cea608CaptionMode = cea608.CaptionMode;
+pub const Cea608CaptionStyle = cea608.CaptionStyle;
+pub const Cea608CaptionEvent = cea608.CaptionEvent;
+
+pub const cea708 = @import("captions/cea708.zig");
+pub const Cea708Decoder = cea708.Cea708Decoder;
+pub const Cea708Service = cea708.Service;
+pub const Cea708Window = cea708.Window;
+
+pub const chapters = @import("chapters/chapters.zig");
+pub const Chapter = chapters.Chapter;
+pub const ChapterEdition = chapters.ChapterEdition;
+pub const Mp4ChapterParser = chapters.Mp4ChapterParser;
+pub const MkvChapterParser = chapters.MkvChapterParser;
+pub const OggChapterParser = chapters.OggChapterParser;
+
+pub const timecode = @import("timecode/timecode.zig");
+pub const Timecode = timecode.Timecode;
+pub const TimecodeFrameRate = timecode.FrameRate;
+pub const LtcFrame = timecode.LtcFrame;
+
+pub const timeline = @import("timeline/timeline.zig");
+pub const Timeline = timeline.Timeline;
+pub const Track = timeline.Track;
+pub const Clip = timeline.Clip;
+pub const Transition = timeline.Transition;
+pub const TimelineRenderer = timeline.TimelineRenderer;
+pub const EdlExporter = timeline.EdlExporter;
+pub const FcpXmlExporter = timeline.FcpXmlExporter;
+pub const XmlFormat = timeline.FcpXmlExporter.XmlFormat;
+pub const FcpXmlOptions = timeline.FcpXmlExporter.FcpXmlOptions;
+pub const PremiereXmlOptions = timeline.FcpXmlExporter.PremiereXmlOptions;
+pub const DavinciXmlOptions = timeline.FcpXmlExporter.DavinciXmlOptions;
+pub const TimelineProject = timeline.TimelineProject;
+
+pub const id3 = @import("metadata/id3.zig");
+pub const Id3v1Tag = id3.Id3v1Tag;
+pub const Id3v2Header = id3.Id3v2Header;
+pub const Id3v2Frame = id3.Id3v2Frame;
+pub const Id3v2Parser = id3.Id3v2Parser;
+pub const parseId3v1 = id3.parseId3v1;
+pub const hasId3v2 = id3.hasId3v2;
+pub const hasId3v1 = id3.hasId3v1;
+
+pub const mp4meta = @import("metadata/mp4meta.zig");
+pub const Mp4MetadataParser = mp4meta.Mp4MetadataParser;
+pub const Mp4MetadataItem = mp4meta.MetadataItem;
+pub const Mp4AtomType = mp4meta.AtomType;
+
+pub const matroska_tags = @import("metadata/matroska_tags.zig");
+pub const MatroskaTag = matroska_tags.Tag;
+pub const MatroskaSimpleTag = matroska_tags.SimpleTag;
+pub const MatroskaTagTarget = matroska_tags.TagTarget;
+pub const MatroskaTagsParser = matroska_tags.MatroskaTagsParser;
+
+// ============================================================================
+// Broadcast, DRM, Seeking, Streaming
+// ============================================================================
+
+pub const scte35 = @import("broadcast/scte35.zig");
+pub const Scte35 = scte35.Scte35;
+pub const Scte35Parser = scte35.Scte35Parser;
+pub const SpliceInfoSection = scte35.Scte35.SpliceInfoSection;
+pub const SpliceInsert = scte35.Scte35.SpliceInsert;
+
+pub const teletext = @import("broadcast/teletext.zig");
+pub const Teletext = teletext.Teletext;
+pub const TeletextDecoder = teletext.TeletextDecoder;
+pub const TeletextPage = teletext.Teletext.Page;
+
+pub const afd = @import("broadcast/afd.zig");
+pub const Afd = afd.Afd;
+pub const AfdParser = afd.AfdParser;
+pub const AfdDetector = afd.AfdDetector;
+
+pub const wss = @import("broadcast/wss.zig");
+pub const Wss = wss.Wss;
+pub const WssDecoder = wss.WssDecoder;
+pub const WssDetector = wss.WssDetector;
+
+pub const drm = @import("drm/drm.zig");
+pub const DrmSystem = drm.DrmSystem;
+pub const EncryptionScheme = drm.EncryptionScheme;
+pub const PsshBox = drm.PsshBox;
+pub const TrackEncryption = drm.TrackEncryption;
+pub const CencParser = drm.CencParser;
+pub const ContentProtection = drm.ContentProtection;
+
+pub const seeking = @import("seeking/seeking.zig");
+pub const FrameIndex = seeking.FrameIndex;
+pub const FrameIndexEntry = seeking.FrameIndexEntry;
+pub const FrameSeeker = seeking.FrameSeeker;
+pub const SeekTarget = seeking.SeekTarget;
+pub const SeekResult = seeking.SeekResult;
+pub const GopInfo = seeking.GopInfo;
+pub const SeekFrameType = seeking.FrameType;
+pub const AvcFrameParser = seeking.AvcFrameParser;
+pub const HevcFrameParser = seeking.HevcFrameParser;
+pub const Mpeg2FrameParser = seeking.Mpeg2FrameParser;
+pub const Vp9SeekFrameParser = seeking.Vp9FrameParser;
+pub const Av1FrameParser = seeking.Av1FrameParser;
+
+pub const hls = @import("streaming/hls.zig");
+pub const HlsPlaylist = hls.Playlist;
+pub const HlsPlaylistType = hls.PlaylistType;
+pub const HlsVariantStream = hls.VariantStream;
+pub const HlsSegment = hls.Segment;
+pub const HlsRendition = hls.Rendition;
+pub const isHls = hls.isHls;
+
+pub const dash = @import("streaming/dash.zig");
+pub const DashManifest = dash.Manifest;
+pub const DashManifestType = dash.ManifestType;
+pub const DashPeriod = dash.Period;
+pub const DashAdaptationSet = dash.AdaptationSet;
+pub const DashRepresentation = dash.Representation;
+pub const isDash = dash.isDash;
+
+pub const rtmp = @import("streaming/rtmp.zig");
+pub const RtmpConnection = rtmp.RtmpConnection;
+pub const RtmpHandshake = rtmp.RtmpHandshake;
+pub const RtmpChunkBasicHeader = rtmp.ChunkBasicHeader;
+pub const RtmpMessage = rtmp.RtmpMessage;
+
+pub const rtp = @import("streaming/rtp.zig");
+pub const RtpHeader = rtp.RtpHeader;
+pub const RtpPacket = rtp.RtpPacket;
+pub const RtcpSenderReport = rtp.RtcpSenderReport;
+pub const RtspRequest = rtp.RtspRequest;
+pub const RtspResponse = rtp.RtspResponse;
+pub const SdpSession = rtp.SdpSession;
+
+pub const rtp_packetizer = @import("streaming/rtp_packetizer.zig");
+pub const RtpPacketizer = rtp_packetizer.Packetizer;
+
+// ============================================================================
+// Conversion, Sources, Sinks, Accessibility, Robustness, Interop, Compliance
+// ============================================================================
+
+pub const conversion = @import("conversion/conversion.zig");
+pub const ConversionMode = conversion.ConversionMode;
+pub const ConversionOptions = conversion.ConversionOptions;
+pub const ConversionResult = conversion.ConversionResult;
+pub const VideoEncodingOptions = conversion.VideoEncodingOptions;
+pub const AudioEncodingOptions = conversion.AudioEncodingOptions;
+pub const StreamAction = conversion.StreamAction;
+pub const SubtitleAction = conversion.SubtitleAction;
+pub const Converter = conversion.Converter;
+pub const BatchConverter = conversion.BatchConverter;
+pub const Presets = conversion.Presets;
+pub const ProgressCallback = conversion.ProgressCallback;
+pub const CancellationToken = conversion.CancellationToken;
+
+pub const sources = @import("sources/sources.zig");
+pub const VideoSource = sources.VideoSource;
+pub const AudioSource = sources.AudioSource;
+pub const ImageSequenceSource = sources.ImageSequenceSource;
+pub const CanvasSource = sources.CanvasSource;
+pub const ToneGeneratorSource = sources.ToneGeneratorSource;
+pub const SilenceSource = sources.SilenceSource;
+pub const RawVideoSource = sources.RawVideoSource;
+pub const RawAudioSource = sources.RawAudioSource;
+
+pub const sinks = @import("sinks/sinks.zig");
+pub const VideoSink = sinks.VideoSink;
+pub const AudioSink = sinks.AudioSink;
+pub const VideoFrameSink = sinks.VideoFrameSink;
+pub const ImageSequenceSink = sinks.ImageSequenceSink;
+pub const EncodedPacketSink = sinks.EncodedPacketSink;
+pub const AudioSampleSink = sinks.AudioSampleSink;
+pub const WaveformSink = sinks.WaveformSink;
+pub const NullSink = sinks.NullSink;
+pub const FileSink = sinks.FileSink;
+pub const BufferSink = sinks.BufferSink;
+
+pub const accessibility = @import("accessibility/accessibility.zig");
+pub const TrackDisposition = accessibility.TrackDisposition;
+pub const AudioDescriptionTrack = accessibility.AudioDescriptionTrack;
+pub const AudioDescriptionInfo = accessibility.AudioDescriptionInfo;
+pub const CaptionHandler = accessibility.CaptionHandler;
+pub const CaptionFormat = accessibility.CaptionFormat;
+pub const CaptionEmbedMode = accessibility.CaptionEmbedMode;
+pub const SignLanguageTrack = accessibility.SignLanguageTrack;
+pub const SignLanguageInfo = accessibility.SignLanguageInfo;
+pub const AccessibilityManager = accessibility.AccessibilityManager;
+
+pub const robustness = @import("robustness/robustness.zig");
+pub const RecoveryMode = robustness.RecoveryMode;
+pub const CorruptionHandler = robustness.CorruptionHandler;
+pub const VfrHandler = robustness.VfrHandler;
+pub const LargeFileHandler = robustness.LargeFileHandler;
+pub const TimecodeDiscontinuityHandler = robustness.TimecodeDiscontinuityHandler;
+pub const RobustnessManager = robustness.RobustnessManager;
+
+pub const interop = @import("interop/interop.zig");
+pub const ImageBuffer = interop.ImageBuffer;
+pub const RawFrameData = interop.RawFrameData;
+pub const AudioBuffer = interop.AudioBuffer;
+pub const videoFrameToImage = interop.videoFrameToImage;
+pub const imageToVideoFrame = interop.imageToVideoFrame;
+pub const videoFrameToRawData = interop.videoFrameToRawData;
+pub const rawDataToVideoFrame = interop.rawDataToVideoFrame;
+pub const audioFrameToBuffer = interop.audioFrameToBuffer;
+pub const bufferToAudioFrame = interop.bufferToAudioFrame;
+
+pub const compliance = @import("compliance/compliance.zig");
+pub const BroadcastColorStandard = compliance.ColorStandard;
+pub const BroadcastColorPrimaries = compliance.ColorPrimaries;
+pub const BroadcastTransferCharacteristics = compliance.TransferCharacteristics;
+pub const BroadcastMatrixCoefficients = compliance.MatrixCoefficients;
+pub const BroadcastLevels = compliance.BroadcastLevels;
+pub const GamutChecker = compliance.GamutChecker;
+pub const SmptTimecode = compliance.SmptTimecode;
+pub const ComplianceChecker = compliance.ComplianceChecker;
+
+pub const kms_catalog = @import("display/kms_catalog.zig");
+pub const kms_discovery = @import("display/kms_discovery.zig");
+pub const kms_scanout = @import("display/kms_scanout.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }
