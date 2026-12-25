@@ -143,6 +143,7 @@ pub const AviReader = struct {
             .movi_offset = 0,
             .index_entries = .empty,
         };
+        errdefer reader.deinit();
 
         try reader.parse();
         return reader;
@@ -171,21 +172,23 @@ pub const AviReader = struct {
 
         while (offset + 8 <= self.data.len) {
             const chunk_fourcc = Avi.FourCC.fromBytes(self.data[offset..][0..4].*);
-            const chunk_size = std.mem.readInt(u32, self.data[offset + 4 ..][0..4], .little);
+            const chunk_size: usize = std.mem.readInt(u32, self.data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > self.data.len) break;
+            if (chunk_size > self.data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .list => {
-                    const list_type = Avi.FourCC.fromBytes(self.data[offset..][0..4].*);
-                    const list_data = self.data[offset + 4 .. offset + chunk_size];
+                    if (chunk_size >= 4) {
+                        const list_type = Avi.FourCC.fromBytes(self.data[offset..][0..4].*);
+                        const list_data = self.data[offset + 4 .. offset + chunk_size];
 
-                    switch (list_type) {
-                        .hdrl => try self.parseHdrl(list_data),
-                        .movi => self.movi_offset = offset + 4,
-                        .strl => try self.parseStrl(list_data),
-                        else => {},
+                        switch (list_type) {
+                            .hdrl => try self.parseHdrl(list_data),
+                            .movi => self.movi_offset = offset + 4,
+                            .strl => try self.parseStrl(list_data),
+                            else => {},
+                        }
                     }
                 },
                 .idx1 => try self.parseIdx1(self.data[offset .. offset + chunk_size]),
@@ -194,7 +197,7 @@ pub const AviReader = struct {
 
             offset += chunk_size;
             // Align to word boundary
-            if (chunk_size % 2 != 0) offset += 1;
+            if (chunk_size % 2 != 0 and offset < self.data.len) offset += 1;
         }
     }
 
@@ -203,10 +206,10 @@ pub const AviReader = struct {
 
         while (offset + 8 <= data.len) {
             const chunk_fourcc = Avi.FourCC.fromBytes(data[offset..][0..4].*);
-            const chunk_size = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
+            const chunk_size: usize = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > data.len) break;
+            if (chunk_size > data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .avih => {
@@ -215,16 +218,18 @@ pub const AviReader = struct {
                     }
                 },
                 .list => {
-                    const list_type = Avi.FourCC.fromBytes(data[offset..][0..4].*);
-                    if (list_type == .strl) {
-                        try self.parseStrl(data[offset + 4 .. offset + chunk_size]);
+                    if (chunk_size >= 4) {
+                        const list_type = Avi.FourCC.fromBytes(data[offset..][0..4].*);
+                        if (list_type == .strl) {
+                            try self.parseStrl(data[offset + 4 .. offset + chunk_size]);
+                        }
                     }
                 },
                 else => {},
             }
 
             offset += chunk_size;
-            if (chunk_size % 2 != 0) offset += 1;
+            if (chunk_size % 2 != 0 and offset < data.len) offset += 1;
         }
     }
 
@@ -237,10 +242,10 @@ pub const AviReader = struct {
 
         while (offset + 8 <= data.len) {
             const chunk_fourcc = Avi.FourCC.fromBytes(data[offset..][0..4].*);
-            const chunk_size = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
+            const chunk_size: usize = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
             offset += 8;
 
-            if (offset + chunk_size > data.len) break;
+            if (chunk_size > data.len - offset) break;
 
             switch (chunk_fourcc) {
                 .strh => {

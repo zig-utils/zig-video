@@ -286,31 +286,40 @@ pub const SampleTable = struct {
     /// Get file offset of a specific sample (0-indexed)
     pub fn getSampleOffset(self: *const Self, sample_index: u32) ?u64 {
         // Find which chunk contains this sample
-        var samples_before: u32 = 0;
+        var samples_before: u64 = 0;
         var chunk_index: u32 = 0;
         var samples_in_chunk: u32 = 0;
+        var found = false;
 
         for (self.sample_to_chunk.items, 0..) |entry, i| {
-            const next_first_chunk = if (i + 1 < self.sample_to_chunk.items.len)
+            if (entry.first_chunk == 0 or entry.samples_per_chunk == 0) return null;
+            const total_chunks: u64 = self.chunk_offsets.items.len;
+            const next_first_chunk: u64 = if (i + 1 < self.sample_to_chunk.items.len)
                 self.sample_to_chunk.items[i + 1].first_chunk
             else
-                @as(u32, @intCast(self.chunk_offsets.items.len)) + 1;
+                total_chunks + 1;
 
-            const chunks_with_this_count = next_first_chunk - entry.first_chunk;
-            const samples_in_range = chunks_with_this_count * entry.samples_per_chunk;
+            if (next_first_chunk < entry.first_chunk) return null;
+            const chunks_with_this_count: u64 = next_first_chunk - entry.first_chunk;
+            const samples_in_range: u64 = std.math.mul(u64, chunks_with_this_count, entry.samples_per_chunk) catch return null;
+            const next_samples_before: u64 = std.math.add(u64, samples_before, samples_in_range) catch return null;
 
-            if (samples_before + samples_in_range > sample_index) {
+            if (next_samples_before > sample_index) {
                 // Sample is in this range
-                const sample_in_range = sample_index - samples_before;
-                chunk_index = entry.first_chunk - 1 + sample_in_range / entry.samples_per_chunk;
-                samples_in_chunk = sample_in_range % entry.samples_per_chunk;
+                const sample_in_range: u64 = @as(u64, sample_index) - samples_before;
+                const chunk_delta = sample_in_range / entry.samples_per_chunk;
+                const ci = std.math.add(u64, entry.first_chunk - 1, chunk_delta) catch return null;
+                if (ci >= self.chunk_offsets.items.len) return null;
+                chunk_index = @intCast(ci);
+                samples_in_chunk = @intCast(sample_in_range % entry.samples_per_chunk);
+                found = true;
                 break;
             }
 
-            samples_before += samples_in_range;
+            samples_before = next_samples_before;
         }
 
-        if (chunk_index >= self.chunk_offsets.items.len) {
+        if (!found or chunk_index >= self.chunk_offsets.items.len) {
             return null;
         }
 
@@ -318,10 +327,11 @@ pub const SampleTable = struct {
         var offset = self.chunk_offsets.items[chunk_index];
 
         // Add sizes of samples before this one in the chunk
+        if (samples_in_chunk > sample_index) return null;
         const first_sample_in_chunk = sample_index - samples_in_chunk;
         var i: u32 = first_sample_in_chunk;
         while (i < sample_index) : (i += 1) {
-            offset += self.getSampleSize(i) orelse 0;
+            offset = std.math.add(u64, offset, self.getSampleSize(i) orelse 0) catch return null;
         }
 
         return offset;
@@ -331,9 +341,10 @@ pub const SampleTable = struct {
     pub fn isSyncSample(self: *const Self, sample_index: u32) bool {
         if (self.sync_samples) |ss| {
             // sync_samples uses 1-based indexing
+            const sync_target: u64 = @as(u64, sample_index) + 1;
             for (ss.items) |sync| {
-                if (sync == sample_index + 1) return true;
-                if (sync > sample_index + 1) break;
+                if (sync == sync_target) return true;
+                if (sync > sync_target) break;
             }
             return false;
         }
@@ -344,15 +355,16 @@ pub const SampleTable = struct {
     /// Get decode timestamp for a sample
     pub fn getSampleDts(self: *const Self, sample_index: u32) u64 {
         var dts: u64 = 0;
-        var sample_count: u32 = 0;
+        var sample_count: u64 = 0;
 
         for (self.time_to_sample.items) |entry| {
-            if (sample_count + entry.sample_count > sample_index) {
-                dts += @as(u64, sample_index - sample_count) * entry.sample_delta;
+            const next_count = std.math.add(u64, sample_count, entry.sample_count) catch break;
+            if (next_count > sample_index) {
+                dts = dts +| (@as(u64, sample_index) - sample_count) *| entry.sample_delta;
                 break;
             }
-            dts += @as(u64, entry.sample_count) * entry.sample_delta;
-            sample_count += entry.sample_count;
+            dts = dts +| @as(u64, entry.sample_count) *| entry.sample_delta;
+            sample_count = next_count;
         }
 
         return dts;
@@ -363,17 +375,18 @@ pub const SampleTable = struct {
         const dts = self.getSampleDts(sample_index);
 
         if (self.comp_time_to_sample) |ctts| {
-            var sample_count: u32 = 0;
+            var sample_count: u64 = 0;
             for (ctts.items) |entry| {
-                if (sample_count + entry.sample_count > sample_index) {
+                const next_count = std.math.add(u64, sample_count, entry.sample_count) catch break;
+                if (next_count > sample_index) {
                     if (entry.sample_offset >= 0) {
-                        return dts + @as(u64, @intCast(entry.sample_offset));
+                        return dts +| @as(u64, @intCast(entry.sample_offset));
                     } else {
-                        const neg: u64 = @intCast(-entry.sample_offset);
+                        const neg: u64 = @abs(entry.sample_offset);
                         return if (dts >= neg) dts - neg else 0;
                     }
                 }
-                sample_count += entry.sample_count;
+                sample_count = next_count;
             }
         }
 
@@ -468,6 +481,9 @@ pub const Mp4Reader = struct {
 
     /// Read box header at given offset
     fn readBoxHeader(self: *Self, offset: u64) !BoxHeader {
+        if (offset > self.file_size or self.file_size - offset < 8) {
+            return VideoError.TruncatedData;
+        }
         try self.source.seekTo(offset);
 
         // Read size and type
@@ -481,6 +497,7 @@ pub const Mp4Reader = struct {
 
         // Handle extended size
         if (size == 1) {
+            if (self.file_size - offset < 16) return VideoError.TruncatedData;
             var ext_buf: [8]u8 = undefined;
             const ext_read = try self.source.read(&ext_buf);
             if (ext_read < 8) return VideoError.TruncatedData;
@@ -491,6 +508,11 @@ pub const Mp4Reader = struct {
             size = self.file_size - offset;
         }
 
+        // Validate box size against header and file bounds to prevent underflow/overflow
+        if (size < header_size or size > self.file_size - offset) {
+            return VideoError.InvalidHeader;
+        }
+
         return BoxHeader{
             .box_type = box_type,
             .size = size,
@@ -499,12 +521,18 @@ pub const Mp4Reader = struct {
         };
     }
 
+    fn readExact(self: *Self, buf: []u8) !void {
+        const n = try self.source.read(buf);
+        if (n < buf.len) return VideoError.TruncatedData;
+    }
+
     /// Parse ftyp box
     fn parseFtyp(self: *Self, header: BoxHeader) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         @memcpy(&self.brand, buf[0..4]);
         // buf[4..8] is minor_version
@@ -512,7 +540,7 @@ pub const Mp4Reader = struct {
         // Read compatible brands
         const remaining = header.dataSize() - 8;
         var i: u64 = 0;
-        while (i < remaining) : (i += 4) {
+        while (i + 4 <= remaining) : (i += 4) {
             var brand: [4]u8 = undefined;
             const read = try self.source.read(&brand);
             if (read < 4) break;
@@ -525,8 +553,9 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
                 .mvhd => try self.parseMvhd(child),
@@ -543,21 +572,27 @@ pub const Mp4Reader = struct {
 
     /// Parse mvhd box (movie header)
     fn parseMvhd(self: *Self, header: BoxHeader) !void {
+        if (header.dataSize() < 20) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
-        var buf: [108]u8 = undefined;
-        _ = try self.source.read(&buf);
-
-        const version = buf[0];
+        var ver_buf: [4]u8 = undefined;
+        try self.readExact(&ver_buf);
+        const version = ver_buf[0];
 
         if (version == 0) {
-            // 32-bit times
-            self.timescale = std.mem.readInt(u32, buf[12..16], .big);
-            self.duration = std.mem.readInt(u32, buf[16..20], .big);
+            if (header.dataSize() < 20) return VideoError.TruncatedData;
+            var buf: [16]u8 = undefined;
+            try self.readExact(&buf);
+            // 32-bit times (offsets 12..20 from box data start -> 8..16 here)
+            self.timescale = std.mem.readInt(u32, buf[8..12], .big);
+            self.duration = std.mem.readInt(u32, buf[12..16], .big);
         } else {
+            if (header.dataSize() < 32) return VideoError.TruncatedData;
+            var buf: [28]u8 = undefined;
+            try self.readExact(&buf);
             // 64-bit times (version 1)
-            self.timescale = std.mem.readInt(u32, buf[20..24], .big);
-            self.duration = std.mem.readInt(u64, buf[24..32], .big);
+            self.timescale = std.mem.readInt(u32, buf[16..20], .big);
+            self.duration = std.mem.readInt(u64, buf[20..28], .big);
         }
     }
 
@@ -580,12 +615,17 @@ pub const Mp4Reader = struct {
             },
             .sample_table = SampleTable.init(self.allocator),
         };
+        errdefer {
+            track.sample_table.deinit();
+            if (track.info.codec_config) |cfg| self.allocator.free(cfg);
+        }
 
         var offset = header.data_offset;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
                 .tkhd => try self.parseTkhd(child, &track.info),
@@ -602,20 +642,26 @@ pub const Mp4Reader = struct {
 
     /// Parse tkhd box (track header)
     fn parseTkhd(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 84) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
-        var buf: [92]u8 = undefined;
-        _ = try self.source.read(&buf);
+        var ver_buf: [1]u8 = undefined;
+        try self.readExact(&ver_buf);
+        const version = ver_buf[0];
 
-        const version = buf[0];
-
+        try self.source.seekTo(header.data_offset);
         if (version == 0) {
+            var buf: [84]u8 = undefined;
+            try self.readExact(&buf);
             info.track_id = std.mem.readInt(u32, buf[12..16], .big);
             info.duration = std.mem.readInt(u32, buf[20..24], .big);
             // Width and height are 16.16 fixed point at bytes 76-84
             info.width = @intCast(std.mem.readInt(u32, buf[76..80], .big) >> 16);
             info.height = @intCast(std.mem.readInt(u32, buf[80..84], .big) >> 16);
         } else {
+            if (header.dataSize() < 92) return VideoError.TruncatedData;
+            var buf: [92]u8 = undefined;
+            try self.readExact(&buf);
             info.track_id = std.mem.readInt(u32, buf[20..24], .big);
             info.duration = std.mem.readInt(u64, buf[28..36], .big);
             info.width = @intCast(std.mem.readInt(u32, buf[84..88], .big) >> 16);
@@ -628,8 +674,9 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
                 .mdhd => try self.parseMdhd(child, &track.info),
@@ -645,17 +692,23 @@ pub const Mp4Reader = struct {
 
     /// Parse mdhd box (media header)
     fn parseMdhd(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 20) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
-        var buf: [32]u8 = undefined;
-        _ = try self.source.read(&buf);
+        var ver_buf: [1]u8 = undefined;
+        try self.readExact(&ver_buf);
+        const version = ver_buf[0];
 
-        const version = buf[0];
-
+        try self.source.seekTo(header.data_offset);
         if (version == 0) {
+            var buf: [20]u8 = undefined;
+            try self.readExact(&buf);
             info.timescale = std.mem.readInt(u32, buf[12..16], .big);
             info.duration = std.mem.readInt(u32, buf[16..20], .big);
         } else {
+            if (header.dataSize() < 32) return VideoError.TruncatedData;
+            var buf: [32]u8 = undefined;
+            try self.readExact(&buf);
             info.timescale = std.mem.readInt(u32, buf[20..24], .big);
             info.duration = std.mem.readInt(u64, buf[24..32], .big);
         }
@@ -663,10 +716,11 @@ pub const Mp4Reader = struct {
 
     /// Parse hdlr box (handler reference)
     fn parseHdlr(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 12) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [12]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const handler_type = buf[8..12];
 
@@ -686,8 +740,9 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
                 .stbl => try self.parseStbl(child, track),
@@ -704,8 +759,9 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
                 .stsd => try self.parseStsd(child, &track.info),
@@ -726,16 +782,18 @@ pub const Mp4Reader = struct {
 
     /// Parse stsd box (sample description)
     fn parseStsd(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
-        if (entry_count == 0) return;
+        if (entry_count == 0 or header.dataSize() < 16) return;
 
         // Read first sample entry
         const entry_header = try self.readBoxHeader(header.data_offset + 8);
+        if (entry_header.size > header.dataSize() - 8) return VideoError.InvalidHeader;
 
         switch (entry_header.box_type) {
             // Video codecs
@@ -777,12 +835,24 @@ pub const Mp4Reader = struct {
         }
     }
 
+    fn readCodecConfig(self: *Self, child: BoxHeader, info: *TrackInfo) !void {
+        const config_size = child.dataSize();
+        if (config_size == 0 or config_size >= 1024 * 1024) return;
+        const config = try self.allocator.alloc(u8, @intCast(config_size));
+        errdefer self.allocator.free(config);
+        try self.source.seekTo(child.data_offset);
+        try self.readExact(config);
+        if (info.codec_config) |old| self.allocator.free(old);
+        info.codec_config = config;
+    }
+
     /// Parse visual sample entry (video codec config)
     fn parseVisualSampleEntry(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 78) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [78]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         // Width and height at bytes 24-28
         info.width = std.mem.readInt(u16, buf[24..26], .big);
@@ -792,20 +862,12 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset + 78;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
-                .avcC, .hvcC, .vpcC, .av1C => {
-                    // Read codec config
-                    const config_size = child.dataSize();
-                    if (config_size > 0 and config_size < 1024 * 1024) {
-                        const config = try self.allocator.alloc(u8, @intCast(config_size));
-                        try self.source.seekTo(child.data_offset);
-                        _ = try self.source.read(config);
-                        info.codec_config = config;
-                    }
-                },
+                .avcC, .hvcC, .vpcC, .av1C => try self.readCodecConfig(child, info),
                 else => {},
             }
 
@@ -816,13 +878,15 @@ pub const Mp4Reader = struct {
 
     /// Parse audio sample entry
     fn parseAudioSampleEntry(self: *Self, header: BoxHeader, info: *TrackInfo) !void {
+        if (header.dataSize() < 28) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [28]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         // Channels at bytes 16-18, sample rate at 24-28 (16.16 fixed point)
-        info.channels = @intCast(std.mem.readInt(u16, buf[16..18], .big));
+        const channels_u16 = std.mem.readInt(u16, buf[16..18], .big);
+        info.channels = @intCast(@min(channels_u16, std.math.maxInt(u8)));
         info.bits_per_sample = std.mem.readInt(u16, buf[18..20], .big);
         info.sample_rate = std.mem.readInt(u32, buf[24..28], .big) >> 16;
 
@@ -830,30 +894,12 @@ pub const Mp4Reader = struct {
         var offset = header.data_offset + 28;
         const end = header.data_offset + header.dataSize();
 
-        while (offset < end) {
+        while (offset + 8 <= end) {
             const child = try self.readBoxHeader(offset);
+            if (child.size > end - offset) return VideoError.InvalidHeader;
 
             switch (child.box_type) {
-                .esds => {
-                    // Read elementary stream descriptor
-                    const config_size = child.dataSize();
-                    if (config_size > 0 and config_size < 1024 * 1024) {
-                        const config = try self.allocator.alloc(u8, @intCast(config_size));
-                        try self.source.seekTo(child.data_offset);
-                        _ = try self.source.read(config);
-                        info.codec_config = config;
-                    }
-                },
-                .dOps, .dfLa => {
-                    // Opus/FLAC config
-                    const config_size = child.dataSize();
-                    if (config_size > 0 and config_size < 1024 * 1024) {
-                        const config = try self.allocator.alloc(u8, @intCast(config_size));
-                        try self.source.seekTo(child.data_offset);
-                        _ = try self.source.read(config);
-                        info.codec_config = config;
-                    }
-                },
+                .esds, .dOps, .dfLa => try self.readCodecConfig(child, info),
                 else => {},
             }
 
@@ -864,71 +910,81 @@ pub const Mp4Reader = struct {
 
     /// Parse stts box (time-to-sample)
     fn parseStts(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 8 > header.dataSize() - 8) return VideoError.TruncatedData;
 
-        var total_samples: u32 = 0;
+        var total_samples: u64 = 0;
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var entry_buf: [8]u8 = undefined;
-            _ = try self.source.read(&entry_buf);
+            try self.readExact(&entry_buf);
 
             const entry = SttsEntry{
                 .sample_count = std.mem.readInt(u32, entry_buf[0..4], .big),
                 .sample_delta = std.mem.readInt(u32, entry_buf[4..8], .big),
             };
-            total_samples += entry.sample_count;
+            total_samples = std.math.add(u64, total_samples, entry.sample_count) catch return VideoError.InvalidHeader;
             try stbl.time_to_sample.append(self.allocator, entry);
         }
-        stbl.total_samples = total_samples;
+        stbl.total_samples = @intCast(@min(total_samples, std.math.maxInt(u32)));
     }
 
     /// Parse ctts box (composition time-to-sample)
     fn parseCtts(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const version = buf[0];
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 8 > header.dataSize() - 8) return VideoError.TruncatedData;
 
         var ctts: std.ArrayList(CttsEntry) = .empty;
+        errdefer ctts.deinit(self.allocator);
 
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var entry_buf: [8]u8 = undefined;
-            _ = try self.source.read(&entry_buf);
+            try self.readExact(&entry_buf);
+
+            const sample_offset: i32 = if (version == 0) blk: {
+                const raw = std.mem.readInt(u32, entry_buf[4..8], .big);
+                break :blk @intCast(@min(raw, @as(u32, std.math.maxInt(i32))));
+            } else std.mem.readInt(i32, entry_buf[4..8], .big);
 
             const entry = CttsEntry{
                 .sample_count = std.mem.readInt(u32, entry_buf[0..4], .big),
-                .sample_offset = if (version == 0)
-                    @intCast(std.mem.readInt(u32, entry_buf[4..8], .big))
-                else
-                    std.mem.readInt(i32, entry_buf[4..8], .big),
+                .sample_offset = sample_offset,
             };
             try ctts.append(self.allocator, entry);
         }
+        if (stbl.comp_time_to_sample) |*old| old.deinit(self.allocator);
         stbl.comp_time_to_sample = ctts;
     }
 
     /// Parse stsc box (sample-to-chunk)
     fn parseStsc(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 12 > header.dataSize() - 8) return VideoError.TruncatedData;
 
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var entry_buf: [12]u8 = undefined;
-            _ = try self.source.read(&entry_buf);
+            try self.readExact(&entry_buf);
 
             const entry = StscEntry{
                 .first_chunk = std.mem.readInt(u32, entry_buf[0..4], .big),
@@ -941,23 +997,27 @@ pub const Mp4Reader = struct {
 
     /// Parse stsz box (sample sizes)
     fn parseStsz(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 12) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [12]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         stbl.sample_size = std.mem.readInt(u32, buf[4..8], .big);
         const sample_count = std.mem.readInt(u32, buf[8..12], .big);
 
         if (stbl.sample_size == 0) {
+            if (@as(u64, sample_count) * 4 > header.dataSize() - 12) return VideoError.TruncatedData;
             // Variable size samples
             var sizes: std.ArrayList(u32) = .empty;
+            errdefer sizes.deinit(self.allocator);
             var i: u32 = 0;
             while (i < sample_count) : (i += 1) {
                 var size_buf: [4]u8 = undefined;
-                _ = try self.source.read(&size_buf);
+                try self.readExact(&size_buf);
                 try sizes.append(self.allocator, std.mem.readInt(u32, &size_buf, .big));
             }
+            if (stbl.sample_sizes) |*old| old.deinit(self.allocator);
             stbl.sample_sizes = sizes;
         }
 
@@ -968,54 +1028,62 @@ pub const Mp4Reader = struct {
 
     /// Parse stco box (chunk offsets 32-bit)
     fn parseStco(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 4 > header.dataSize() - 8) return VideoError.TruncatedData;
 
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var offset_buf: [4]u8 = undefined;
-            _ = try self.source.read(&offset_buf);
+            try self.readExact(&offset_buf);
             try stbl.chunk_offsets.append(self.allocator, std.mem.readInt(u32, &offset_buf, .big));
         }
     }
 
     /// Parse co64 box (chunk offsets 64-bit)
     fn parseCo64(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 8 > header.dataSize() - 8) return VideoError.TruncatedData;
 
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var offset_buf: [8]u8 = undefined;
-            _ = try self.source.read(&offset_buf);
+            try self.readExact(&offset_buf);
             try stbl.chunk_offsets.append(self.allocator, std.mem.readInt(u64, &offset_buf, .big));
         }
     }
 
     /// Parse stss box (sync samples / keyframes)
     fn parseStss(self: *Self, header: BoxHeader, stbl: *SampleTable) !void {
+        if (header.dataSize() < 8) return VideoError.TruncatedData;
         try self.source.seekTo(header.data_offset);
 
         var buf: [8]u8 = undefined;
-        _ = try self.source.read(&buf);
+        try self.readExact(&buf);
 
         const entry_count = std.mem.readInt(u32, buf[4..8], .big);
+        if (@as(u64, entry_count) * 4 > header.dataSize() - 8) return VideoError.TruncatedData;
 
         var ss: std.ArrayList(u32) = .empty;
+        errdefer ss.deinit(self.allocator);
         var i: u32 = 0;
         while (i < entry_count) : (i += 1) {
             var sample_buf: [4]u8 = undefined;
-            _ = try self.source.read(&sample_buf);
+            try self.readExact(&sample_buf);
             try ss.append(self.allocator, std.mem.readInt(u32, &sample_buf, .big));
         }
+        if (stbl.sync_samples) |*old| old.deinit(self.allocator);
         stbl.sync_samples = ss;
     }
 
@@ -1102,4 +1170,18 @@ test "SampleTable init and deinit" {
     try stbl.chunk_offsets.append(std.testing.allocator, 1000);
 
     try std.testing.expectEqual(@as(usize, 1), stbl.time_to_sample.items.len);
+
+    // Malformed minInt(i32) ctts offset must not panic
+    var ctts: std.ArrayList(CttsEntry) = .empty;
+    try ctts.append(std.testing.allocator, .{ .sample_count = 1, .sample_offset = std.math.minInt(i32) });
+    stbl.comp_time_to_sample = ctts;
+    try std.testing.expectEqual(@as(u64, 0), stbl.getSamplePts(0));
+
+    // Malformed MP4 box with size < 8 must return InvalidHeader cleanly
+    const bad_mp4 = [_]u8{ 0, 0, 0, 4, 'f', 't', 'y', 'p' };
+    var bs = source.BufferSource.init(&bad_mp4);
+    var src = bs.source();
+    var reader = Mp4Reader.init(std.testing.allocator, &src);
+    defer reader.deinit();
+    try std.testing.expectError(VideoError.InvalidHeader, reader.parse());
 }

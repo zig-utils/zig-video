@@ -134,6 +134,8 @@ pub const AdaptationField = struct {
 
         const length = data[0];
         if (length == 0 or data.len < 2) return .{ .length = length };
+        const af_end = @min(1 + @as(usize, length), data.len);
+        if (af_end < 2) return .{ .length = length };
 
         var af = AdaptationField{
             .length = length,
@@ -150,7 +152,7 @@ pub const AdaptationField = struct {
         var offset: usize = 2;
 
         // PCR (6 bytes)
-        if (af.pcr_flag and offset + 6 <= data.len) {
+        if (af.pcr_flag and offset + 6 <= af_end) {
             const pcr_base = (@as(u64, data[offset]) << 25) |
                 (@as(u64, data[offset + 1]) << 17) |
                 (@as(u64, data[offset + 2]) << 9) |
@@ -162,7 +164,7 @@ pub const AdaptationField = struct {
         }
 
         // OPCR (6 bytes)
-        if (af.opcr_flag and offset + 6 <= data.len) {
+        if (af.opcr_flag and offset + 6 <= af_end) {
             const opcr_base = (@as(u64, data[offset]) << 25) |
                 (@as(u64, data[offset + 1]) << 17) |
                 (@as(u64, data[offset + 2]) << 9) |
@@ -337,7 +339,7 @@ pub const TsReader = struct {
 
     fn parsePat(self: *TsReader, packet: *const [TS_PACKET_SIZE]u8) !void {
         const header = TsPacketHeader.parse(packet[0..4]);
-        if (!header.payload_unit_start) return;
+        if (!header.payload_unit_start or !header.hasPayload()) return;
 
         var offset: usize = 4;
 
@@ -389,7 +391,7 @@ pub const TsReader = struct {
 
     fn parsePmt(self: *TsReader, packet: *const [TS_PACKET_SIZE]u8, program_number: u16) !void {
         const header = TsPacketHeader.parse(packet[0..4]);
-        if (!header.payload_unit_start) return;
+        if (!header.payload_unit_start or !header.hasPayload()) return;
 
         var offset: usize = 4;
 

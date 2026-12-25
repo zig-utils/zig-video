@@ -373,22 +373,30 @@ pub const FlvMetadata = struct {
     }
 
     pub fn getWidth(self: *const FlvMetadata) u32 {
+        if (!std.math.isFinite(self.width) or self.width <= 0.0) return 0;
+        if (self.width >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) return std.math.maxInt(u32);
         return @intFromFloat(self.width);
     }
 
     pub fn getHeight(self: *const FlvMetadata) u32 {
+        if (!std.math.isFinite(self.height) or self.height <= 0.0) return 0;
+        if (self.height >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) return std.math.maxInt(u32);
         return @intFromFloat(self.height);
     }
 
     pub fn getDurationMs(self: *const FlvMetadata) u64 {
-        return @intFromFloat(self.duration * 1000);
+        const ms = self.duration * 1000.0;
+        if (!std.math.isFinite(ms) or ms <= 0.0) return 0;
+        if (ms >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+        return @intFromFloat(ms);
     }
 };
 
 fn parseAmfStrictNumberArray(data: []const u8, allocator: Allocator) ?struct { values: []f64, bytes_read: usize } {
     if (data.len < 4) return null;
     const count = std.mem.readInt(u32, data[0..4], .big);
-    if (count > 1_000_000) return null;
+    // Each AMF0 number element consumes 1 type byte + 8 payload bytes = 9 bytes
+    if (count > 1_000_000 or @as(u64, count) * 9 > data.len - 4) return null;
     var offset: usize = 4;
     var values = allocator.alloc(f64, count) catch return null;
     errdefer allocator.free(values);
@@ -409,6 +417,8 @@ fn parseAmfStrictNumberArray(data: []const u8, allocator: Allocator) ?struct { v
     }
     return .{ .values = values, .bytes_read = offset };
 }
+
+const MAX_AMF_DEPTH: u8 = 32;
 
 fn parseKeyframesObject(data: []const u8, meta: *FlvMetadata, allocator: Allocator) ?usize {
     var offset: usize = 0;
@@ -442,6 +452,11 @@ fn parseKeyframesObject(data: []const u8, meta: *FlvMetadata, allocator: Allocat
 }
 
 fn skipAmfValue(val_type: AmfType, data: []const u8) ?usize {
+    return skipAmfValueDepth(val_type, data, 0);
+}
+
+fn skipAmfValueDepth(val_type: AmfType, data: []const u8, depth: u8) ?usize {
+    if (depth >= MAX_AMF_DEPTH) return null;
     return switch (val_type) {
         .number => if (data.len >= 8) 8 else null,
         .boolean => if (data.len >= 1) 1 else null,
@@ -451,8 +466,8 @@ fn skipAmfValue(val_type: AmfType, data: []const u8) ?usize {
         .date => if (data.len >= 10) 10 else null,
         .long_string, .xml_document => blk: {
             if (data.len < 4) break :blk null;
-            const len = std.mem.readInt(u32, data[0..4], .big);
-            if (data.len < 4 + len) break :blk null;
+            const len: usize = std.mem.readInt(u32, data[0..4], .big);
+            if (len > data.len - 4) break :blk null;
             break :blk 4 + len;
         },
         .strict_array => blk: {
@@ -463,7 +478,7 @@ fn skipAmfValue(val_type: AmfType, data: []const u8) ?usize {
                 if (off >= data.len) break :blk null;
                 const et: AmfType = @fromBackingInt(@intCast(data[off]));
                 off += 1;
-                off += skipAmfValue(et, data[off..]) orelse break :blk null;
+                off += skipAmfValueDepth(et, data[off..], depth + 1) orelse break :blk null;
             }
             break :blk off;
         },
@@ -479,7 +494,7 @@ fn skipAmfValue(val_type: AmfType, data: []const u8) ?usize {
                 if (off >= data.len) break :blk null;
                 const vt: AmfType = @fromBackingInt(@intCast(data[off]));
                 off += 1;
-                off += skipAmfValue(vt, data[off..]) orelse break :blk null;
+                off += skipAmfValueDepth(vt, data[off..], depth + 1) orelse break :blk null;
             }
             break :blk off;
         },
@@ -609,17 +624,16 @@ pub const FlvDemuxer = struct {
 
     pub fn init(data: []const u8, allocator: Allocator) ?FlvDemuxer {
         const header = FlvHeader.parse(data) orelse return null;
+        if (header.data_offset < FLV_HEADER_SIZE or header.data_offset > data.len) return null;
+        const start_offset = std.math.add(usize, header.data_offset, FLV_PREV_TAG_SIZE) catch return null;
 
         var demuxer = FlvDemuxer{
             .header = header,
             .metadata = null,
-            .current_offset = header.data_offset,
+            .current_offset = start_offset,
             .data = data,
             .allocator = allocator,
         };
-
-        // Skip PreviousTagSize0 (4 bytes of zeros)
-        demuxer.current_offset += FLV_PREV_TAG_SIZE;
 
         // Try to parse first tag as metadata
         if (demuxer.readNextTag()) |first_tag| {
@@ -627,7 +641,7 @@ pub const FlvDemuxer = struct {
                 demuxer.metadata = parseMetadata(first_tag.data, allocator);
             } else {
                 // Rewind if not metadata
-                demuxer.current_offset = header.data_offset + FLV_PREV_TAG_SIZE;
+                demuxer.current_offset = start_offset;
             }
         }
 
@@ -695,8 +709,11 @@ pub const FlvDemuxer = struct {
                     }
 
                     if (best_idx < positions.len) {
-                        self.current_offset = @intFromFloat(positions[best_idx]);
-                        return true;
+                        const pos_f = positions[best_idx];
+                        if (std.math.isFinite(pos_f) and pos_f >= 0.0 and pos_f < @as(f64, @floatFromInt(self.data.len))) {
+                            self.current_offset = @intFromFloat(pos_f);
+                            return true;
+                        }
                     }
                 }
             }

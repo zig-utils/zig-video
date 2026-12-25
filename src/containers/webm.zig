@@ -329,6 +329,7 @@ pub const WebmReader = struct {
             .cue_points = .empty,
             .allocator = allocator,
         };
+        errdefer reader.deinit();
 
         try reader.parse();
         return reader;
@@ -343,15 +344,24 @@ pub const WebmReader = struct {
         self.cue_points.deinit(self.allocator);
     }
 
+    fn elementEndBounded(_: *const Self, elem: Element, limit: usize) !usize {
+        if (elem.is_unknown_size) return limit;
+        if (elem.data_offset > limit) return VideoError.TruncatedData;
+        const start: usize = @intCast(elem.data_offset);
+        if (elem.size > limit - start) return VideoError.TruncatedData;
+        return start + @as(usize, @intCast(elem.size));
+    }
+
     fn parse(self: *Self) !void {
         // Parse EBML header
         const ebml_element = try self.readElement();
         if (ebml_element.id != @backingInt(ElementId.ebml)) {
             return VideoError.InvalidMagicBytes;
         }
+        if (ebml_element.is_unknown_size) return VideoError.InvalidHeader;
 
         // Skip to end of EBML header
-        self.pos = @intCast(ebml_element.data_offset + ebml_element.size);
+        self.pos = try self.elementEndBounded(ebml_element, self.data.len);
 
         // Parse Segment
         const segment_element = try self.readElement();
@@ -362,36 +372,28 @@ pub const WebmReader = struct {
         self.segment_offset = segment_element.data_offset;
 
         // Parse segment contents
-        const segment_end = if (segment_element.is_unknown_size)
-            self.data.len
-        else
-            @as(usize, @intCast(segment_element.data_offset + segment_element.size));
+        const segment_end = try self.elementEndBounded(segment_element, self.data.len);
 
         while (self.pos < segment_end) {
             const element = self.readElement() catch break;
-            const element_end = @as(usize, @intCast(element.data_offset + element.size));
+            const element_end = self.elementEndBounded(element, segment_end) catch break;
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
-                .info => try self.parseSegmentInfo(element),
-                .tracks => try self.parseTracks(element),
-                .cues => try self.parseCues(element),
-                .cluster, .seek_head, .tags, .chapters, .attachments => {
-                    // Skip these for now
-                    self.pos = element_end;
-                },
+                .info => try self.parseSegmentInfo(element, element_end),
+                .tracks => try self.parseTracks(element, element_end),
+                .cues => try self.parseCues(element, element_end),
                 else => {
                     self.pos = element_end;
                 },
             }
+            if (self.pos < element_end) self.pos = element_end;
         }
     }
 
-    fn parseSegmentInfo(self: *Self, parent: Element) !void {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseSegmentInfo(self: *Self, _: Element, end: usize) !void {
         while (self.pos < end) {
             const element = try self.readElement();
-            const data_end = @as(usize, @intCast(element.data_offset + element.size));
+            const data_end = try self.elementEndBounded(element, end);
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .timecode_scale => {
@@ -401,13 +403,19 @@ pub const WebmReader = struct {
                     self.segment_info.duration = try self.readFloat(element.size);
                 },
                 .muxing_app => {
-                    self.segment_info.muxing_app = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (self.segment_info.muxing_app) |old| self.allocator.free(old);
+                    self.segment_info.muxing_app = s;
                 },
                 .writing_app => {
-                    self.segment_info.writing_app = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (self.segment_info.writing_app) |old| self.allocator.free(old);
+                    self.segment_info.writing_app = s;
                 },
                 .title => {
-                    self.segment_info.title = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (self.segment_info.title) |old| self.allocator.free(old);
+                    self.segment_info.title = s;
                 },
                 .date_utc => {
                     self.segment_info.date_utc = try self.readInt(element.size);
@@ -416,32 +424,32 @@ pub const WebmReader = struct {
                     self.pos = data_end;
                 },
             }
+            if (self.pos < data_end) self.pos = data_end;
         }
     }
 
-    fn parseTracks(self: *Self, parent: Element) !void {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseTracks(self: *Self, _: Element, end: usize) !void {
         while (self.pos < end) {
             const element = try self.readElement();
+            const elem_end = try self.elementEndBounded(element, end);
 
             if (@as(ElementId, @fromBackingInt(@intCast(element.id))) == .track_entry) {
-                const track = try self.parseTrackEntry(element);
+                var track = try self.parseTrackEntry(element, elem_end);
+                errdefer track.deinit();
                 try self.tracks.append(self.allocator, track);
             } else {
-                self.pos = @intCast(element.data_offset + element.size);
+                self.pos = elem_end;
             }
+            if (self.pos < elem_end) self.pos = elem_end;
         }
     }
 
-    fn parseTrackEntry(self: *Self, parent: Element) !TrackInfo {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseTrackEntry(self: *Self, _: Element, end: usize) !TrackInfo {
         var track = TrackInfo{
             .track_number = 0,
             .track_uid = 0,
             .track_type = .video,
-            .codec_id = undefined,
+            .codec_id = &.{},
             .codec_private = null,
             .codec_delay = 0,
             .seek_pre_roll = 0,
@@ -452,12 +460,17 @@ pub const WebmReader = struct {
             .audio = null,
             .allocator = self.allocator,
         };
-
         var codec_id_set = false;
+        errdefer {
+            if (codec_id_set) self.allocator.free(track.codec_id);
+            if (track.codec_private) |cp| self.allocator.free(cp);
+            if (track.language) |lang| self.allocator.free(lang);
+            if (track.name) |n| self.allocator.free(n);
+        }
 
         while (self.pos < end) {
             const element = try self.readElement();
-            const data_end = @as(usize, @intCast(element.data_offset + element.size));
+            const data_end = try self.elementEndBounded(element, end);
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .track_number => {
@@ -468,14 +481,19 @@ pub const WebmReader = struct {
                 },
                 .track_type => {
                     const type_val = try self.readUint(element.size);
-                    track.track_type = @fromBackingInt(@intCast(@as(u8, @intCast(type_val))));
+                    if (type_val > std.math.maxInt(u8)) return VideoError.InvalidHeader;
+                    track.track_type = std.enums.fromInt(TrackType, @as(u8, @intCast(type_val))) orelse return VideoError.InvalidHeader;
                 },
                 .codec_id => {
-                    track.codec_id = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (codec_id_set) self.allocator.free(track.codec_id);
+                    track.codec_id = s;
                     codec_id_set = true;
                 },
                 .codec_private => {
-                    track.codec_private = try self.readBytes(element.size);
+                    const b = try self.readBytes(element.size);
+                    if (track.codec_private) |old| self.allocator.free(old);
+                    track.codec_private = b;
                 },
                 .codec_delay => {
                     track.codec_delay = try self.readUint(element.size);
@@ -487,21 +505,26 @@ pub const WebmReader = struct {
                     track.default_duration = try self.readUint(element.size);
                 },
                 .language => {
-                    track.language = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (track.language) |old| self.allocator.free(old);
+                    track.language = s;
                 },
                 .name => {
-                    track.name = try self.readString(element.size);
+                    const s = try self.readString(element.size);
+                    if (track.name) |old| self.allocator.free(old);
+                    track.name = s;
                 },
                 .video => {
-                    track.video = try self.parseVideoTrack(element);
+                    track.video = try self.parseVideoTrack(element, data_end);
                 },
                 .audio => {
-                    track.audio = try self.parseAudioTrack(element);
+                    track.audio = try self.parseAudioTrack(element, data_end);
                 },
                 else => {
                     self.pos = data_end;
                 },
             }
+            if (self.pos < data_end) self.pos = data_end;
         }
 
         if (!codec_id_set) {
@@ -511,9 +534,7 @@ pub const WebmReader = struct {
         return track;
     }
 
-    fn parseVideoTrack(self: *Self, parent: Element) !VideoTrackInfo {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseVideoTrack(self: *Self, _: Element, end: usize) !VideoTrackInfo {
         var video = VideoTrackInfo{
             .pixel_width = 0,
             .pixel_height = 0,
@@ -526,42 +547,53 @@ pub const WebmReader = struct {
 
         while (self.pos < end) {
             const element = try self.readElement();
-            const data_end = @as(usize, @intCast(element.data_offset + element.size));
+            const data_end = try self.elementEndBounded(element, end);
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .pixel_width => {
-                    video.pixel_width = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u32)) return VideoError.InvalidHeader;
+                    video.pixel_width = @intCast(v);
                 },
                 .pixel_height => {
-                    video.pixel_height = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u32)) return VideoError.InvalidHeader;
+                    video.pixel_height = @intCast(v);
                 },
                 .display_width => {
-                    video.display_width = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u32)) return VideoError.InvalidHeader;
+                    video.display_width = @intCast(v);
                 },
                 .display_height => {
-                    video.display_height = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u32)) return VideoError.InvalidHeader;
+                    video.display_height = @intCast(v);
                 },
                 .frame_rate => {
                     video.frame_rate = try self.readFloat(element.size);
                 },
                 .stereo_mode => {
-                    video.stereo_mode = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u8)) return VideoError.InvalidHeader;
+                    video.stereo_mode = @intCast(v);
                 },
                 .alpha_mode => {
-                    video.alpha_mode = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u8)) return VideoError.InvalidHeader;
+                    video.alpha_mode = @intCast(v);
                 },
                 else => {
                     self.pos = data_end;
                 },
             }
+            if (self.pos < data_end) self.pos = data_end;
         }
 
         return video;
     }
 
-    fn parseAudioTrack(self: *Self, parent: Element) !AudioTrackInfo {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseAudioTrack(self: *Self, _: Element, end: usize) !AudioTrackInfo {
         var audio = AudioTrackInfo{
             .sampling_frequency = 8000, // Default
             .output_sampling_frequency = null,
@@ -571,7 +603,7 @@ pub const WebmReader = struct {
 
         while (self.pos < end) {
             const element = try self.readElement();
-            const data_end = @as(usize, @intCast(element.data_offset + element.size));
+            const data_end = try self.elementEndBounded(element, end);
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .sampling_frequency => {
@@ -581,38 +613,41 @@ pub const WebmReader = struct {
                     audio.output_sampling_frequency = try self.readFloat(element.size);
                 },
                 .channels => {
-                    audio.channels = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u8)) return VideoError.InvalidHeader;
+                    audio.channels = @intCast(v);
                 },
                 .bit_depth => {
-                    audio.bit_depth = @intCast(try self.readUint(element.size));
+                    const v = try self.readUint(element.size);
+                    if (v > std.math.maxInt(u8)) return VideoError.InvalidHeader;
+                    audio.bit_depth = @intCast(v);
                 },
                 else => {
                     self.pos = data_end;
                 },
             }
+            if (self.pos < data_end) self.pos = data_end;
         }
 
         return audio;
     }
 
-    fn parseCues(self: *Self, parent: Element) !void {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseCues(self: *Self, _: Element, end: usize) !void {
         while (self.pos < end) {
             const element = try self.readElement();
+            const elem_end = try self.elementEndBounded(element, end);
 
             if (@as(ElementId, @fromBackingInt(@intCast(element.id))) == .cue_point) {
-                const cue = try self.parseCuePoint(element);
+                const cue = try self.parseCuePoint(element, elem_end);
                 try self.cue_points.append(self.allocator, cue);
             } else {
-                self.pos = @intCast(element.data_offset + element.size);
+                self.pos = elem_end;
             }
+            if (self.pos < elem_end) self.pos = elem_end;
         }
     }
 
-    fn parseCuePoint(self: *Self, parent: Element) !CuePoint {
-        const end = @as(usize, @intCast(parent.data_offset + parent.size));
-
+    fn parseCuePoint(self: *Self, _: Element, end: usize) !CuePoint {
         var cue = CuePoint{
             .time = 0,
             .track = 0,
@@ -624,7 +659,7 @@ pub const WebmReader = struct {
 
         while (self.pos < end) {
             const element = try self.readElement();
-            const data_end = @as(usize, @intCast(element.data_offset + element.size));
+            const data_end = try self.elementEndBounded(element, end);
 
             switch (@as(ElementId, @fromBackingInt(@intCast(element.id)))) {
                 .cue_time => {
@@ -635,7 +670,7 @@ pub const WebmReader = struct {
                     const positions_end = data_end;
                     while (self.pos < positions_end) {
                         const pos_element = try self.readElement();
-                        const pos_data_end = @as(usize, @intCast(pos_element.data_offset + pos_element.size));
+                        const pos_data_end = try self.elementEndBounded(pos_element, positions_end);
 
                         switch (@as(ElementId, @fromBackingInt(@intCast(pos_element.id)))) {
                             .cue_track => {
@@ -657,12 +692,14 @@ pub const WebmReader = struct {
                                 self.pos = pos_data_end;
                             },
                         }
+                        if (self.pos < pos_data_end) self.pos = pos_data_end;
                     }
                 },
                 else => {
                     self.pos = data_end;
                 },
             }
+            if (self.pos < data_end) self.pos = data_end;
         }
 
         return cue;
@@ -761,23 +798,25 @@ pub const WebmReader = struct {
     }
 
     fn readInt(self: *Self, size: u64) !i64 {
+        if (size == 0 or size > 8) return VideoError.InvalidHeader;
         const len: usize = @intCast(size);
-        if (self.pos + len > self.data.len or len == 0) {
+        if (len > self.data.len - self.pos) {
             return VideoError.TruncatedData;
         }
 
-        // Sign extend from first byte
-        var value: i64 = @as(i8, @bitCast(self.data[self.pos]));
+        // Sign extend via unsigned shifts so negative values never trigger signed shift overflow
+        var uval: u64 = @bitCast(@as(i64, @as(i8, @bitCast(self.data[self.pos]))));
         for (1..len) |i| {
-            value = (value << 8) | self.data[self.pos + i];
+            uval = (uval << 8) | self.data[self.pos + i];
         }
 
         self.pos += len;
-        return value;
+        return @bitCast(uval);
     }
 
     fn readFloat(self: *Self, size: u64) !f64 {
         if (size == 4) {
+            if (self.data.len - self.pos < 4) return VideoError.TruncatedData;
             const bytes = self.data[self.pos..][0..4];
             self.pos += 4;
             return @floatCast(@as(f32, @bitCast([4]u8{
@@ -787,6 +826,7 @@ pub const WebmReader = struct {
                 bytes[0],
             })));
         } else if (size == 8) {
+            if (self.data.len - self.pos < 8) return VideoError.TruncatedData;
             const bytes = self.data[self.pos..][0..8];
             self.pos += 8;
             return @as(f64, @bitCast([8]u8{
@@ -804,10 +844,10 @@ pub const WebmReader = struct {
     }
 
     fn readString(self: *Self, size: u64) ![]u8 {
-        const len: usize = @intCast(size);
-        if (self.pos + len > self.data.len) {
+        if (size > self.data.len - self.pos) {
             return VideoError.TruncatedData;
         }
+        const len: usize = @intCast(size);
 
         const str = try self.allocator.alloc(u8, len);
         @memcpy(str, self.data[self.pos..][0..len]);
