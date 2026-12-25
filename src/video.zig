@@ -169,6 +169,97 @@ pub const byte_tail = @import("core/byte_tail.zig");
 pub const ByteTail = byte_tail.Tail;
 pub const process_output_wire = @import("core/process_output_wire.zig");
 
+// ============================================================================
+// Container Formats
+// ============================================================================
+
+pub const wav = @import("containers/wav.zig");
+pub const WavReader = wav.WavReader;
+pub const WavWriter = wav.WavWriter;
+pub const WavHeader = wav.WavHeader;
+
+pub const mp4 = @import("containers/mp4.zig");
+pub const Mp4Reader = mp4.Mp4Reader;
+pub const BoxType = mp4.BoxType;
+pub const BoxHeader = mp4.BoxHeader;
+pub const TrackInfo = mp4.TrackInfo;
+pub const TrackType = mp4.TrackType;
+pub const SampleTable = mp4.SampleTable;
+
+pub const mp4_muxer = @import("containers/mp4_muxer.zig");
+pub const Mp4Muxer = mp4_muxer.Mp4Muxer;
+pub const VideoTrackConfig = mp4_muxer.VideoTrackConfig;
+pub const AudioTrackConfig = mp4_muxer.AudioTrackConfig;
+pub const MuxerSample = mp4_muxer.Sample;
+
+pub const mp4_stream = @import("containers/mp4_stream.zig");
+pub const av_stream = @import("containers/av_stream.zig");
+
+pub const webm = @import("containers/webm.zig");
+pub const WebmReader = webm.WebmReader;
+pub const WebmElementId = webm.ElementId;
+pub const WebmTrackType = webm.TrackType;
+pub const WebmTrackInfo = webm.TrackInfo;
+pub const WebmSegmentInfo = webm.SegmentInfo;
+pub const WebmCuePoint = webm.CuePoint;
+pub const WebmCodecId = webm.CodecId;
+pub const isWebm = webm.isWebm;
+pub const isMatroska = webm.isMatroska;
+
+pub const ogg = @import("containers/ogg.zig");
+pub const OggReader = ogg.OggReader;
+pub const OggWriter = ogg.OggWriter;
+pub const OggPageHeader = ogg.PageHeader;
+pub const OggStreamType = ogg.StreamType;
+pub const OggStreamInfo = ogg.StreamInfo;
+pub const OggVorbisInfo = ogg.VorbisInfo;
+pub const isOgg = ogg.isOgg;
+
+pub const mpegts = @import("containers/mpegts.zig");
+pub const MpegTsReader = mpegts.TsReader;
+pub const MpegTsPacketHeader = mpegts.TsPacketHeader;
+pub const MpegTsStreamType = mpegts.StreamType;
+pub const MpegTsPatEntry = mpegts.PatEntry;
+pub const MpegTsPmtStream = mpegts.ElementaryStream;
+pub const MpegTsAdaptationField = mpegts.AdaptationField;
+pub const isMpegTs = mpegts.isMpegTs;
+
+pub const flv = @import("containers/flv.zig");
+pub const FlvDemuxer = flv.FlvDemuxer;
+pub const FlvMuxer = flv.FlvMuxer;
+pub const FlvHeader = flv.FlvHeader;
+pub const FlvTag = flv.FlvTag;
+pub const FlvTagType = flv.FlvTagType;
+pub const FlvVideoData = flv.FlvVideoData;
+pub const FlvAudioData = flv.FlvAudioData;
+pub const FlvMetadata = flv.FlvMetadata;
+pub const FlvVideoCodec = flv.FlvVideoCodec;
+pub const FlvAudioCodec = flv.FlvAudioCodec;
+
+pub const mxf = @import("containers/mxf.zig");
+pub const MxfDemuxer = mxf.MxfDemuxer;
+pub const MxfPartitionPack = mxf.PartitionPack;
+pub const MxfKLV = mxf.KLV;
+pub const MxfTrack = mxf.MxfTrack;
+pub const MxfMetadata = mxf.MxfMetadata;
+pub const MxfEssenceType = mxf.EssenceType;
+pub const MxfOperationalPattern = mxf.OperationalPattern;
+pub const isValidMxf = mxf.isValidMxf;
+
+pub const gif = @import("containers/gif.zig");
+pub const Gif = gif.Gif;
+pub const GifReader = gif.GifReader;
+pub const GifWriter = gif.GifWriter;
+pub const isGif = gif.isGif;
+pub const palette_quantizer = @import("containers/palette_quantizer.zig");
+
+pub const avi = @import("containers/avi.zig");
+pub const Avi = avi.Avi;
+pub const AviReader = avi.AviReader;
+pub const isAvi = avi.isAvi;
+
+pub const mjpeg_stream = @import("containers/mjpeg_stream.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }
