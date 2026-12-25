@@ -82,7 +82,7 @@ pub const NalUnitType = enum(u6) {
     rsv_63 = 63,
 
     pub fn isVcl(self: NalUnitType) bool {
-        return @intFromEnum(self) <= 11;
+        return @backingInt(self) <= 11;
     }
 
     pub fn isIdr(self: NalUnitType) bool {
@@ -120,7 +120,7 @@ pub const NalUnitHeader = struct {
             .forbidden_zero_bit = (data[0] & 0x80) != 0,
             .nuh_reserved_zero_bit = (data[0] & 0x40) != 0,
             .nuh_layer_id = @truncate(data[0] & 0x3F),
-            .nal_unit_type = @enumFromInt(@as(u6, @truncate((data[1] >> 3) & 0x1F))),
+            .nal_unit_type = @fromBackingInt(@intCast(@as(u6, @truncate((data[1] >> 3) & 0x1F)))),
             .nuh_temporal_id_plus1 = @truncate(data[1] & 0x07),
         };
     }
@@ -134,7 +134,7 @@ pub const NalUnitHeader = struct {
             (@as(u8, if (self.forbidden_zero_bit) 0x80 else 0)) |
                 (@as(u8, if (self.nuh_reserved_zero_bit) 0x40 else 0)) |
                 self.nuh_layer_id,
-            (@as(u8, @truncate(@intFromEnum(self.nal_unit_type))) << 3) |
+            (@as(u8, @truncate(@backingInt(self.nal_unit_type))) << 3) |
                 self.nuh_temporal_id_plus1,
         };
     }
@@ -245,7 +245,7 @@ pub const Level = enum(u8) {
     level_6_3 = 105,
 
     pub fn toFloat(self: Level) f32 {
-        return @as(f32, @floatFromInt(@intFromEnum(self))) / 16.0;
+        return @as(f32, @floatFromInt(@backingInt(self))) / 16.0;
     }
 
     pub fn toString(self: Level) []const u8 {
@@ -545,7 +545,7 @@ pub const VvcCRecord = struct {
             if (data.len < pos + 3) break;
 
             const array_completeness = (data[pos] & 0x80) != 0;
-            const nal_type: NalUnitType = @enumFromInt(@as(u6, @truncate(data[pos] & 0x1F)));
+            const nal_type: NalUnitType = @fromBackingInt(@intCast(@as(u6, @truncate(data[pos] & 0x1F))));
             pos += 1;
 
             const num_nalus = (@as(u16, data[pos]) << 8) | data[pos + 1];

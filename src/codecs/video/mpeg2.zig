@@ -134,10 +134,10 @@ pub const Mpeg2Parser = struct {
         header.height = ((@as(u16, data[5]) & 0x0F) << 8) | data[6];
 
         // Aspect ratio (4 bits)
-        header.aspect_ratio = @enumFromInt(@as(u4, @truncate(data[7] >> 4)));
+        header.aspect_ratio = @fromBackingInt(@intCast(@as(u4, @truncate(data[7] >> 4))));
 
         // Frame rate (4 bits)
-        header.frame_rate = @enumFromInt(@as(u4, @truncate(data[7] & 0x0F)));
+        header.frame_rate = @fromBackingInt(@intCast(@as(u4, @truncate(data[7] & 0x0F))));
 
         // Bit rate (18 bits)
         header.bit_rate = (@as(u32, data[8]) << 10) | (@as(u32, data[9]) << 2) | (@as(u32, data[10]) >> 6);
@@ -171,7 +171,7 @@ pub const Mpeg2Parser = struct {
         header.temporal_reference = (@as(u10, data[4]) << 2) | (@as(u10, data[5]) >> 6);
 
         // Picture type (3 bits)
-        header.picture_type = @enumFromInt(@as(u3, @truncate((data[5] >> 3) & 0x07)));
+        header.picture_type = @fromBackingInt(@intCast(@as(u3, @truncate((data[5] >> 3) & 0x07))));
 
         // VBV delay (16 bits)
         header.vbv_delay = ((@as(u16, data[5]) & 0x07) << 13) | (@as(u16, data[6]) << 5) | (@as(u16, data[7]) >> 3);

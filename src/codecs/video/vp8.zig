@@ -39,7 +39,7 @@ pub const Vp8FrameParser = struct {
         // First 3 bytes contain frame tag
         const frame_tag = data[0] | (@as(u32, data[1]) << 8) | (@as(u32, data[2]) << 16);
 
-        header.frame_type = @enumFromInt(@as(u1, @truncate(frame_tag & 0x01)));
+        header.frame_type = @fromBackingInt(@intCast(@as(u1, @truncate(frame_tag & 0x01))));
         header.version = @truncate((frame_tag >> 1) & 0x07);
         header.show_frame = ((frame_tag >> 4) & 0x01) != 0;
         header.first_partition_size = @truncate((frame_tag >> 5) & 0x7FFFF);

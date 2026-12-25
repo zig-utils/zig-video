@@ -200,7 +200,7 @@ pub const VpcCRecord = struct {
         }
 
         const flags = data[1];
-        const profile: Profile = @enumFromInt(@as(u3, @truncate(flags >> 4)));
+        const profile: Profile = @fromBackingInt(@intCast(@as(u3, @truncate(flags >> 4))));
         const level = data[2];
         const bit_depth_byte = data[3];
         const bit_depth: u8 = @truncate(bit_depth_byte >> 4);
@@ -295,7 +295,7 @@ pub const FrameParser = struct {
         const profile_low = try self.readBits(1);
         const profile_high = try self.readBits(1);
         const profile_val: u3 = (@as(u3, profile_high) << 1) | @as(u3, profile_low);
-        header.profile = @enumFromInt(profile_val);
+        header.profile = @fromBackingInt(@intCast(profile_val));
 
         if (header.profile == .profile3) {
             // reserved_zero (1 bit)
@@ -321,7 +321,7 @@ pub const FrameParser = struct {
         header.frame_to_show_map_idx = null;
 
         // frame_type
-        header.frame_type = @enumFromInt(try self.readBits(1));
+        header.frame_type = @fromBackingInt(@intCast(try self.readBits(1)));
 
         // show_frame
         header.show_frame = try self.readBit();
@@ -400,7 +400,7 @@ pub const FrameParser = struct {
                 if (try self.readBit()) {
                     header.interpolation_filter = .switchable;
                 } else {
-                    header.interpolation_filter = @enumFromInt(try self.readBits(2));
+                    header.interpolation_filter = @fromBackingInt(@intCast(try self.readBits(2)));
                 }
             }
         }
@@ -478,7 +478,7 @@ pub const FrameParser = struct {
         }
 
         const color_space_val: u3 = try self.readBits(3);
-        header.color_space = @enumFromInt(color_space_val);
+        header.color_space = @fromBackingInt(@intCast(color_space_val));
 
         if (header.color_space != .srgb) {
             header.color_range = try self.readBit();
