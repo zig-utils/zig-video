@@ -106,5 +106,29 @@ int main(void) {
         zig_video_bytes_free_v1(&bad_remux);
         return 18;
     }
+
+    int16_t pcm_in[64];
+    for (int i = 0; i < 32; i++) {
+        pcm_in[i * 2] = (int16_t)(i * 250 - 4000);
+        pcm_in[i * 2 + 1] = (int16_t)(4000 - i * 250);
+    }
+    zig_video_bytes flac = {0};
+    if (zig_video_encode_flac_i16_v1(pcm_in, 64, 48000, 2, &flac) != ZIG_VIDEO_OK || flac.len < 42) {
+        zig_video_bytes_free_v1(&flac);
+        return 19;
+    }
+    zig_video_audio_i16 audio_dec = {0};
+    if (zig_video_decode_flac_i16_v1(flac.data, flac.len, &audio_dec) != ZIG_VIDEO_OK) {
+        zig_video_bytes_free_v1(&flac);
+        return 20;
+    }
+    int flac_ok = (audio_dec.sample_rate == 48000 && audio_dec.channels == 2 &&
+        audio_dec.sample_count == 64 && audio_dec.samples[0] == pcm_in[0] &&
+        audio_dec.samples[63] == pcm_in[63]);
+    zig_video_audio_i16_free_v1(&audio_dec);
+    zig_video_bytes_free_v1(&flac);
+    if (!flac_ok) {
+        return 21;
+    }
     return 0;
 }

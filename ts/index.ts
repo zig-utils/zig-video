@@ -120,8 +120,21 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_encode_flac_i16_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u16, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_decode_flac_i16_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_segment_cmaf_dir_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
+  zig_video_audio_i16_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
 } as const
 
 function load() {
@@ -293,6 +306,112 @@ export function decodeMjpeg(jpegBytes: Uint8Array): { width: number; height: num
   }
 }
 
+export interface DecodedAudioI16 {
+  sampleRate: number
+  channels: number
+  bitsPerSample: number
+  samples: Int16Array
+}
+
+export interface CmafSummary {
+  totalBytes: number
+  durationMs: number
+  videoSegments: number
+  audioSegments: number
+}
+
+export function encodeFlacI16(samples: Int16Array, sampleRate: number, channels: number): Uint8Array {
+  if (samples.length === 0) {
+    throw new RangeError('zig-video encodeFlacI16: sample buffer must not be empty')
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new RangeError('zig-video encodeFlacI16: sampleRate must be a positive integer')
+  }
+  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
+    throw new RangeError('zig-video encodeFlacI16: invalid channel count for sample buffer')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_flac_i16_v1(
+    ptr(samples),
+    samples.length,
+    sampleRate,
+    channels,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodeFlacI16(flacBytes: Uint8Array): DecodedAudioI16 {
+  if (flacBytes.length === 0) {
+    throw new RangeError('zig-video decodeFlacI16: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_flac_i16_v1(ptr(flacBytes), flacBytes.length, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const samplesPtr = Number(view.getBigUint64(0, true))
+  const sampleCount = Number(view.getBigUint64(8, true))
+  const sampleRate = view.getUint32(16, true)
+  const channels = view.getUint16(20, true)
+  const bitsPerSample = view.getUint16(22, true)
+  try {
+    const bytes = copyNativeBytes(samplesPtr, sampleCount * 2)
+    return {
+      sampleRate,
+      channels,
+      bitsPerSample,
+      samples: new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount),
+    }
+  }
+  finally {
+    lib.symbols.zig_video_audio_i16_free_v1(ptr(outBuf))
+  }
+}
+
+export function segmentCmafToDir(input: Uint8Array, outDir: string, targetDurationMs = 4000): CmafSummary {
+  if (input.length === 0) {
+    throw new RangeError('zig-video segmentCmafToDir: input buffer must not be empty')
+  }
+  if (outDir.length === 0) {
+    throw new RangeError('zig-video segmentCmafToDir: outDir must not be empty')
+  }
+  const dirZ = textEncoder.encode(`${outDir}\0`)
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_segment_cmaf_dir_v1(
+    ptr(input),
+    input.length,
+    ptr(dirZ),
+    targetDurationMs,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video segmentCmafToDir failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    totalBytes: Number(view.getBigUint64(0, true)),
+    durationMs: Number(view.getBigUint64(8, true)),
+    videoSegments: view.getUint32(16, true),
+    audioSegments: view.getUint32(20, true),
+  }
+}
+
 export function scaleRgba(
   srcRgba: Uint8Array,
   srcWidth: number,
@@ -444,5 +563,111 @@ export function decodeGifFrame(
   }
   finally {
     lib.symbols.zig_video_image_free_v1(ptr(outBuf))
+  }
+}
+
+export interface DecodedAudioI16 {
+  sampleRate: number
+  channels: number
+  bitsPerSample: number
+  samples: Int16Array
+}
+
+export interface CmafSummary {
+  totalBytes: number
+  durationMs: number
+  videoSegments: number
+  audioSegments: number
+}
+
+export function encodeFlacI16(samples: Int16Array, sampleRate: number, channels: number): Uint8Array {
+  if (samples.length === 0) {
+    throw new RangeError('zig-video encodeFlacI16: sample buffer must not be empty')
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new RangeError('zig-video encodeFlacI16: sampleRate must be a positive integer')
+  }
+  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
+    throw new RangeError('zig-video encodeFlacI16: invalid channel count for sample buffer')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_flac_i16_v1(
+    ptr(samples),
+    samples.length,
+    sampleRate,
+    channels,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodeFlacI16(flacBytes: Uint8Array): DecodedAudioI16 {
+  if (flacBytes.length === 0) {
+    throw new RangeError('zig-video decodeFlacI16: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_flac_i16_v1(ptr(flacBytes), flacBytes.length, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const samplesPtr = Number(view.getBigUint64(0, true))
+  const sampleCount = Number(view.getBigUint64(8, true))
+  const sampleRate = view.getUint32(16, true)
+  const channels = view.getUint16(20, true)
+  const bitsPerSample = view.getUint16(22, true)
+  try {
+    const bytes = copyNativeBytes(samplesPtr, sampleCount * 2)
+    return {
+      sampleRate,
+      channels,
+      bitsPerSample,
+      samples: new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount),
+    }
+  }
+  finally {
+    lib.symbols.zig_video_audio_i16_free_v1(ptr(outBuf))
+  }
+}
+
+export function segmentCmafToDir(input: Uint8Array, outDir: string, targetDurationMs = 4000): CmafSummary {
+  if (input.length === 0) {
+    throw new RangeError('zig-video segmentCmafToDir: input buffer must not be empty')
+  }
+  if (outDir.length === 0) {
+    throw new RangeError('zig-video segmentCmafToDir: outDir must not be empty')
+  }
+  const dirZ = textEncoder.encode(`${outDir}\0`)
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_segment_cmaf_dir_v1(
+    ptr(input),
+    input.length,
+    ptr(dirZ),
+    targetDurationMs,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video segmentCmafToDir failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    totalBytes: Number(view.getBigUint64(0, true)),
+    durationMs: Number(view.getBigUint64(8, true)),
+    videoSegments: view.getUint32(16, true),
+    audioSegments: view.getUint32(20, true),
   }
 }

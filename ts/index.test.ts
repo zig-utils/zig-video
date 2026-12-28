@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'bun:test'
 import {
   convertSubtitles,
+  decodeFlacI16,
   decodeGifFrame,
   decodeMjpeg,
   detectFormat,
+  encodeFlacI16,
   encodeGif,
   encodeMjpeg,
   Format,
@@ -12,6 +14,7 @@ import {
   rgbaToYuv420p,
   ScaleAlgo,
   scaleRgba,
+  segmentCmafToDir,
   SubtitleFormat,
   version,
   yuv420pToRgba,
@@ -137,5 +140,34 @@ describe('zig-video FFI', () => {
     expect(() => encodeGif([], 2, 2)).toThrow(RangeError)
     expect(() => remux(new Uint8Array(0), Format.Mp4)).toThrow(RangeError)
     expect(() => remux(new Uint8Array([1, 2, 3, 4]), Format.Mp4)).toThrow()
+  })
+
+  it('encodes and decodes lossless FLAC audio and validates CMAF segmenter errors via C ABI', () => {
+    const frames = 256
+    const pcm = new Int16Array(frames * 2)
+    for (let i = 0; i < frames; i++) {
+      const t = i / 48000
+      pcm[i * 2] = Math.round(Math.sin(t * 880 * 2 * Math.PI) * 18000)
+      pcm[i * 2 + 1] = Math.round(Math.cos(t * 440 * 2 * Math.PI) * 15000)
+    }
+
+    const flac = encodeFlacI16(pcm, 48000, 2)
+    expect(flac[0]).toBe(0x66) // 'f'
+    expect(flac[1]).toBe(0x4c) // 'L'
+    expect(flac[2]).toBe(0x61) // 'a'
+    expect(flac[3]).toBe(0x43) // 'C'
+    expect(flac.length).toBeLessThan(pcm.byteLength)
+
+    const dec = decodeFlacI16(flac)
+    expect(dec.sampleRate).toBe(48000)
+    expect(dec.channels).toBe(2)
+    expect(dec.bitsPerSample).toBe(16)
+    expect(dec.samples.length).toBe(pcm.length)
+    expect(Array.from(dec.samples)).toEqual(Array.from(pcm))
+
+    expect(() => encodeFlacI16(new Int16Array(0), 48000, 2)).toThrow(RangeError)
+    expect(() => decodeFlacI16(new Uint8Array(0))).toThrow(RangeError)
+    expect(() => segmentCmafToDir(new Uint8Array(0), '/tmp/unused')).toThrow(RangeError)
+    expect(() => segmentCmafToDir(new Uint8Array([1, 2, 3, 4]), '/tmp/unused')).toThrow()
   })
 })

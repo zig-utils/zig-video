@@ -97,6 +97,21 @@ typedef struct zig_video_bytes {
     size_t len;
 } zig_video_bytes;
 
+typedef struct zig_video_audio_i16 {
+    int16_t *samples;
+    size_t sample_count;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+} zig_video_audio_i16;
+
+typedef struct zig_video_cmaf_summary {
+    uint64_t total_bytes;
+    uint64_t duration_ms;
+    uint32_t video_segments;
+    uint32_t audio_segments;
+} zig_video_cmaf_summary;
+
 zig_video_status zig_video_rgba_to_yuv420p_v1(
     const uint8_t *rgba,
     uint32_t width,
@@ -161,8 +176,31 @@ zig_video_status zig_video_decode_gif_frame_v1(
     zig_video_image_rgb24 *out_image
 );
 
+zig_video_status zig_video_encode_flac_i16_v1(
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint16_t channels,
+    zig_video_bytes *out_bytes
+);
+
+zig_video_status zig_video_decode_flac_i16_v1(
+    const uint8_t *flac_bytes,
+    size_t len,
+    zig_video_audio_i16 *out_audio
+);
+
+zig_video_status zig_video_segment_cmaf_dir_v1(
+    const uint8_t *input,
+    size_t input_len,
+    const char *out_dir,
+    uint32_t target_duration_ms,
+    zig_video_cmaf_summary *out_summary
+);
+
 void zig_video_bytes_free_v1(zig_video_bytes *buf);
 void zig_video_image_free_v1(zig_video_image_rgb24 *image);
+void zig_video_audio_i16_free_v1(zig_video_audio_i16 *audio);
 
 #ifdef __cplusplus
 }

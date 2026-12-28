@@ -54,6 +54,21 @@ pub const BytesC = extern struct {
     len: usize = 0,
 };
 
+pub const AudioI16C = extern struct {
+    samples: ?[*]i16 = null,
+    sample_count: usize = 0,
+    sample_rate: u32 = 0,
+    channels: u16 = 0,
+    bits_per_sample: u16 = 0,
+};
+
+pub const CmafSummaryC = extern struct {
+    total_bytes: u64 = 0,
+    duration_ms: u64 = 0,
+    video_segments: u32 = 0,
+    audio_segments: u32 = 0,
+};
+
 threadlocal var last_err_buf: [256]u8 = @splat(0);
 
 fn setLastError(msg: []const u8) void {
@@ -639,6 +654,111 @@ export fn zig_video_image_free_v1(image: ?*ImageRgb24C) void {
     img.* = .{};
 }
 
+export fn zig_video_encode_flac_i16_v1(
+    samples: ?[*]const i16,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u16,
+    out_bytes: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = samples orelse return .invalid_argument;
+    const out = out_bytes orelse return .invalid_argument;
+    if (sample_count == 0 or sample_rate == 0 or channels == 0 or channels > 8) return .invalid_argument;
+    if ((sample_count % channels) != 0) return .invalid_argument;
+
+    var writer = video.FlacWriter.init(capiAllocator(), .{
+        .sample_rate = sample_rate,
+        .channels = @intCast(channels),
+        .bits_per_sample = 16,
+    }) catch |e| return mapError(e);
+    defer writer.deinit();
+
+    writer.writeSamplesI16(src[0..sample_count]) catch |e| return mapError(e);
+    const encoded = writer.finalize() catch |e| return mapError(e);
+    out.* = .{ .data = encoded.ptr, .len = encoded.len };
+    return .ok;
+}
+
+export fn zig_video_decode_flac_i16_v1(
+    flac_bytes: ?[*]const u8,
+    len: usize,
+    out_audio: ?*AudioI16C,
+) Status {
+    clearLastError();
+    const src = flac_bytes orelse return .invalid_argument;
+    const out = out_audio orelse return .invalid_argument;
+    if (len == 0) return .invalid_argument;
+
+    const alloc = capiAllocator();
+    var reader = video.FlacReader.init(alloc, src[0..len]) catch |e| return mapError(e);
+    defer reader.deinit();
+
+    const si = reader.stream_info orelse return .invalid_format;
+    const pcm_i32 = reader.decodeAllPcmI32(alloc) catch |e| return mapError(e);
+    defer alloc.free(pcm_i32);
+
+    const pcm_i16 = alloc.alloc(i16, pcm_i32.len) catch |e| return mapError(e);
+    const shift_down: u5 = if (si.bits_per_sample > 16) @intCast(si.bits_per_sample - 16) else 0;
+    const shift_up: u5 = if (si.bits_per_sample < 16) @intCast(16 - si.bits_per_sample) else 0;
+    for (pcm_i32, 0..) |s, i| {
+        const scaled: i32 = if (shift_down > 0) s >> shift_down else if (shift_up > 0) s << shift_up else s;
+        pcm_i16[i] = @intCast(std.math.clamp(scaled, std.math.minInt(i16), std.math.maxInt(i16)));
+    }
+
+    out.* = .{
+        .samples = if (pcm_i16.len > 0) pcm_i16.ptr else null,
+        .sample_count = pcm_i16.len,
+        .sample_rate = si.sample_rate,
+        .channels = si.channels,
+        .bits_per_sample = si.bits_per_sample,
+    };
+    return .ok;
+}
+
+export fn zig_video_audio_i16_free_v1(audio: ?*AudioI16C) void {
+    const a = audio orelse return;
+    if (a.samples) |p| {
+        if (a.sample_count > 0) capiAllocator().free(p[0..a.sample_count]);
+    }
+    a.* = .{};
+}
+
+export fn zig_video_segment_cmaf_dir_v1(
+    input: ?[*]const u8,
+    input_len: usize,
+    out_dir: ?[*:0]const u8,
+    target_duration_ms: u32,
+    out_summary: ?*CmafSummaryC,
+) Status {
+    clearLastError();
+    const src = input orelse return .invalid_argument;
+    const dir_z = out_dir orelse return .invalid_argument;
+    const out = out_summary orelse return .invalid_argument;
+    if (input_len == 0) return .invalid_argument;
+    const dir = std.mem.span(dir_z);
+    if (dir.len == 0) return .invalid_argument;
+
+    const target_secs: f64 = if (target_duration_ms == 0)
+        4.0
+    else
+        @as(f64, @floatFromInt(target_duration_ms)) / 1000.0;
+
+    var pkg = video.segmentMemory(capiAllocator(), src[0..input_len], .{
+        .target_duration_secs = target_secs,
+    }) catch |e| return mapError(e);
+    defer pkg.deinit();
+
+    const summary = pkg.writeToDirWithIo(std.Io.Threaded.global_single_threaded.io(), dir) catch |e| return mapError(e);
+    out.* = .{
+        .total_bytes = summary.total_bytes,
+        .duration_ms = @intFromFloat(@round(@max(0.0, summary.total_duration_secs * 1000.0))),
+        .video_segments = summary.video_segments,
+        .audio_segments = summary.audio_segments,
+    };
+    return .ok;
+}
+
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const packed_version = zig_video_version_v1();
     try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
@@ -728,6 +848,52 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     defer zig_video_bytes_free_v1(&remux_out);
     try std.testing.expect(remux_out.data != null and remux_out.len > 0);
     try std.testing.expectEqual(@as(u32, 3), zig_video_detect_format_v1(remux_out.data, remux_out.len));
+
+    // FLAC encode + decode lossless round-trip via C ABI
+    var pcm_in: [256]i16 = undefined;
+    for (0..128) |i| {
+        const v: i16 = @intCast(@as(i32, @intCast(i * 150)) - 9000);
+        pcm_in[i * 2] = v;
+        pcm_in[i * 2 + 1] = -v;
+    }
+    var flac_out: BytesC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_encode_flac_i16_v1(&pcm_in, pcm_in.len, 48000, 2, &flac_out));
+    defer zig_video_bytes_free_v1(&flac_out);
+    try std.testing.expect(flac_out.data != null and flac_out.len > 42);
+
+    var dec_audio: AudioI16C = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_decode_flac_i16_v1(flac_out.data, flac_out.len, &dec_audio));
+    defer zig_video_audio_i16_free_v1(&dec_audio);
+    try std.testing.expectEqual(@as(u32, 48000), dec_audio.sample_rate);
+    try std.testing.expectEqual(@as(u16, 2), dec_audio.channels);
+    try std.testing.expectEqual(@as(usize, 256), dec_audio.sample_count);
+    try std.testing.expectEqualSlices(i16, &pcm_in, dec_audio.samples.?[0..dec_audio.sample_count]);
+
+    // CMAF segmentation to directory via C ABI
+    var mp4_mux = video.Mp4Muxer.init(std.testing.allocator);
+    defer mp4_mux.deinit();
+    const sps = [_]u8{ 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xED, 0x80 };
+    const pps = [_]u8{ 0x68, 0xCE, 0x3C, 0x80 };
+    const avcc = [_]u8{ 1, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, @intCast(sps.len) } ++ sps ++ [_]u8{ 1, 0x00, @intCast(pps.len) } ++ pps;
+    const vt_id = try mp4_mux.addVideoTrack(.{ .width = 320, .height = 180, .codec = .h264, .timescale = 90000, .codec_config = &avcc });
+    for (0..10) |fi| {
+        const pkt = [_]u8{ 0, 0, 0, 4, if (fi == 0 or fi == 5) 0x65 else 0x41, 0x88, @intCast(fi), 0x11 };
+        try mp4_mux.writeSample(vt_id, .{ .data = &pkt, .duration = 9000, .pts = @intCast(fi * 9000), .dts = @intCast(fi * 9000), .is_keyframe = (fi == 0 or fi == 5), .composition_offset = 0 });
+    }
+    const mp4_in = try mp4_mux.finalize();
+    defer std.testing.allocator.free(mp4_in);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_dir);
+    const seg_dir_z = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/cmaf", .{root_dir}, 0);
+    defer std.testing.allocator.free(seg_dir_z);
+
+    var summary: CmafSummaryC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_segment_cmaf_dir_v1(mp4_in.ptr, mp4_in.len, seg_dir_z.ptr, 500, &summary));
+    try std.testing.expectEqual(@as(u32, 2), summary.video_segments);
+    try std.testing.expect(summary.total_bytes > 200);
 }
 
 test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {
