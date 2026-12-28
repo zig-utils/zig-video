@@ -11,6 +11,9 @@
 - Vectorized MJPEG 8x8 DCT/IDCT (`@Vector(8, f32)` + DC-only fast path), YUV420p->RGB24 decoding (`@Vector(8, i32)`), RGB24->YUV420p encoding (`@Vector(8, i32)` + vector deinterleave shuffles), C ABI RGBA <-> YUV420p conversions, and RGBA bilinear scaling (`@Vector(4, f32)` + precomputed X-table).
 - Implemented RFC 9639 lossless pure-Zig FLAC encoder (`FlacWriter` with `CONSTANT`/`VERBATIM`/`FIXED` orders 0..4, Rice/Rice2 coding, mid-side stereo, CRC-8/CRC-16, and `STREAMINFO` MD5), wired WAV <-> FLAC support into `Audio.load`/`save` and `zig-video audio`, and added FLAC encode/decode benchmarks.
 - Implemented pure-Zig HLS v7 and MPEG-DASH CMAF segmenter (`segmentMemory` / `segmentFileToDirWithIo` + `zig-video segment`) emitting CMAF init + `.m4s` fragments, `#EXT-X-MAP` playlists, and `manifest.mpd` with `<SegmentTimeline>`, plus `#EXT-X-MAP` parsing in `HlsPlaylist` and fuzzer coverage.
+- Added Hann-windowed Levinson-Durbin LPC prediction (orders 1..12) and partitioned Rice coding (up to 16 partitions) to `FlacWriter`, plus C99 ABI and Bun FFI APIs for lossless FLAC encode/decode (`encodeFlacI16`, `decodeFlacI16`) and CMAF segmentation (`segmentCmafToDir`).
+- Vectorized `ScaleFilter.scaleBicubic` (`@Vector(4, f32)` with precomputed 4-tap Catmull-Rom table), `ColorFilter` (256-entry composed LUT fast path + `@Vector(4, f32)` saturation), and `ConvolutionFilter`/`BlurFilter` (`@Vector(4, f32)` 2D + exact separable RGBA box/Gaussian blur), with new filter benchmarks.
+- Implemented RFC 3533 multi-page Ogg packet reassembly (`OggReader.readPackets`) and arbitrary-size packet writing (`OggWriter.writePacket`), fixed a `u8` segment-count overflow in `readPageHeader`, added Opus/FLAC Ogg header helpers, and wired `.ogg` demuxing/muxing into `remuxMemory`, C ABI remux, and the fuzzer.
 
 ## 0.1.0
 
