@@ -901,6 +901,10 @@ pub const Audio = struct {
         var reader = try WavReader.fromFileWithIo(allocator, io, path);
         defer reader.deinit();
 
+        if (reader.header.channels == 0 or reader.header.channels > std.math.maxInt(u8)) {
+            return VideoError.InvalidChannelLayout;
+        }
+
         var frames: std.ArrayList(AudioFrame) = .empty;
         errdefer {
             for (frames.items) |*f| f.deinit();
@@ -924,6 +928,10 @@ pub const Audio = struct {
         if (wav.isWav(data)) {
             var reader = try WavReader.fromMemory(allocator, data);
             defer reader.deinit();
+
+            if (reader.header.channels == 0 or reader.header.channels > std.math.maxInt(u8)) {
+                return VideoError.InvalidChannelLayout;
+            }
 
             var frames: std.ArrayList(AudioFrame) = .empty;
             errdefer {
@@ -971,6 +979,7 @@ pub const Audio = struct {
     }
 
     pub fn duration(self: *const Self) f64 {
+        if (self.sample_rate == 0) return 0.0;
         var total_samples: u64 = 0;
         for (self.frames.items) |f| total_samples += f.num_samples;
         return @as(f64, @floatFromInt(total_samples)) / @as(f64, @floatFromInt(self.sample_rate));
@@ -984,9 +993,9 @@ pub const Audio = struct {
 };
 
 pub const VERSION = struct {
-    pub const MAJOR: u32 = 0;
-    pub const MINOR: u32 = 1;
-    pub const PATCH: u32 = 0;
+    pub const MAJOR: u32 = @intCast(version.major);
+    pub const MINOR: u32 = @intCast(version.minor);
+    pub const PATCH: u32 = @intCast(version.patch);
 
     pub fn string() []const u8 {
         return build_options.version;

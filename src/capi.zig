@@ -383,7 +383,10 @@ export fn zig_video_image_free_v1(image: ?*ImageRgb24C) void {
 }
 
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
-    try std.testing.expectEqual(@as(u32, 100), zig_video_version_v1());
+    const packed_version = zig_video_version_v1();
+    try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
+    try std.testing.expectEqual(video.VERSION.MINOR, packed_version / 100 % 100);
+    try std.testing.expectEqual(video.VERSION.PATCH, packed_version % 100);
 
     var info: ProbeInfoC = .{};
     try std.testing.expectEqual(Status.invalid_argument, zig_video_probe_bytes_v1(null, 0, &info));
