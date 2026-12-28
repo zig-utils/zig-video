@@ -903,6 +903,10 @@ pub const FlacEncoderConfig = struct {
     bits_per_sample: u8 = 16,
     block_size: u16 = 4096,
     use_mid_side: bool = true,
+    /// Maximum LPC predictor order (0 disables LPC; 1..12 enables Levinson-Durbin LPC).
+    lpc_order: u5 = 8,
+    /// Maximum Rice partition order (0..4 => up to 16 partitions per subframe).
+    max_partition_order: u4 = 4,
 };
 
 const FlacBitWriter = struct {
@@ -1308,7 +1312,7 @@ pub const FlacWriter = struct {
         var bw_ind = FlacBitWriter{ .allocator = self.allocator };
         defer bw_ind.deinit();
         for (0..ch) |c| {
-            try encodeSubframe(self.allocator, &bw_ind, planar[c * bs .. (c + 1) * bs], bps);
+            try encodeSubframe(self.allocator, &bw_ind, planar[c * bs .. (c + 1) * bs], bps, self.config.lpc_order, self.config.max_partition_order);
         }
         try bw_ind.alignZero();
 
@@ -1329,8 +1333,8 @@ pub const FlacWriter = struct {
                 mid[i] = (left[i] + right[i]) >> 1;
                 side[i] = left[i] - right[i];
             }
-            try encodeSubframe(self.allocator, &bw_ms, mid, bps);
-            try encodeSubframe(self.allocator, &bw_ms, side, bps + 1);
+            try encodeSubframe(self.allocator, &bw_ms, mid, bps, self.config.lpc_order, self.config.max_partition_order);
+            try encodeSubframe(self.allocator, &bw_ms, side, bps + 1, self.config.lpc_order, self.config.max_partition_order);
             try bw_ms.alignZero();
             if (bw_ms.bytes.items.len < bw_ind.bytes.items.len) {
                 chosen_ch_code = 10; // mid-side stereo
@@ -1384,7 +1388,134 @@ pub const FlacWriter = struct {
         self.frame_number += 1;
     }
 
-    fn encodeSubframe(allocator: std.mem.Allocator, bw: *FlacBitWriter, samples: []const i64, bps: u6) !void {
+    const RicePlan = struct {
+        total_bits: u64,
+        part_order: u4,
+        method: u2,
+        ks: [16]u6,
+    };
+
+    fn scorePartitionedRice(residuals: []const i64, n: usize, order: usize, max_po: u4, header_bits: u64, limit_bits: u64) ?RicePlan {
+        const po_cap: u4 = @min(max_po, 4);
+        var best: ?RicePlan = null;
+        var best_bits = limit_bits;
+
+        var po: u4 = 0;
+        while (true) {
+            const num_parts: usize = @as(usize, 1) << po;
+            if (num_parts <= n and (n % num_parts) == 0) {
+                const base_cnt = n / num_parts;
+                if (base_cnt > order or (po == 0 and base_cnt >= order)) {
+                    var ks: [16]u6 = @splat(0);
+                    var max_k: u6 = 0;
+                    var part_bits_sum: u64 = 0;
+                    var valid = true;
+                    var r_idx: usize = 0;
+
+                    for (0..num_parts) |p| {
+                        const count = base_cnt - (if (p == 0) order else 0);
+                        if (count == 0) {
+                            ks[p] = 0;
+                            continue;
+                        }
+                        const slice = residuals[r_idx .. r_idx + count];
+                        r_idx += count;
+
+                        var sum_u: u64 = 0;
+                        var max_u: u64 = 0;
+                        for (slice) |r| {
+                            const u = foldSignedResidual(r);
+                            sum_u +|= u;
+                            if (u > max_u) max_u = u;
+                        }
+
+                        const mean_u = sum_u / count;
+                        var k_cand: u6 = if (mean_u == 0) 0 else @intCast(63 - @clz(mean_u));
+                        while (k_cand < 30 and (max_u >> k_cand) > 128) : (k_cand += 1) {}
+                        if ((max_u >> k_cand) > 1024) {
+                            valid = false;
+                            break;
+                        }
+
+                        const k_lo: u6 = if (k_cand > 0) k_cand - 1 else 0;
+                        const k_hi: u6 = @min(k_cand + 1, 30);
+                        var part_best_bits: u64 = std.math.maxInt(u64);
+                        var part_best_k: u6 = k_cand;
+
+                        var k: u6 = k_lo;
+                        while (k <= k_hi) : (k += 1) {
+                            var bits: u64 = 0;
+                            var overflow = false;
+                            for (slice) |r| {
+                                const u = foldSignedResidual(r);
+                                const q = u >> k;
+                                if (q > 4096) {
+                                    overflow = true;
+                                    break;
+                                }
+                                bits += q + 1 + k;
+                                if (bits >= part_best_bits) break;
+                            }
+                            if (!overflow and bits < part_best_bits) {
+                                part_best_bits = bits;
+                                part_best_k = k;
+                            }
+                        }
+
+                        if (part_best_bits == std.math.maxInt(u64)) {
+                            valid = false;
+                            break;
+                        }
+                        ks[p] = part_best_k;
+                        if (part_best_k > max_k) max_k = part_best_k;
+                        part_bits_sum += part_best_bits;
+                        if (header_bits + 6 + part_bits_sum >= best_bits) {
+                            valid = false;
+                            break;
+                        }
+                    }
+
+                    if (valid) {
+                        const method: u2 = if (max_k < 15) 0 else 1;
+                        const param_bits: u64 = if (method == 0) 4 else 5;
+                        const total_bits = header_bits + 6 + @as(u64, num_parts) * param_bits + part_bits_sum;
+                        if (total_bits < best_bits) {
+                            best_bits = total_bits;
+                            best = .{
+                                .total_bits = total_bits,
+                                .part_order = po,
+                                .method = method,
+                                .ks = ks,
+                            };
+                        }
+                    }
+                }
+            }
+            if (po == po_cap) break;
+            po += 1;
+        }
+        return best;
+    }
+
+    fn writePartitionedRice(bw: *FlacBitWriter, residuals: []const i64, n: usize, order: usize, plan: RicePlan) !void {
+        try bw.writeBits(plan.method, 2); // 0=RICE (4-bit), 1=RICE2 (5-bit)
+        try bw.writeBits(plan.part_order, 4);
+        const param_bits: u6 = if (plan.method == 0) 4 else 5;
+        const num_parts: usize = @as(usize, 1) << plan.part_order;
+        const base_cnt = n / num_parts;
+        var r_idx: usize = 0;
+        for (0..num_parts) |p| {
+            const count = base_cnt - (if (p == 0) order else 0);
+            const k = plan.ks[p];
+            try bw.writeBits(k, param_bits);
+            for (0..count) |_| {
+                try bw.writeRice(foldSignedResidual(residuals[r_idx]), k);
+                r_idx += 1;
+            }
+        }
+    }
+
+    fn encodeSubframe(allocator: std.mem.Allocator, bw: *FlacBitWriter, samples: []const i64, bps: u6, max_lpc_order: u5, max_po: u4) !void {
         const n = samples.len;
         if (n == 0) return;
 
@@ -1403,21 +1534,22 @@ pub const FlacWriter = struct {
             return;
         }
 
-        // 2. Evaluate FIXED orders 0..4 with Rice/Rice2 coding vs VERBATIM
-        const max_order: usize = @min(4, n - 1);
         const residuals = try allocator.alloc(i64, n);
         defer allocator.free(residuals);
 
+        const CandidateKind = enum { verbatim, fixed, lpc };
         const verbatim_bits: u64 = 8 + @as(u64, n) * bps;
+        var best_kind: CandidateKind = .verbatim;
         var best_bits: u64 = verbatim_bits;
-        var best_order: ?usize = null;
-        var best_method: u2 = 0;
-        var best_k: u6 = 0;
+        var best_order: usize = 0;
+        var best_plan: RicePlan = undefined;
+        var best_lpc_coefs: [12]i64 = @splat(0);
+        var best_lpc_shift: u6 = 0;
+        const qlp_prec: u6 = 12;
 
-        for (0..max_order + 1) |order| {
-            const res_len = n - order;
-            var sum_u: u64 = 0;
-            var max_u: u64 = 0;
+        // 2. Evaluate FIXED orders 0..4 with partitioned Rice/Rice2
+        const max_fixed: usize = @min(4, n - 1);
+        for (0..max_fixed + 1) |order| {
             for (order..n) |i| {
                 const pred: i64 = switch (order) {
                     0 => 0,
@@ -1427,75 +1559,150 @@ pub const FlacWriter = struct {
                     4 => 4 *% samples[i - 1] -% 6 *% samples[i - 2] +% 4 *% samples[i - 3] -% samples[i - 4],
                     else => unreachable,
                 };
-                const r = samples[i] -% pred;
-                residuals[i - order] = r;
-                const u = foldSignedResidual(r);
-                sum_u +|= u;
-                if (u > max_u) max_u = u;
+                residuals[i - order] = samples[i] -% pred;
+            }
+            const hdr_bits: u64 = 8 + @as(u64, order) * bps;
+            if (scorePartitionedRice(residuals[0 .. n - order], n, order, max_po, hdr_bits, best_bits)) |plan| {
+                best_kind = .fixed;
+                best_bits = plan.total_bits;
+                best_order = order;
+                best_plan = plan;
+            }
+        }
+
+        // 3. Evaluate Hann-windowed Levinson-Durbin LPC orders 1..min(max_lpc_order, 12)
+        const max_lpc: usize = @min(@as(usize, max_lpc_order), @min(12, n - 1));
+        if (max_lpc > 0 and n >= 32) {
+            const windowed = try allocator.alloc(f64, n);
+            defer allocator.free(windowed);
+
+            const denom: f64 = @floatFromInt(n - 1);
+            const two_pi = 2.0 * std.math.pi;
+            for (0..n) |i| {
+                const w = 0.5 * (1.0 - @cos(two_pi * @as(f64, @floatFromInt(i)) / denom));
+                windowed[i] = @as(f64, @floatFromInt(samples[i])) * w;
             }
 
-            // Pick Rice parameter k near log2(mean(u)) and guard against huge unary runs
-            const mean_u = sum_u / res_len;
-            var k_cand: u6 = if (mean_u == 0) 0 else @intCast(63 - @clz(mean_u));
-            // Ensure max quotient fits comfortably (<= 128) so unary never explodes
-            while (k_cand < 30 and (max_u >> k_cand) > 128) : (k_cand += 1) {}
-            if ((max_u >> k_cand) > 1024) continue;
+            var autocorr: [13]f64 = @splat(0.0);
+            for (0..max_lpc + 1) |lag| {
+                var acc: f64 = 0.0;
+                for (lag..n) |i| {
+                    acc += windowed[i] * windowed[i - lag];
+                }
+                autocorr[lag] = acc;
+            }
 
-            const k_lo: u6 = if (k_cand > 0) k_cand - 1 else 0;
-            const k_hi: u6 = @min(k_cand + 1, 30);
+            if (autocorr[0] > 1e-9) {
+                var a_cur: [12]f64 = @splat(0.0);
+                var a_prev: [12]f64 = @splat(0.0);
+                var lpc_err: f64 = autocorr[0];
 
-            var k: u6 = k_lo;
-            while (k <= k_hi) : (k += 1) {
-                const method: u2 = if (k < 15) 0 else 1;
-                const param_bits: u64 = if (method == 0) 4 else 5;
-                var total_bits: u64 = 8 + @as(u64, order) * bps + 6 + param_bits;
-                var overflow = false;
-                for (residuals[0..res_len]) |r| {
-                    const u = foldSignedResidual(r);
-                    const q = u >> k;
-                    if (q > 4096) {
-                        overflow = true;
-                        break;
+                for (1..max_lpc + 1) |order| {
+                    var sum_r: f64 = autocorr[order];
+                    for (1..order) |j| {
+                        sum_r -= a_prev[j - 1] * autocorr[order - j];
                     }
-                    total_bits += q + 1 + k;
-                    if (total_bits >= best_bits) break;
-                }
-                if (!overflow and total_bits < best_bits) {
-                    best_bits = total_bits;
-                    best_order = order;
-                    best_method = method;
-                    best_k = k;
+                    const k_refl = sum_r / lpc_err;
+                    if (!std.math.isFinite(k_refl) or @abs(k_refl) >= 0.9999) break;
+
+                    a_cur[order - 1] = k_refl;
+                    for (0..order - 1) |j| {
+                        a_cur[j] = a_prev[j] - k_refl * a_prev[order - 2 - j];
+                    }
+                    lpc_err *= (1.0 - k_refl * k_refl);
+                    a_prev = a_cur;
+                    if (!std.math.isFinite(lpc_err) or lpc_err <= 1e-12) break;
+
+                    // Quantize coefficients to 12-bit signed integers with optimal non-negative shift
+                    var max_abs: f64 = 0.0;
+                    for (0..order) |j| {
+                        max_abs = @max(max_abs, @abs(a_cur[j]));
+                    }
+                    if (max_abs <= 1e-12) continue;
+
+                    const log2_max = std.math.log2(max_abs);
+                    const raw_shift: i32 = @as(i32, qlp_prec - 1) - @as(i32, @intFromFloat(@floor(log2_max))) - 1;
+                    const shift_u: u6 = @intCast(std.math.clamp(raw_shift, 0, 15));
+                    const q_scale: f64 = @floatFromInt(@as(u64, 1) << shift_u);
+
+                    var qcoefs: [12]i64 = @splat(0);
+                    const q_max: f64 = @floatFromInt((@as(i64, 1) << (qlp_prec - 1)) - 1);
+                    const q_min: f64 = @floatFromInt(-(@as(i64, 1) << (qlp_prec - 1)));
+                    for (0..order) |j| {
+                        qcoefs[j] = @intFromFloat(std.math.clamp(@round(a_cur[j] * q_scale), q_min, q_max));
+                    }
+
+                    // Exact integer LPC residual calculation (matches FlacReader decodeSubframe)
+                    for (order..n) |i| {
+                        var sum: i64 = 0;
+                        for (0..order) |j| {
+                            sum +%= qcoefs[j] *% samples[i - 1 - j];
+                        }
+                        residuals[i - order] = samples[i] -% (sum >> shift_u);
+                    }
+
+                    const hdr_bits: u64 = 8 + @as(u64, order) * bps + 4 + 5 + @as(u64, order) * qlp_prec;
+                    if (scorePartitionedRice(residuals[0 .. n - order], n, order, max_po, hdr_bits, best_bits)) |plan| {
+                        best_kind = .lpc;
+                        best_bits = plan.total_bits;
+                        best_order = order;
+                        best_plan = plan;
+                        best_lpc_coefs = qcoefs;
+                        best_lpc_shift = shift_u;
+                    }
                 }
             }
         }
 
-        if (best_order) |order| {
-            const sf_type: u8 = @intCast(8 + order);
-            try bw.writeBits(sf_type << 1, 8); // wasted = 0
-            for (0..order) |i| {
-                try bw.writeSignedBits(samples[i], bps);
-            }
-            try bw.writeBits(best_method, 2); // 0=RICE (4-bit), 1=RICE2 (5-bit)
-            try bw.writeBits(0, 4); // partition_order = 0 (single partition)
-            try bw.writeBits(best_k, if (best_method == 0) 4 else 5);
-            for (order..n) |i| {
-                const pred: i64 = switch (order) {
-                    0 => 0,
-                    1 => samples[i - 1],
-                    2 => 2 *% samples[i - 1] -% samples[i - 2],
-                    3 => 3 *% samples[i - 1] -% 3 *% samples[i - 2] +% samples[i - 3],
-                    4 => 4 *% samples[i - 1] -% 6 *% samples[i - 2] +% 4 *% samples[i - 3] -% samples[i - 4],
-                    else => unreachable,
-                };
-                try bw.writeRice(foldSignedResidual(samples[i] -% pred), best_k);
-            }
-            return;
-        }
-
-        // 3. Fallback: VERBATIM
-        try bw.writeBits(0x02, 8); // sf_type = 1 (VERBATIM), wasted = 0
-        for (samples) |s| {
-            try bw.writeSignedBits(s, bps);
+        // 4. Emit winning subframe encoding
+        switch (best_kind) {
+            .fixed => {
+                const order = best_order;
+                const sf_type: u8 = @intCast(8 + order);
+                try bw.writeBits(sf_type << 1, 8);
+                for (0..order) |i| {
+                    try bw.writeSignedBits(samples[i], bps);
+                }
+                for (order..n) |i| {
+                    const pred: i64 = switch (order) {
+                        0 => 0,
+                        1 => samples[i - 1],
+                        2 => 2 *% samples[i - 1] -% samples[i - 2],
+                        3 => 3 *% samples[i - 1] -% 3 *% samples[i - 2] +% samples[i - 3],
+                        4 => 4 *% samples[i - 1] -% 6 *% samples[i - 2] +% 4 *% samples[i - 3] -% samples[i - 4],
+                        else => unreachable,
+                    };
+                    residuals[i - order] = samples[i] -% pred;
+                }
+                try writePartitionedRice(bw, residuals[0 .. n - order], n, order, best_plan);
+            },
+            .lpc => {
+                const order = best_order;
+                const sf_type: u8 = @intCast(31 + order);
+                try bw.writeBits(sf_type << 1, 8);
+                for (0..order) |i| {
+                    try bw.writeSignedBits(samples[i], bps);
+                }
+                try bw.writeBits(qlp_prec - 1, 4);
+                try bw.writeSignedBits(@intCast(best_lpc_shift), 5);
+                for (0..order) |j| {
+                    try bw.writeSignedBits(best_lpc_coefs[j], qlp_prec);
+                }
+                for (order..n) |i| {
+                    var sum: i64 = 0;
+                    for (0..order) |j| {
+                        sum +%= best_lpc_coefs[j] *% samples[i - 1 - j];
+                    }
+                    residuals[i - order] = samples[i] -% (sum >> best_lpc_shift);
+                }
+                try writePartitionedRice(bw, residuals[0 .. n - order], n, order, best_plan);
+            },
+            .verbatim => {
+                try bw.writeBits(0x02, 8); // sf_type = 1 (VERBATIM), wasted = 0
+                for (samples) |s| {
+                    try bw.writeSignedBits(s, bps);
+                }
+            },
         }
     }
 };
@@ -1865,4 +2072,50 @@ test "FlacWriter RFC 9639 lossless round-trip across 16-bit stereo, 24-bit mono,
     const decoded24 = try r24.decodeAllPcmI32(allocator);
     defer allocator.free(decoded24);
     try std.testing.expectEqualSlices(i32, mono24, decoded24);
+}
+
+test "FlacWriter Levinson-Durbin LPC and partitioned Rice beat FIXED-only and round-trip bit-exact" {
+    const allocator = std.testing.allocator;
+    const n: usize = 1024;
+    const pcm = try allocator.alloc(i32, n);
+    defer allocator.free(pcm);
+
+    // Rich multi-harmonic musical signal with amplitude envelope (benefits strongly from LPC + Rice partitions)
+    for (0..n) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 48000.0;
+        const env: f64 = if (i < 512) 0.25 else 1.0;
+        const s = (@sin(t * 1400.0 * 2.0 * std.math.pi) * 0.5 +
+            @sin(t * 3100.0 * 2.0 * std.math.pi) * 0.3 +
+            @cos(t * 5300.0 * 2.0 * std.math.pi) * 0.2) * 24000.0 * env;
+        pcm[i] = @intFromFloat(@round(s));
+    }
+
+    const fixed_only = try encodePcmI32(allocator, .{
+        .sample_rate = 48000,
+        .channels = 1,
+        .bits_per_sample = 16,
+        .block_size = 1024,
+        .lpc_order = 0,
+        .max_partition_order = 0,
+    }, pcm);
+    defer allocator.free(fixed_only);
+
+    const lpc_part = try encodePcmI32(allocator, .{
+        .sample_rate = 48000,
+        .channels = 1,
+        .bits_per_sample = 16,
+        .block_size = 1024,
+        .lpc_order = 8,
+        .max_partition_order = 4,
+    }, pcm);
+    defer allocator.free(lpc_part);
+
+    // LPC + partitioned Rice must strictly outperform FIXED-only on multi-harmonic signal
+    try std.testing.expect(lpc_part.len < fixed_only.len);
+
+    var r = try FlacReader.init(allocator, lpc_part);
+    defer r.deinit();
+    const decoded = try r.decodeAllPcmI32(allocator);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualSlices(i32, pcm, decoded);
 }
