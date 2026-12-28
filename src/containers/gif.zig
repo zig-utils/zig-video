@@ -395,6 +395,43 @@ pub const GifReader = struct {
             self.offset += block_size;
         }
     }
+
+    /// Composite the decoded frame at `frame_index` onto an RGB24 logical-screen canvas
+    /// (`header.width * header.height * 3` bytes), honoring `left`/`top` and transparency.
+    pub fn renderFrameRgb24(self: *const GifReader, frame_index: usize, canvas_rgb: []u8) !void {
+        if (frame_index >= self.frames.items.len) return error.InvalidFrameIndex;
+        const screen_w: usize = self.header.width;
+        const screen_h: usize = self.header.height;
+        const needed = try std.math.mul(usize, try std.math.mul(usize, screen_w, screen_h), 3);
+        if (canvas_rgb.len < needed) return error.BufferTooSmall;
+
+        const f = self.frames.items[frame_index];
+        const palette = f.color_table orelse self.global_color_table orelse return error.MissingColorTable;
+        const palette_entries = palette.len / 3;
+        if (palette_entries == 0) return error.MissingColorTable;
+
+        const fw: usize = f.width;
+        const fh: usize = f.height;
+        for (0..fh) |fy| {
+            const dy = @as(usize, f.top) + fy;
+            if (dy >= screen_h) break;
+            for (0..fw) |fx| {
+                const dx = @as(usize, f.left) + fx;
+                if (dx >= screen_w) break;
+                const src_idx = fy * fw + fx;
+                if (src_idx >= f.indices.len) continue;
+                const color_idx = f.indices[src_idx];
+                if (f.has_transparency and color_idx == f.transparent_index) continue;
+                if (color_idx >= palette_entries) continue;
+
+                const dst_off = (dy * screen_w + dx) * 3;
+                const pal_off = @as(usize, color_idx) * 3;
+                canvas_rgb[dst_off] = palette[pal_off];
+                canvas_rgb[dst_off + 1] = palette[pal_off + 1];
+                canvas_rgb[dst_off + 2] = palette[pal_off + 2];
+            }
+        }
+    }
 };
 
 /// GIF writer

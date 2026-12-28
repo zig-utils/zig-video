@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
+const mjpeg = @import("../codecs/video/mjpeg.zig");
 
 fn validFps(r: types.Rational) ?f64 {
     if (r.num <= 0 or r.denom <= 0) return null;
@@ -128,9 +129,10 @@ pub const AudioSource = struct {
     }
 };
 
-/// Image sequence source (create video from images)
+/// Image sequence source (create video from real JPEG or PPM image files)
 pub const ImageSequenceSource = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     image_paths: [][]const u8,
     current_index: usize,
     frame_rate: types.Rational,
@@ -138,17 +140,69 @@ pub const ImageSequenceSource = struct {
     height: u32,
 
     pub fn init(allocator: std.mem.Allocator, image_paths: [][]const u8, frame_rate: types.Rational) !ImageSequenceSource {
+        return initWithIo(allocator, std.Io.Threaded.global_single_threaded.io(), image_paths, frame_rate);
+    }
+
+    pub fn initWithIo(allocator: std.mem.Allocator, io: std.Io, image_paths: [][]const u8, frame_rate: types.Rational) !ImageSequenceSource {
         if (image_paths.len == 0) return error.NoImages;
 
-        // Would load first image to get dimensions
+        var width: u32 = 0;
+        var height: u32 = 0;
+        if (std.Io.Dir.cwd().readFileAlloc(io, image_paths[0], allocator, .limited(64 * 1024 * 1024))) |first_bytes| {
+            defer allocator.free(first_bytes);
+            if (mjpeg.isJpeg(first_bytes)) {
+                if (mjpeg.MjpegParser.parseFrameInfo(first_bytes)) |info| {
+                    width = info.width;
+                    height = info.height;
+                } else |_| {}
+            } else if (parsePpmHeader(first_bytes)) |ppm| {
+                width = ppm.width;
+                height = ppm.height;
+            }
+        } else |_| {}
+
         return ImageSequenceSource{
             .allocator = allocator,
+            .io = io,
             .image_paths = image_paths,
             .current_index = 0,
             .frame_rate = frame_rate,
-            .width = 1920, // Would get from first image
-            .height = 1080,
+            .width = if (width > 0) width else 1920,
+            .height = if (height > 0) height else 1080,
         };
+    }
+
+    const PpmHeader = struct {
+        width: u32,
+        height: u32,
+        data_offset: usize,
+    };
+
+    fn parsePpmHeader(data: []const u8) ?PpmHeader {
+        if (data.len < 11 or data[0] != 'P' or data[1] != '6') return null;
+        var pos: usize = 2;
+        var nums: [3]u32 = undefined;
+        var count: usize = 0;
+        while (count < 3 and pos < data.len) {
+            while (pos < data.len) {
+                if (data[pos] == '#') {
+                    while (pos < data.len and data[pos] != '\n') pos += 1;
+                } else if (std.ascii.isWhitespace(data[pos])) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            const start = pos;
+            while (pos < data.len and std.ascii.isDigit(data[pos])) pos += 1;
+            if (pos == start) return null;
+            nums[count] = std.fmt.parseInt(u32, data[start..pos], 10) catch return null;
+            count += 1;
+        }
+        if (count != 3 or nums[0] == 0 or nums[1] == 0 or nums[2] != 255 or pos >= data.len) return null;
+        if (!std.ascii.isWhitespace(data[pos])) return null;
+        pos += 1;
+        return .{ .width = nums[0], .height = nums[1], .data_offset = pos };
     }
 
     pub fn deinit(self: *ImageSequenceSource) void {
@@ -177,13 +231,47 @@ pub const ImageSequenceSource = struct {
         const image_path = self.image_paths[self.current_index];
 
         // Load image file
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const image_data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, self.allocator, .limited(64 * 1024 * 1024));
+        const image_data = try std.Io.Dir.cwd().readFileAlloc(self.io, image_path, self.allocator, .limited(64 * 1024 * 1024));
         defer self.allocator.free(image_data);
 
-        // Create video frame (assuming RGB24 format from image decode)
-        // In a real implementation, would use packages/image to decode
-        var video_frame = try frame.VideoFrame.init(self.allocator, self.width, self.height, .rgb24);
+        var frame_w = self.width;
+        var frame_h = self.height;
+        var decoded_rgb: ?[]u8 = null;
+        defer if (decoded_rgb) |buf| self.allocator.free(buf);
+        var borrowed_rgb: ?[]const u8 = null;
+
+        if (mjpeg.isJpeg(image_data)) {
+            var dec = mjpeg.MjpegDecoder.init(self.allocator);
+            const pixels = try dec.decodeFrame(image_data);
+            decoded_rgb = pixels;
+            if (dec.frame_info) |info| {
+                frame_w = info.width;
+                frame_h = info.height;
+            }
+        } else if (parsePpmHeader(image_data)) |ppm| {
+            const needed = try std.math.mul(usize, try std.math.mul(usize, ppm.width, ppm.height), 3);
+            if (ppm.data_offset > image_data.len or image_data.len - ppm.data_offset < needed) {
+                return error.TruncatedData;
+            }
+            frame_w = ppm.width;
+            frame_h = ppm.height;
+            borrowed_rgb = image_data[ppm.data_offset..][0..needed];
+        } else {
+            return error.UnsupportedImageFormat;
+        }
+
+        self.width = frame_w;
+        self.height = frame_h;
+        var video_frame = try frame.VideoFrame.init(self.allocator, frame_w, frame_h, .rgb24);
+        errdefer video_frame.deinit();
+
+        const src_rgb = decoded_rgb orelse borrowed_rgb.?;
+        const dst_plane = video_frame.getPlane(0) orelse return error.InvalidFrame;
+        const row_bytes = @as(usize, frame_w) * 3;
+        const dst_stride = video_frame.strides[0];
+        for (0..frame_h) |y| {
+            @memcpy(dst_plane[y * dst_stride ..][0..row_bytes], src_rgb[y * row_bytes ..][0..row_bytes]);
+        }
 
         // Set timestamp based on frame index and frame rate
         const timestamp_us = frameIndexToUs(self.current_index, self.frame_rate);
@@ -793,4 +881,56 @@ test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudio
     var bad_raw_audio = RawAudioSource.init(allocator, 0, 0, &raw_pcm);
     try std.testing.expectEqual(@as(u64, 0), bad_raw_audio.asAudioSource().getDuration());
     try std.testing.expect((try bad_raw_audio.asAudioSource().getNextSamples(64)) == null);
+
+    // ImageSequenceSource decodes real JPEG and PPM files and auto-detects dimensions
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const jpg_path = try std.fs.path.join(allocator, &.{ root, "img0.jpg" });
+    defer allocator.free(jpg_path);
+    const ppm_path = try std.fs.path.join(allocator, &.{ root, "img1.ppm" });
+    defer allocator.free(ppm_path);
+
+    var rgb16: [16 * 8 * 3]u8 = undefined;
+    for (0..16 * 8) |px| {
+        rgb16[px * 3] = 200;
+        rgb16[px * 3 + 1] = 100;
+        rgb16[px * 3 + 2] = 50;
+    }
+    const enc = mjpeg.MjpegEncoder.init(allocator, .{ .quality = 95 });
+    const jpg_data = try enc.encodeRgb24(&rgb16, 16, 8);
+    defer allocator.free(jpg_data);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, jpg_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, jpg_data, 0);
+    }
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, ppm_path, .{});
+        defer f.close(io);
+        const ppm_hdr = "P6\n16 8\n255\n";
+        try f.writePositionalAll(io, ppm_hdr, 0);
+        try f.writePositionalAll(io, &rgb16, ppm_hdr.len);
+    }
+
+    var paths = [_][]const u8{ jpg_path, ppm_path };
+    var img_src = try ImageSequenceSource.initWithIo(allocator, io, &paths, types.Rational.FPS_30);
+    defer img_src.deinit();
+    const res = img_src.asVideoSource().getResolution();
+    try std.testing.expectEqual(@as(u32, 16), res.width);
+    try std.testing.expectEqual(@as(u32, 8), res.height);
+
+    var f0 = (try img_src.asVideoSource().getNextFrame()).?;
+    defer f0.deinit();
+    try std.testing.expectEqual(@as(u32, 16), f0.width);
+    try std.testing.expect(@abs(@as(i32, f0.data[0]) - 200) <= 6);
+
+    var f1 = (try img_src.asVideoSource().getNextFrame()).?;
+    defer f1.deinit();
+    try std.testing.expectEqual(@as(u8, 200), f1.data[0]);
+    try std.testing.expectEqual(@as(u8, 100), f1.data[1]);
+    try std.testing.expectEqual(@as(u8, 50), f1.data[2]);
+    try std.testing.expect((try img_src.asVideoSource().getNextFrame()) == null);
 }

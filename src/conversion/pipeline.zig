@@ -3,6 +3,13 @@ const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
 const packet = @import("../core/packet.zig");
 const conversion = @import("conversion.zig");
+const remux = @import("../core/remux.zig");
+const probe_mod = @import("../util/probe.zig");
+const avi = @import("../containers/avi.zig");
+const gif = @import("../containers/gif.zig");
+const mp4_muxer = @import("../containers/mp4_muxer.zig");
+const mjpeg = @import("../codecs/video/mjpeg.zig");
+const scale_mod = @import("../filters/video/scale.zig");
 
 /// Complete conversion pipeline implementation
 /// Connects: Demux -> Decode -> Filter -> Encode -> Mux
@@ -96,7 +103,6 @@ pub const ConversionPipeline = struct {
     }
 
     fn analyzeInput(self: *ConversionPipeline) !InputInfo {
-        const probe_mod = @import("../util/probe.zig");
         var header_buf: [65536]u8 = undefined;
         var info = InputInfo{
             .has_video = true,
@@ -136,6 +142,41 @@ pub const ConversionPipeline = struct {
         const input_file = self.input_file.?;
         const output_file = self.output_file.?;
 
+        if (self.options.cancellation_token) |token| {
+            if (token.isCancelled()) return error.Cancelled;
+        }
+
+        // If the output path specifies a known container format and the input is a
+        // supported container, perform real pure-Zig container remuxing.
+        if (remux.containerFromExtension(self.options.output_path)) |target_fmt| {
+            const in_bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, self.options.input_path, self.allocator, .limited(256 * 1024 * 1024));
+            defer self.allocator.free(in_bytes);
+
+            const src_fmt = probe_mod.detectFormat(in_bytes);
+            const can_remux = switch (src_fmt) {
+                .mp4, .mov, .webm, .matroska, .mpegts, .flv, .avi => true,
+                else => false,
+            };
+            if (can_remux) {
+                if (self.options.progress_callback) |cb| cb(0.25, self.options.progress_user_data);
+                const selection = remux.StreamSelection{
+                    .video = if (self.options.video_action == .discard) .none else .all,
+                    .audio = if (self.options.audio_action == .discard) .none else .all,
+                };
+                const remuxed = try remux.remuxMemory(self.allocator, in_bytes, target_fmt, .{ .selection = selection });
+                defer self.allocator.free(remuxed);
+
+                if (self.options.cancellation_token) |token| {
+                    if (token.isCancelled()) return error.Cancelled;
+                }
+                try output_file.writePositionalAll(self.io, remuxed, 0);
+                self.bytes_written = remuxed.len;
+                if (self.options.progress_callback) |cb| cb(1.0, self.options.progress_user_data);
+                return;
+            }
+        }
+
+        // Raw / same-format streaming passthrough copy
         var buffer: [8192]u8 = undefined;
         var offset: u64 = 0;
         var total_progress: f32 = 0.0;
@@ -160,31 +201,226 @@ pub const ConversionPipeline = struct {
     }
 
     fn executeTranscode(self: *ConversionPipeline) !void {
-        var frame_buffer: std.ArrayList(frame.VideoFrame) = .empty;
+        const output_file = self.output_file.?;
+        const in_bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, self.options.input_path, self.allocator, .limited(256 * 1024 * 1024));
+        defer self.allocator.free(in_bytes);
+
+        const src_fmt = probe_mod.detectFormat(in_bytes);
+
+        var decoded_frames: std.ArrayList(frame.VideoFrame) = .empty;
         defer {
-            for (frame_buffer.items) |*f| f.deinit();
-            frame_buffer.deinit(self.allocator);
+            for (decoded_frames.items) |*f| f.deinit();
+            decoded_frames.deinit(self.allocator);
+        }
+        var frame_delay_cs: u16 = 10; // default 10 fps (100 ms)
+        var fps_num: u32 = 10;
+        const fps_den: u32 = 1;
+
+        // 1. Decode video frames from supported pure-Zig video inputs (MJPEG AVI, JPEG/MJPEG, GIF)
+        switch (src_fmt) {
+            .avi => {
+                var reader = try avi.AviReader.init(self.allocator, in_bytes);
+                defer reader.deinit();
+                const fps = reader.getFrameRate();
+                if (std.math.isFinite(fps) and fps >= 1.0 and fps <= 120.0) {
+                    fps_num = @intFromFloat(@round(fps));
+                    frame_delay_cs = @max(@as(u16, 1), @as(u16, @intCast(@min(@as(u32, 100) / fps_num, 65535))));
+                }
+                var pkts = try reader.readPackets(self.allocator);
+                defer pkts.deinit(self.allocator);
+
+                var dec = mjpeg.MjpegDecoder.init(self.allocator);
+                for (pkts.items) |pkt| {
+                    if (pkt.kind != .video or !mjpeg.isJpeg(pkt.data)) continue;
+                    if (self.options.cancellation_token) |token| {
+                        if (token.isCancelled()) return error.Cancelled;
+                    }
+                    const rgb = try dec.decodeFrame(pkt.data);
+                    defer self.allocator.free(rgb);
+                    const fi = dec.frame_info orelse continue;
+                    var vf = try frame.VideoFrame.init(self.allocator, fi.width, fi.height, .rgb24);
+                    errdefer vf.deinit();
+                    copyRgbToFrame(&vf, rgb);
+                    try decoded_frames.append(self.allocator, vf);
+                }
+            },
+            .mjpeg => {
+                var dec = mjpeg.MjpegDecoder.init(self.allocator);
+                const rgb = try dec.decodeFrame(in_bytes);
+                defer self.allocator.free(rgb);
+                const fi = dec.frame_info orelse return error.InvalidFormat;
+                var vf = try frame.VideoFrame.init(self.allocator, fi.width, fi.height, .rgb24);
+                errdefer vf.deinit();
+                copyRgbToFrame(&vf, rgb);
+                try decoded_frames.append(self.allocator, vf);
+            },
+            .gif => {
+                var reader = try gif.GifReader.init(self.allocator, in_bytes);
+                defer reader.deinit();
+                try reader.readFrames();
+                const w: u32 = reader.header.width;
+                const h: u32 = reader.header.height;
+                if (w == 0 or h == 0) return error.InvalidDimensions;
+
+                const canvas = try self.allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 3);
+                defer self.allocator.free(canvas);
+                @memset(canvas, 0);
+
+                for (reader.frames.items, 0..) |gf, idx| {
+                    if (self.options.cancellation_token) |token| {
+                        if (token.isCancelled()) return error.Cancelled;
+                    }
+                    if (idx == 0 and gf.delay_time > 0) {
+                        frame_delay_cs = gf.delay_time;
+                        fps_num = @max(@as(u32, 1), @as(u32, 100) / @as(u32, gf.delay_time));
+                    }
+                    try reader.renderFrameRgb24(idx, canvas);
+                    var vf = try frame.VideoFrame.init(self.allocator, w, h, .rgb24);
+                    errdefer vf.deinit();
+                    copyRgbToFrame(&vf, canvas);
+                    try decoded_frames.append(self.allocator, vf);
+                }
+            },
+            else => {
+                // Fall back to container remux when input is not a frame-decodable format
+                return try self.executeTransmux();
+            },
         }
 
-        var progress: f32 = 0.0;
-        const total_frames: u64 = 1800;
+        if (decoded_frames.items.len == 0) return error.NoVideoFrames;
 
-        while (self.frames_processed < total_frames) {
-            self.frames_processed += 1;
-            progress = @as(f32, @floatFromInt(self.frames_processed)) / @as(f32, @floatFromInt(total_frames));
+        // 2. Apply optional resolution scaling from video_encoding options
+        const target_w: ?u32 = if (self.options.video_encoding) |ve| ve.width else null;
+        const target_h: ?u32 = if (self.options.video_encoding) |ve| ve.height else null;
+        const out_w: u32 = target_w orelse decoded_frames.items[0].width;
+        const out_h: u32 = target_h orelse decoded_frames.items[0].height;
+        if (out_w == 0 or out_h == 0 or out_w > std.math.maxInt(u16) or out_h > std.math.maxInt(u16)) {
+            return error.InvalidDimensions;
+        }
 
-            if (self.frames_processed % 30 == 0) {
-                if (self.options.progress_callback) |callback| {
-                    callback(progress, self.options.progress_user_data);
+        // 3. Encode frames into the target output format
+        const out_ext = std.fs.path.extension(self.options.output_path);
+        var out_bytes: []u8 = undefined;
+        const quality: u8 = if (self.options.video_encoding) |ve| blk: {
+            if (ve.crf) |crf| {
+                const clamped = @min(crf, 51);
+                break :blk @intCast(std.math.clamp(100 - @as(u32, clamped) * 15 / 10, 20, 98));
+            }
+            break :blk 85;
+        } else 85;
+
+        if (std.ascii.eqlIgnoreCase(out_ext, ".gif")) {
+            var gw = gif.GifWriter.init(self.allocator, @intCast(out_w), @intCast(out_h));
+            defer gw.deinit();
+            for (decoded_frames.items, 0..) |*vf, i| {
+                if (self.options.cancellation_token) |token| {
+                    if (token.isCancelled()) return error.Cancelled;
+                }
+                const rgb = try extractScaledRgb24(self.allocator, vf, out_w, out_h);
+                defer self.allocator.free(rgb);
+                try gw.addFrame(rgb, frame_delay_cs);
+                self.frames_processed += 1;
+                if (self.options.progress_callback) |cb| {
+                    cb(@as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(decoded_frames.items.len)), self.options.progress_user_data);
                 }
             }
-
-            if (self.options.cancellation_token) |token| {
-                if (token.isCancelled()) return error.Cancelled;
+            out_bytes = try gw.write();
+        } else if (std.ascii.eqlIgnoreCase(out_ext, ".jpg") or std.ascii.eqlIgnoreCase(out_ext, ".jpeg") or std.ascii.eqlIgnoreCase(out_ext, ".mjpg")) {
+            const rgb = try extractScaledRgb24(self.allocator, &decoded_frames.items[0], out_w, out_h);
+            defer self.allocator.free(rgb);
+            const enc = mjpeg.MjpegEncoder.init(self.allocator, .{ .quality = quality });
+            out_bytes = try enc.encodeRgb24(rgb, @intCast(out_w), @intCast(out_h));
+            self.frames_processed = 1;
+            if (self.options.progress_callback) |cb| cb(1.0, self.options.progress_user_data);
+        } else if (std.ascii.eqlIgnoreCase(out_ext, ".mp4") or std.ascii.eqlIgnoreCase(out_ext, ".mov")) {
+            var muxer = mp4_muxer.Mp4Muxer.init(self.allocator);
+            defer muxer.deinit();
+            const tid = try muxer.addVideoTrack(.{
+                .width = @intCast(out_w),
+                .height = @intCast(out_h),
+                .codec = .mjpeg,
+                .timescale = 90_000,
+            });
+            const enc = mjpeg.MjpegEncoder.init(self.allocator, .{ .quality = quality });
+            const dur_ticks: u32 = @max(@as(u32, 1), 90_000 / @max(@as(u32, 1), fps_num));
+            for (decoded_frames.items, 0..) |*vf, i| {
+                if (self.options.cancellation_token) |token| {
+                    if (token.isCancelled()) return error.Cancelled;
+                }
+                const rgb = try extractScaledRgb24(self.allocator, vf, out_w, out_h);
+                defer self.allocator.free(rgb);
+                const jpg = try enc.encodeRgb24(rgb, @intCast(out_w), @intCast(out_h));
+                defer self.allocator.free(jpg);
+                const ts: i64 = @intCast(i * dur_ticks);
+                try muxer.writeSample(tid, .{
+                    .data = jpg,
+                    .duration = dur_ticks,
+                    .pts = ts,
+                    .dts = ts,
+                    .is_keyframe = true,
+                    .composition_offset = 0,
+                });
+                self.frames_processed += 1;
+                if (self.options.progress_callback) |cb| {
+                    cb(@as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(decoded_frames.items.len)), self.options.progress_user_data);
+                }
             }
+            out_bytes = try muxer.finalize();
+        } else {
+            // Default: MJPEG AVI
+            var aw = avi.AviWriter.init(self.allocator, out_w, out_h, fps_num, fps_den, "MJPG".*);
+            defer aw.deinit();
+            const enc = mjpeg.MjpegEncoder.init(self.allocator, .{ .quality = quality });
+            for (decoded_frames.items, 0..) |*vf, i| {
+                if (self.options.cancellation_token) |token| {
+                    if (token.isCancelled()) return error.Cancelled;
+                }
+                const rgb = try extractScaledRgb24(self.allocator, vf, out_w, out_h);
+                defer self.allocator.free(rgb);
+                const jpg = try enc.encodeRgb24(rgb, @intCast(out_w), @intCast(out_h));
+                defer self.allocator.free(jpg);
+                try aw.writeVideoFrame(jpg, true);
+                self.frames_processed += 1;
+                if (self.options.progress_callback) |cb| {
+                    cb(@as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(decoded_frames.items.len)), self.options.progress_user_data);
+                }
+            }
+            out_bytes = try aw.finalize();
         }
+        defer self.allocator.free(out_bytes);
 
-        self.bytes_written = 10_000_000;
+        try output_file.writePositionalAll(self.io, out_bytes, 0);
+        self.bytes_written = out_bytes.len;
+    }
+
+    fn copyRgbToFrame(vf: *frame.VideoFrame, rgb: []const u8) void {
+        const plane = vf.getPlane(0) orelse return;
+        const row_bytes = @as(usize, vf.width) * 3;
+        const stride = vf.strides[0];
+        for (0..vf.height) |y| {
+            @memcpy(plane[y * stride ..][0..row_bytes], rgb[y * row_bytes ..][0..row_bytes]);
+        }
+    }
+
+    fn extractScaledRgb24(allocator: std.mem.Allocator, vf: *const frame.VideoFrame, dst_w: u32, dst_h: u32) ![]u8 {
+        var owned_scaled: ?frame.VideoFrame = null;
+        defer if (owned_scaled) |*s| s.deinit();
+
+        const src: *const frame.VideoFrame = if (vf.width != dst_w or vf.height != dst_h) blk: {
+            const sf = scale_mod.ScaleFilter.init(allocator, dst_w, dst_h, .bilinear);
+            owned_scaled = try sf.apply(vf);
+            break :blk &owned_scaled.?;
+        } else vf;
+
+        const w: usize = src.width;
+        const h: usize = src.height;
+        const out = try allocator.alloc(u8, w * h * 3);
+        const plane = src.getPlane(0) orelse return error.InvalidFrame;
+        const stride = src.strides[0];
+        for (0..h) |y| {
+            @memcpy(out[y * w * 3 ..][0 .. w * 3], plane[y * stride ..][0 .. w * 3]);
+        }
+        return out;
     }
 
     fn executePassthrough(self: *ConversionPipeline) !void {
@@ -323,4 +559,90 @@ test "ConversionPipeline transmuxes file cleanly and handles cancellation" {
     const copied = try std.Io.Dir.cwd().readFileAlloc(io, out_path, allocator, .limited(1024));
     defer allocator.free(copied);
     try std.testing.expectEqualSlices(u8, payload, copied);
+}
+
+test "ConversionPipeline transcodes MJPEG AVI -> resized GIF -> MJPEG AVI and remuxes MP4 -> TS" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    const avi_in_path = try std.fs.path.join(allocator, &.{ root, "in.avi" });
+    defer allocator.free(avi_in_path);
+    const gif_out_path = try std.fs.path.join(allocator, &.{ root, "out.gif" });
+    defer allocator.free(gif_out_path);
+    const avi_out_path = try std.fs.path.join(allocator, &.{ root, "back.avi" });
+    defer allocator.free(avi_out_path);
+
+    // Create a 2-frame 16x16 MJPEG AVI input
+    var aw = avi.AviWriter.init(allocator, 16, 16, 10, 1, "MJPG".*);
+    defer aw.deinit();
+    const enc = mjpeg.MjpegEncoder.init(allocator, .{ .quality = 90 });
+    var rgb_a: [16 * 16 * 3]u8 = undefined;
+    var rgb_b: [16 * 16 * 3]u8 = undefined;
+    for (0..16 * 16) |p| {
+        rgb_a[p * 3] = 220;
+        rgb_a[p * 3 + 1] = 40;
+        rgb_a[p * 3 + 2] = 40;
+        rgb_b[p * 3] = 40;
+        rgb_b[p * 3 + 1] = 200;
+        rgb_b[p * 3 + 2] = 40;
+    }
+    const jpg_a = try enc.encodeRgb24(&rgb_a, 16, 16);
+    defer allocator.free(jpg_a);
+    const jpg_b = try enc.encodeRgb24(&rgb_b, 16, 16);
+    defer allocator.free(jpg_b);
+    try aw.writeVideoFrame(jpg_a, true);
+    try aw.writeVideoFrame(jpg_b, true);
+    const avi_bytes = try aw.finalize();
+    defer allocator.free(avi_bytes);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, avi_in_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, avi_bytes, 0);
+    }
+
+    // Transcode AVI(16x16 MJPEG) -> resized GIF(8x8)
+    var to_gif = ConversionPipeline.initWithIo(allocator, io, .{
+        .allocator = allocator,
+        .mode = .transcode,
+        .input_path = avi_in_path,
+        .output_path = gif_out_path,
+        .video_encoding = .{ .codec = "gif", .width = 8, .height = 8 },
+    });
+    defer to_gif.deinit();
+    const gif_res = try to_gif.execute();
+    try std.testing.expect(gif_res.success);
+    try std.testing.expectEqual(@as(u64, 2), to_gif.frames_processed);
+    try std.testing.expect(gif_res.output_size_bytes > 0);
+
+    const gif_bytes = try std.Io.Dir.cwd().readFileAlloc(io, gif_out_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(gif_bytes);
+    try std.testing.expect(gif.isGif(gif_bytes));
+    var gr = try gif.GifReader.init(allocator, gif_bytes);
+    defer gr.deinit();
+    try gr.readFrames();
+    try std.testing.expectEqual(@as(u16, 8), gr.header.width);
+    try std.testing.expectEqual(@as(u16, 8), gr.header.height);
+    try std.testing.expectEqual(@as(usize, 2), gr.frames.items.len);
+
+    // Transcode GIF(8x8) -> MJPEG AVI(8x8)
+    var to_avi = ConversionPipeline.initWithIo(allocator, io, .{
+        .allocator = allocator,
+        .mode = .transcode,
+        .input_path = gif_out_path,
+        .output_path = avi_out_path,
+        .video_encoding = .{ .codec = "mjpeg" },
+    });
+    defer to_avi.deinit();
+    const avi_res = try to_avi.execute();
+    try std.testing.expect(avi_res.success);
+    try std.testing.expectEqual(@as(u64, 2), to_avi.frames_processed);
+
+    const back_avi = try std.Io.Dir.cwd().readFileAlloc(io, avi_out_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(back_avi);
+    try std.testing.expect(avi.isAvi(back_avi));
 }

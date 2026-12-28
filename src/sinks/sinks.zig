@@ -2,6 +2,8 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
 const packet = @import("../core/packet.zig");
+const mjpeg = @import("../codecs/video/mjpeg.zig");
+const interop = @import("../interop/interop.zig");
 
 /// Video sink interface
 pub const VideoSink = struct {
@@ -105,17 +107,23 @@ pub const VideoFrameSink = struct {
     }
 };
 
-/// Image sequence sink (export frames as image files)
+/// Image sequence sink (export frames as real JPEG or PPM image files)
 pub const ImageSequenceSink = struct {
     allocator: std.mem.Allocator,
-    output_pattern: []const u8, // e.g., "frame_%04d.png"
-    image_format: []const u8, // "png", "jpg", "webp"
+    io: std.Io,
+    output_pattern: []const u8, // prefix, writes "{output_pattern}_{frame:04}.{image_format}"
+    image_format: []const u8, // "jpg", "jpeg", "ppm"
     frame_count: u32,
-    quality: u8, // 0-100 for JPEG
+    quality: u8, // 1-100 for JPEG
 
     pub fn init(allocator: std.mem.Allocator, output_pattern: []const u8, image_format: []const u8) ImageSequenceSink {
+        return initWithIo(allocator, std.Io.Threaded.global_single_threaded.io(), output_pattern, image_format);
+    }
+
+    pub fn initWithIo(allocator: std.mem.Allocator, io: std.Io, output_pattern: []const u8, image_format: []const u8) ImageSequenceSink {
         return .{
             .allocator = allocator,
+            .io = io,
             .output_pattern = output_pattern,
             .image_format = image_format,
             .frame_count = 0,
@@ -138,15 +146,136 @@ pub const ImageSequenceSink = struct {
         };
     }
 
+    fn frameToRgb24(allocator: std.mem.Allocator, vf: *const frame.VideoFrame) ![]u8 {
+        if (vf.width == 0 or vf.height == 0) return error.InvalidDimensions;
+        const w: usize = vf.width;
+        const h: usize = vf.height;
+        const total = try std.math.mul(usize, try std.math.mul(usize, w, h), 3);
+        const rgb = try allocator.alloc(u8, total);
+        errdefer allocator.free(rgb);
+
+        const plane0 = vf.getPlane(0) orelse return error.InvalidFrame;
+        const stride = vf.strides[0];
+
+        switch (vf.format) {
+            .rgb24 => {
+                for (0..h) |y| {
+                    const row = y * stride;
+                    if (row + w * 3 > plane0.len) return error.InvalidFrame;
+                    @memcpy(rgb[y * w * 3 ..][0 .. w * 3], plane0[row..][0 .. w * 3]);
+                }
+            },
+            .bgr24 => {
+                for (0..h) |y| {
+                    for (0..w) |x| {
+                        const s = y * stride + x * 3;
+                        const d = (y * w + x) * 3;
+                        if (s + 2 >= plane0.len) return error.InvalidFrame;
+                        rgb[d] = plane0[s + 2];
+                        rgb[d + 1] = plane0[s + 1];
+                        rgb[d + 2] = plane0[s];
+                    }
+                }
+            },
+            .rgba32 => {
+                for (0..h) |y| {
+                    for (0..w) |x| {
+                        const s = y * stride + x * 4;
+                        const d = (y * w + x) * 3;
+                        if (s + 3 >= plane0.len) return error.InvalidFrame;
+                        rgb[d] = plane0[s];
+                        rgb[d + 1] = plane0[s + 1];
+                        rgb[d + 2] = plane0[s + 2];
+                    }
+                }
+            },
+            .bgra32 => {
+                for (0..h) |y| {
+                    for (0..w) |x| {
+                        const s = y * stride + x * 4;
+                        const d = (y * w + x) * 3;
+                        if (s + 3 >= plane0.len) return error.InvalidFrame;
+                        rgb[d] = plane0[s + 2];
+                        rgb[d + 1] = plane0[s + 1];
+                        rgb[d + 2] = plane0[s];
+                    }
+                }
+            },
+            .gray8 => {
+                for (0..h) |y| {
+                    for (0..w) |x| {
+                        const s = y * stride + x;
+                        const d = (y * w + x) * 3;
+                        if (s >= plane0.len) return error.InvalidFrame;
+                        const g = plane0[s];
+                        rgb[d] = g;
+                        rgb[d + 1] = g;
+                        rgb[d + 2] = g;
+                    }
+                }
+            },
+            else => {
+                var img = try interop.videoFrameToImage(allocator, vf);
+                defer img.deinit();
+                const bpp: usize = switch (img.format) {
+                    .rgb24, .bgr24 => 3,
+                    .rgba32, .bgra32 => 4,
+                    .gray8 => 1,
+                    .gray16 => 2,
+                    .rgb48 => 6,
+                    .rgba64 => 8,
+                };
+                for (0..h) |y| {
+                    for (0..w) |x| {
+                        const s = y * img.stride + x * bpp;
+                        const d = (y * w + x) * 3;
+                        if (s + 2 >= img.data.len) return error.InvalidFrame;
+                        rgb[d] = img.data[s];
+                        rgb[d + 1] = img.data[s + 1];
+                        rgb[d + 2] = img.data[s + 2];
+                    }
+                }
+            },
+        }
+        return rgb;
+    }
+
     fn writeFrameImpl(ptr: *anyopaque, video_frame: frame.VideoFrame) !void {
         const self: *ImageSequenceSink = @ptrCast(@alignCast(ptr));
 
-        // Generate filename using pattern prefix and zero-padded frame number
-        var filename_buf: [256]u8 = undefined;
-        const filename = try std.fmt.bufPrint(&filename_buf, "{s}_{d:0>4}.{s}", .{ self.output_pattern, self.frame_count, self.image_format });
+        const filename = try std.fmt.allocPrint(self.allocator, "{s}_{d:0>4}.{s}", .{
+            self.output_pattern,
+            self.frame_count,
+            self.image_format,
+        });
+        defer self.allocator.free(filename);
 
-        _ = filename;
-        _ = video_frame;
+        const rgb = try frameToRgb24(self.allocator, &video_frame);
+        defer self.allocator.free(rgb);
+
+        var file_bytes: []u8 = undefined;
+        if (std.ascii.eqlIgnoreCase(self.image_format, "ppm")) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(self.allocator);
+            var hdr_buf: [64]u8 = undefined;
+            const hdr = try std.fmt.bufPrint(&hdr_buf, "P6\n{d} {d}\n255\n", .{ video_frame.width, video_frame.height });
+            try out.appendSlice(self.allocator, hdr);
+            try out.appendSlice(self.allocator, rgb);
+            file_bytes = try out.toOwnedSlice(self.allocator);
+        } else {
+            if (video_frame.width > std.math.maxInt(u16) or video_frame.height > std.math.maxInt(u16)) {
+                return error.InvalidDimensions;
+            }
+            const enc = mjpeg.MjpegEncoder.init(self.allocator, .{
+                .quality = std.math.clamp(self.quality, 1, 100),
+            });
+            file_bytes = try enc.encodeRgb24(rgb, @intCast(video_frame.width), @intCast(video_frame.height));
+        }
+        defer self.allocator.free(file_bytes);
+
+        const f = try std.Io.Dir.cwd().createFile(self.io, filename, .{});
+        defer f.close(self.io);
+        try f.writePositionalAll(self.io, file_bytes, 0);
 
         self.frame_count += 1;
     }
@@ -523,18 +652,55 @@ pub const BufferSink = struct {
 
 test "VideoFrameSink, ImageSequenceSink, AudioSampleSink, WaveformSink, NullSink, BufferSink" {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
 
-    var vf = try frame.VideoFrame.init(allocator, 4, 2, .rgba32);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const img_prefix = try std.fs.path.join(allocator, &.{ root, "frame" });
+    defer allocator.free(img_prefix);
+
+    var vf = try frame.VideoFrame.init(allocator, 8, 8, .rgba32);
     defer vf.deinit();
+    if (vf.getPlane(0)) |p| {
+        var i: usize = 0;
+        while (i + 3 < p.len) : (i += 4) {
+            p[i] = 180;
+            p[i + 1] = 90;
+            p[i + 2] = 40;
+            p[i + 3] = 255;
+        }
+    }
 
     var v_sink = VideoFrameSink.init(allocator);
     defer v_sink.deinit();
     try v_sink.asVideoSink().writeFrame(vf);
     try std.testing.expectEqual(@as(usize, 1), v_sink.getFrames().len);
 
-    var img_sink = ImageSequenceSink.init(allocator, "frame", "jpg");
+    var img_sink = ImageSequenceSink.initWithIo(allocator, io, img_prefix, "jpg");
     try img_sink.asVideoSink().writeFrame(vf);
     try std.testing.expectEqual(@as(u32, 1), img_sink.frame_count);
+
+    // Verify real JPEG was written and decodes cleanly
+    const jpg_path = try std.fmt.allocPrint(allocator, "{s}_0000.jpg", .{img_prefix});
+    defer allocator.free(jpg_path);
+    const jpg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, jpg_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(jpg_bytes);
+    try std.testing.expect(mjpeg.isJpeg(jpg_bytes));
+    var dec = mjpeg.MjpegDecoder.init(allocator);
+    const decoded_rgb = try dec.decodeFrame(jpg_bytes);
+    defer allocator.free(decoded_rgb);
+    try std.testing.expectEqual(@as(usize, 8 * 8 * 3), decoded_rgb.len);
+
+    // Also verify PPM export
+    var ppm_sink = ImageSequenceSink.initWithIo(allocator, io, img_prefix, "ppm");
+    try ppm_sink.asVideoSink().writeFrame(vf);
+    const ppm_path = try std.fmt.allocPrint(allocator, "{s}_0000.ppm", .{img_prefix});
+    defer allocator.free(ppm_path);
+    const ppm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ppm_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(ppm_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, ppm_bytes, "P6\n8 8\n255\n"));
 
     var af = try frame.AudioFrame.init(allocator, 8, .f32le, 2, 48000);
     defer af.deinit();
