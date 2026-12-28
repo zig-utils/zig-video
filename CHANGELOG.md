@@ -8,7 +8,9 @@
 - Expanded CLI (`remux`, `transcode`, `subconvert`), C99 ABI + Bun FFI (`remux`, `encodeGif`, `decodeGifFrame`), and benchmarks (WebM demux, MPEG-TS PES demux, MP4->TS remux).
 - Added fragmented MP4 (fMP4/CMAF) demuxing (`mvex`/`trex`/`moof`/`traf`/`tfhd`/`tfdt`/`trun` v0/v1) to `Mp4Reader` and `remuxMemory`.
 - Implemented RFC 9639 pure-Zig FLAC audio frame decoding (`CONSTANT`, `VERBATIM`, `FIXED`, `LPC`, Rice/Rice2 partitions, wasted bits, stereo channel decorrelation, CRC-8/CRC-16) in `FlacReader`.
-- Vectorized MJPEG 8x8 DCT/IDCT (`@Vector(8, f32)` + DC-only fast path), YUV420p->RGB24 decoding (`@Vector(8, i32)`), and RGBA bilinear scaling (`@Vector(4, f32)` + precomputed X-table).
+- Vectorized MJPEG 8x8 DCT/IDCT (`@Vector(8, f32)` + DC-only fast path), YUV420p->RGB24 decoding (`@Vector(8, i32)`), RGB24->YUV420p encoding (`@Vector(8, i32)` + vector deinterleave shuffles), C ABI RGBA <-> YUV420p conversions, and RGBA bilinear scaling (`@Vector(4, f32)` + precomputed X-table).
+- Implemented RFC 9639 lossless pure-Zig FLAC encoder (`FlacWriter` with `CONSTANT`/`VERBATIM`/`FIXED` orders 0..4, Rice/Rice2 coding, mid-side stereo, CRC-8/CRC-16, and `STREAMINFO` MD5), wired WAV <-> FLAC support into `Audio.load`/`save` and `zig-video audio`, and added FLAC encode/decode benchmarks.
+- Implemented pure-Zig HLS v7 and MPEG-DASH CMAF segmenter (`segmentMemory` / `segmentFileToDirWithIo` + `zig-video segment`) emitting CMAF init + `.m4s` fragments, `#EXT-X-MAP` playlists, and `manifest.mpd` with `<SegmentTimeline>`, plus `#EXT-X-MAP` parsing in `HlsPlaylist` and fuzzer coverage.
 
 ## 0.1.0
 
