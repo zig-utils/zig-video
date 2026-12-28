@@ -344,7 +344,8 @@ fn getChromaSubsampleY(format: PixelFormat) usize {
 }
 
 fn clampU8(val: f32) u8 {
-    return @intFromFloat(@round(@max(0, @min(255, val))));
+    if (!std.math.isFinite(val)) return 0;
+    return @intFromFloat(@round(std.math.clamp(val, 0.0, 255.0)));
 }
 
 // ============================================================================
@@ -385,6 +386,8 @@ test "clampU8" {
     try std.testing.expectEqual(@as(u8, 0), clampU8(-10));
     try std.testing.expectEqual(@as(u8, 128), clampU8(128));
     try std.testing.expectEqual(@as(u8, 255), clampU8(300));
+    try std.testing.expectEqual(@as(u8, 0), clampU8(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(u8, 0), clampU8(std.math.inf(f32)));
 }
 
 test "ColorSpaceConverter initialization" {

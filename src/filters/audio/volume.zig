@@ -125,10 +125,15 @@ pub const VolumeFilter = struct {
         }
     }
 
+    fn safeThreshold(thresh: f32) f32 {
+        if (!std.math.isFinite(thresh)) return 1.0;
+        return std.math.clamp(thresh, 0.0, 1.0);
+    }
+
     fn softClipS16(self: *const Self, sample: f32) i16 {
         if (!std.math.isFinite(sample)) return 0;
         const max: f32 = 32767;
-        const clip_thresh = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const clip_thresh = safeThreshold(self.soft_clip_threshold);
         const threshold = max * clip_thresh;
 
         if (@abs(sample) <= threshold or clip_thresh >= 1.0) {
@@ -141,13 +146,14 @@ pub const VolumeFilter = struct {
         const over = abs_sample - threshold;
         const range = max - threshold;
         const compressed = threshold + range * @as(f32, @floatCast(std.math.tanh(@as(f64, over / range))));
+        if (!std.math.isFinite(compressed)) return 0;
         return @intFromFloat(@round(@max(-32768.0, @min(32767.0, sign * compressed))));
     }
 
     fn softClipS32(self: *const Self, sample: f64) i32 {
         if (!std.math.isFinite(sample)) return 0;
         const max: f64 = 2147483647;
-        const clip_thresh: f64 = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const clip_thresh: f64 = safeThreshold(self.soft_clip_threshold);
         const threshold = max * clip_thresh;
 
         if (@abs(sample) <= threshold or clip_thresh >= 1.0) {
@@ -159,12 +165,13 @@ pub const VolumeFilter = struct {
         const over = abs_sample - threshold;
         const range = max - threshold;
         const compressed = threshold + range * std.math.tanh(over / range);
+        if (!std.math.isFinite(compressed)) return 0;
         return @intFromFloat(@round(@max(-2147483648.0, @min(2147483647.0, sign * compressed))));
     }
 
     fn softClipF32(self: *const Self, sample: f32) f32 {
         if (!std.math.isFinite(sample)) return 0.0;
-        const threshold = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const threshold = safeThreshold(self.soft_clip_threshold);
 
         if (@abs(sample) <= threshold or threshold >= 1.0) {
             return @max(-1.0, @min(1.0, sample));
@@ -179,7 +186,7 @@ pub const VolumeFilter = struct {
 
     fn softClipF64(self: *const Self, sample: f64) f64 {
         if (!std.math.isFinite(sample)) return 0.0;
-        const threshold: f64 = std.math.clamp(self.soft_clip_threshold, 0.0, 1.0);
+        const threshold: f64 = safeThreshold(self.soft_clip_threshold);
 
         if (@abs(sample) <= threshold or threshold >= 1.0) {
             return @max(-1.0, @min(1.0, sample));
@@ -197,7 +204,7 @@ pub const VolumeFilter = struct {
         // log10(0) is -inf and log10(negative) is NaN. Clamp to a
         // reasonable floor so callers get a finite -120dB for "silence"
         // instead of an infinity that poisons downstream math.
-        if (self.gain <= 0) return -120.0;
+        if (!std.math.isFinite(self.gain) or self.gain <= 0) return -120.0;
         return 20.0 * std.math.log10(self.gain);
     }
 };
@@ -215,7 +222,7 @@ pub const NormalizeFilter = struct {
 
     pub fn init(allocator: std.mem.Allocator, target_peak: f32) Self {
         return .{
-            .target_peak = @max(0.01, @min(1.0, target_peak)),
+            .target_peak = if (std.math.isFinite(target_peak)) std.math.clamp(target_peak, 0.01, 1.0) else 1.0,
             .allocator = allocator,
         };
     }
@@ -317,4 +324,21 @@ test "NormalizeFilter clamping" {
 
     const filter_low = NormalizeFilter.init(allocator, -1.0);
     try std.testing.expectApproxEqAbs(@as(f32, 0.01), filter_low.target_peak, 0.001);
+
+    const filter_nan = NormalizeFilter.init(allocator, std.math.nan(f32));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), filter_nan.target_peak, 0.001);
+}
+
+test "VolumeFilter guards NaN threshold and NaN gain safely" {
+    const allocator = std.testing.allocator;
+
+    var vf = VolumeFilter.init(allocator, std.math.nan(f32));
+    vf.soft_clip_threshold = std.math.nan(f32);
+    try std.testing.expectEqual(@as(f32, -120.0), vf.getDb());
+
+    var frame_in = try AudioFrame.init(allocator, 4, .s16le, 1, 48000);
+    defer frame_in.deinit();
+    @memset(frame_in.data, 0x10);
+    var frame_out = try vf.apply(&frame_in);
+    defer frame_out.deinit();
 }

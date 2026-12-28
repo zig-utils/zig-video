@@ -23,8 +23,10 @@ pub const Kernel = struct {
 
     pub fn init(data: []const f32, width: usize, height: usize) Kernel {
         var sum: f32 = 0;
-        for (data) |v| sum += v;
-        const divisor = if (sum != 0) sum else 1;
+        for (data) |v| {
+            if (std.math.isFinite(v)) sum += v;
+        }
+        const divisor = if (std.math.isFinite(sum) and sum != 0) sum else 1;
 
         return .{
             .data = data,
@@ -40,15 +42,17 @@ pub const Kernel = struct {
             .data = data,
             .width = width,
             .height = height,
-            // Prevent a caller-supplied zero divisor from causing NaN/Inf
+            // Prevent a caller-supplied zero or non-finite divisor from causing NaN/Inf
             // in the convolution result.
-            .divisor = if (divisor == 0) 1 else divisor,
-            .bias = bias,
+            .divisor = if (!std.math.isFinite(divisor) or divisor == 0) 1 else divisor,
+            .bias = if (std.math.isFinite(bias)) bias else 0,
         };
     }
 
     pub fn get(self: *const Kernel, x: usize, y: usize) f32 {
-        return self.data[y * self.width + x];
+        const idx = y * self.width + x;
+        if (idx >= self.data.len) return 0;
+        return self.data[idx];
     }
 };
 
@@ -217,10 +221,11 @@ pub const ConvolutionFilter = struct {
                                 }
                             }
 
-                            const result = sum / self.kernel.divisor + self.kernel.bias;
+                            const div = if (std.math.isFinite(self.kernel.divisor) and self.kernel.divisor != 0) self.kernel.divisor else 1;
+                            const result = sum / div + self.kernel.bias;
                             const dst_offset = y * dst_stride + x * bytes_per_pixel + ch;
                             if (dst_offset < dst.len) {
-                                dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                dst[dst_offset] = clampU8(result);
                             }
                         }
                     }
@@ -310,7 +315,7 @@ pub const SharpenFilter = struct {
 
     pub fn init(allocator: std.mem.Allocator, strength: f32) Self {
         return .{
-            .strength = @max(0, @min(2, strength)),
+            .strength = if (std.math.isFinite(strength)) std.math.clamp(strength, 0.0, 2.0) else 1.0,
             .allocator = allocator,
         };
     }
@@ -382,7 +387,7 @@ pub const EdgeDetectionFilter = struct {
                         const vx = @as(f32, @floatFromInt(src_x[i])) - 128;
                         const vy = @as(f32, @floatFromInt(src_y[i])) - 128;
                         const magnitude = @sqrt(vx * vx + vy * vy);
-                        dst[i] = @intFromFloat(@round(@min(255, magnitude)));
+                        dst[i] = clampU8(magnitude);
                     }
                 }
             }
@@ -397,6 +402,11 @@ pub const EdgeDetectionFilter = struct {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+fn clampU8(val: f32) u8 {
+    if (!std.math.isFinite(val)) return 0;
+    return @intFromFloat(@round(std.math.clamp(val, 0.0, 255.0)));
+}
 
 fn getBytesPerPixel(format: PixelFormat) usize {
     return switch (format) {
@@ -465,4 +475,20 @@ test "Predefined kernels" {
     try std.testing.expectEqual(@as(usize, 3), Kernels.sharpen.width);
     try std.testing.expectEqual(@as(usize, 5), Kernels.gaussian_blur_5x5.width);
     try std.testing.expectApproxEqAbs(@as(f32, 256), Kernels.gaussian_blur_5x5.divisor, 0.001);
+}
+
+test "ConvolutionFilter guards NaN divisor, NaN bias, and short kernel data" {
+    const allocator = std.testing.allocator;
+    const k = Kernel.initWithDivisor(&[_]f32{ 1, 2 }, 3, 3, std.math.nan(f32), std.math.inf(f32));
+    try std.testing.expectEqual(@as(f32, 1.0), k.divisor);
+    try std.testing.expectEqual(@as(f32, 0.0), k.bias);
+    try std.testing.expectEqual(@as(f32, 0.0), k.get(2, 2));
+
+    var frame_in = try VideoFrame.init(allocator, 2, 2, .rgba32);
+    defer frame_in.deinit();
+    @memset(frame_in.data, 128);
+    const filter = ConvolutionFilter.init(allocator, k);
+    var frame_out = try filter.apply(&frame_in);
+    defer frame_out.deinit();
+    try std.testing.expectEqual(@as(u8, 128), frame_out.data[3]);
 }

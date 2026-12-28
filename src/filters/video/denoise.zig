@@ -41,10 +41,20 @@ pub const DenoiseFilter = struct {
 
     const Self = @This();
 
+    fn sanitizeStrength(strength: f32) f32 {
+        if (!std.math.isFinite(strength)) return 0.0;
+        return std.math.clamp(strength, 0.0, 1.0);
+    }
+
+    fn clampU8(v: f32) u8 {
+        if (!std.math.isFinite(v)) return 0;
+        return @intFromFloat(@round(std.math.clamp(v, 0.0, 255.0)));
+    }
+
     pub fn init(allocator: std.mem.Allocator, method: DenoiseMethod, strength: f32) Self {
         return .{
             .method = method,
-            .strength = @max(0.0, @min(1.0, strength)),
+            .strength = sanitizeStrength(strength),
             .radius = 1,
             .allocator = allocator,
             .prev_frame = null,
@@ -54,7 +64,7 @@ pub const DenoiseFilter = struct {
     pub fn initWithRadius(allocator: std.mem.Allocator, method: DenoiseMethod, strength: f32, radius: u8) Self {
         return .{
             .method = method,
-            .strength = @max(0.0, @min(1.0, strength)),
+            .strength = sanitizeStrength(strength),
             .radius = @max(1, @min(5, radius)),
             .allocator = allocator,
             .prev_frame = null,
@@ -143,7 +153,7 @@ pub const DenoiseFilter = struct {
                                 const avg: u8 = @intCast(sum / count);
                                 const orig = src[orig_offset];
                                 // Blend based on strength (clamped to [0, 1])
-                                const clamped = std.math.clamp(self.strength, 0.0, 1.0);
+                                const clamped = sanitizeStrength(self.strength);
                                 const strength_int: u32 = @intFromFloat(clamped * 256);
                                 const result = ((@as(u32, avg) * strength_int) +
                                     (@as(u32, orig) * (256 - strength_int))) / 256;
@@ -234,7 +244,7 @@ pub const DenoiseFilter = struct {
                                     const orig = src[orig_offset];
                                     // Clamp strength to [0,1] before scaling;
                                     // otherwise (256 - strength_int) would wrap.
-                                    const clamped = std.math.clamp(self.strength, 0.0, 1.0);
+                                    const clamped = sanitizeStrength(self.strength);
                                     const strength_int: u32 = @intFromFloat(clamped * 256);
                                     const result = ((@as(u32, median) * strength_int) +
                                         (@as(u32, orig) * (256 - strength_int))) / 256;
@@ -336,7 +346,7 @@ pub const DenoiseFilter = struct {
                             const dst_offset = y_u * dst_stride + x_u * bytes_per_pixel + ch;
                             if (dst_offset < dst.len and weight_sum > 0) {
                                 const filtered = weighted_sum / weight_sum;
-                                dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, filtered))));
+                                dst[dst_offset] = clampU8(filtered);
                             }
                         }
                     }
@@ -448,7 +458,7 @@ pub const DenoiseFilter = struct {
                             const dst_offset = y_u * dst_stride + x_u * bytes_per_pixel + ch;
                             if (dst_offset < dst.len and weight_sum > 0) {
                                 const filtered = weighted_sum / weight_sum;
-                                dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, filtered))));
+                                dst[dst_offset] = clampU8(filtered);
                             }
                         }
                     }
@@ -477,7 +487,14 @@ pub const DenoiseFilter = struct {
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
 
-        if (self.prev_frame) |prev| {
+        const clamped_strength = sanitizeStrength(self.strength);
+        const compatible_prev = if (self.prev_frame) |p|
+            p.width == input.width and p.height == input.height and p.format == input.format
+        else
+            false;
+
+        if (compatible_prev) {
+            const prev = self.prev_frame.?;
             if (input.getPlane(0)) |src| {
                 if (prev.getPlane(0)) |prev_src| {
                     if (output.getPlane(0)) |dst| {
@@ -505,11 +522,11 @@ pub const DenoiseFilter = struct {
                                         const blend: f32 = if (diff > motion_threshold)
                                             1.0 // Full current frame
                                         else
-                                            0.5 + 0.5 * self.strength; // Blend
+                                            0.5 + 0.5 * clamped_strength; // Blend
 
                                         const result = @as(f32, @floatFromInt(curr)) * blend +
                                             @as(f32, @floatFromInt(prev_val)) * (1.0 - blend);
-                                        dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                        dst[dst_offset] = clampU8(result);
                                     }
                                 }
                             }
@@ -627,4 +644,30 @@ test "DenoiseFilter with radius" {
 
 test "DenoiseMethod enum" {
     try std.testing.expectEqual(@as(usize, 5), @typeInfo(DenoiseMethod).@"enum".field_names.len);
+}
+
+test "DenoiseFilter guards NaN strength and temporal resolution changes" {
+    const allocator = std.testing.allocator;
+
+    var avg = DenoiseFilter.init(allocator, .average, std.math.nan(f32));
+    defer avg.deinit();
+    try std.testing.expectEqual(@as(f32, 0.0), avg.strength);
+
+    var f1 = try VideoFrame.init(allocator, 4, 4, .rgba32);
+    defer f1.deinit();
+    @memset(f1.data, 100);
+    var out1 = try avg.apply(&f1);
+    defer out1.deinit();
+
+    var temporal = DenoiseFilter.init(allocator, .temporal, std.math.nan(f32));
+    defer temporal.deinit();
+    var t1 = try temporal.apply(&f1);
+    defer t1.deinit();
+
+    var f2 = try VideoFrame.init(allocator, 6, 6, .rgba32);
+    defer f2.deinit();
+    @memset(f2.data, 120);
+    var t2 = try temporal.apply(&f2);
+    defer t2.deinit();
+    try std.testing.expectEqual(@as(u32, 6), t2.width);
 }
