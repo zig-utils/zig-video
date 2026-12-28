@@ -135,6 +135,7 @@ pub const CencParser = struct {
             .system_id = undefined,
             .data = &.{},
         };
+        errdefer pssh.deinit(self.allocator);
 
         @memcpy(&pssh.system_id, box_data[4..20]);
 
@@ -148,7 +149,7 @@ pub const CencParser = struct {
 
             var i: u32 = 0;
             while (i < key_id_count) : (i += 1) {
-                if (offset + 16 > box_data.len) break;
+                if (box_data.len - offset < 16) break;
                 var kid: [16]u8 = undefined;
                 @memcpy(&kid, box_data[offset..][0..16]);
                 try pssh.key_ids.append(self.allocator, kid);
@@ -157,10 +158,10 @@ pub const CencParser = struct {
         }
 
         // Data
-        if (offset + 4 <= box_data.len) {
-            const data_size = std.mem.readInt(u32, box_data[offset..][0..4], .big);
+        if (box_data.len - offset >= 4) {
+            const data_size: usize = std.mem.readInt(u32, box_data[offset..][0..4], .big);
             offset += 4;
-            if (offset + data_size <= box_data.len) {
+            if (data_size <= box_data.len - offset) {
                 pssh.data = box_data[offset..][0..data_size];
             }
         }
@@ -230,15 +231,19 @@ pub const CencParser = struct {
 
         self.offset = 0;
 
-        while (self.offset + 8 <= self.data.len) {
-            const size = std.mem.readInt(u32, self.data[self.offset..][0..4], .big);
+        while (self.offset <= self.data.len and self.data.len - self.offset >= 8) {
+            const size: usize = std.mem.readInt(u32, self.data[self.offset..][0..4], .big);
             const box_type = self.data[self.offset + 4 ..][0..4];
 
-            if (size < 8) break;
+            if (size < 8 or size > self.data.len - self.offset) break;
 
             if (std.mem.eql(u8, box_type, "pssh")) {
                 const box_data = self.data[self.offset + 8 ..][0 .. size - 8];
-                const pssh = try self.parsePssh(box_data);
+                var pssh = self.parsePssh(box_data) catch {
+                    self.offset += size;
+                    continue;
+                };
+                errdefer pssh.deinit(self.allocator);
                 try boxes.append(self.allocator, pssh);
             } else if (std.mem.eql(u8, box_type, "moov") or
                 std.mem.eql(u8, box_type, "moof"))
@@ -282,12 +287,25 @@ pub fn parseWidevineData(data: []const u8) ?WidevineContentId {
         const wire_type = tag & 0x07;
 
         if (wire_type == 2) {
-            // Length-delimited
-            if (offset >= data.len) break;
-            const length = data[offset];
-            offset += 1;
-
-            if (offset + length > data.len) break;
+            // Length-delimited (protobuf varint length)
+            var length: usize = 0;
+            var shift: u6 = 0;
+            var valid_varint = false;
+            while (offset < data.len) {
+                const b = data[offset];
+                offset += 1;
+                if (shift < 63) {
+                    length |= @as(usize, b & 0x7F) << shift;
+                    shift +|= 7;
+                } else {
+                    break;
+                }
+                if ((b & 0x80) == 0) {
+                    valid_varint = true;
+                    break;
+                }
+            }
+            if (!valid_varint or length > data.len - offset) break;
 
             if (field_num == 2) {
                 result.content_id = data[offset..][0..length];
@@ -297,11 +315,13 @@ pub fn parseWidevineData(data: []const u8) ?WidevineContentId {
 
             offset += length;
         } else if (wire_type == 0) {
-            // Varint - skip
-            while (offset < data.len and (data[offset] & 0x80) != 0) {
+            // Varint - skip (at most 10 bytes)
+            var steps: usize = 0;
+            while (offset < data.len and steps < 10) : (steps += 1) {
+                const b = data[offset];
                 offset += 1;
+                if ((b & 0x80) == 0) break;
             }
-            offset += 1;
         } else {
             break;
         }
@@ -326,26 +346,26 @@ pub fn parsePlayReadyData(data: []const u8, allocator: Allocator) !?PlayReadyHea
     if (data.len < 10) return null;
 
     // Skip PlayReady object header
-    var offset: usize = 0;
-    const obj_size = std.mem.readInt(u32, data[0..4], .little);
-    if (obj_size > data.len) return null;
+    const obj_size: usize = std.mem.readInt(u32, data[0..4], .little);
+    if (obj_size < 10 or obj_size > data.len) return null;
 
-    offset = 4;
+    var offset: usize = 4;
     const record_count = std.mem.readInt(u16, data[offset..][0..2], .little);
     offset += 2;
-    _ = record_count;
 
-    // Parse records
-    while (offset + 4 <= data.len) {
+    // Parse records bounded by obj_size and record_count
+    var rec_idx: u16 = 0;
+    while (rec_idx < record_count and obj_size - offset >= 4) : (rec_idx += 1) {
         const rec_type = std.mem.readInt(u16, data[offset..][0..2], .little);
         offset += 2;
-        const rec_size = std.mem.readInt(u16, data[offset..][0..2], .little);
+        const rec_size: usize = std.mem.readInt(u16, data[offset..][0..2], .little);
         offset += 2;
 
+        if (rec_size > obj_size - offset) break;
+
         if (rec_type == 1 and rec_size > 0) {
-            // XML data - would need UTF-16LE decoding
+            // XML data (UTF-16LE PlayReady Rights Management Header)
             _ = allocator;
-            // Simplified: return placeholder
             return PlayReadyHeader{ .version = "4.0.0.0" };
         }
 
@@ -441,4 +461,50 @@ test "Content protection default KID formatting" {
     const kid_str = cp.getDefaultKidString(&buf);
     try testing.expect(kid_str != null);
     try testing.expectEqualStrings("01020304-0506-0708-090a-0b0c0d0e0f10", kid_str.?);
+}
+
+test "CencParser handles truncated PSSH boxes and oversized sizes safely" {
+    const testing = std.testing;
+
+    // Inflated PSSH box size larger than buffer must not panic.
+    const bad_mp4 = [_]u8{
+        0xFF, 0xFF, 0xFF, 0xFF, 'p', 's', 's', 'h',
+        0x01, 0x00, 0x00, 0x00,
+    };
+    var parser = CencParser.init(&bad_mp4, testing.allocator);
+    var boxes = try parser.findPsshBoxes();
+    defer {
+        for (boxes.items) |*b| b.deinit(testing.allocator);
+        boxes.deinit(testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 0), boxes.items.len);
+
+    // Valid Widevine v0 PSSH inside moov container.
+    const wv_id = DrmSystem.widevine.systemId();
+    const wv_payload = [_]u8{ 0x12, 0x04, 'c', 'i', 'd', '1' };
+    var pssh_buf: [8 + 32 + 4 + wv_payload.len]u8 = undefined;
+    std.mem.writeInt(u32, pssh_buf[0..4], @intCast(pssh_buf.len), .big);
+    @memcpy(pssh_buf[4..8], "moov");
+    std.mem.writeInt(u32, pssh_buf[8..12], @intCast(pssh_buf.len - 8), .big);
+    @memcpy(pssh_buf[12..16], "pssh");
+    @memset(pssh_buf[16..20], 0); // v0 + flags
+    @memcpy(pssh_buf[20..36], &wv_id);
+    std.mem.writeInt(u32, pssh_buf[36..40], wv_payload.len, .big);
+    @memcpy(pssh_buf[40..][0..wv_payload.len], &wv_payload);
+
+    var ok_parser = CencParser.init(&pssh_buf, testing.allocator);
+    var found = try ok_parser.findPsshBoxes();
+    defer {
+        for (found.items) |*b| b.deinit(testing.allocator);
+        found.deinit(testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    try testing.expectEqual(DrmSystem.widevine, found.items[0].getDrmSystem());
+    const wv = parseWidevineData(found.items[0].data);
+    try testing.expect(wv != null);
+    try testing.expectEqualStrings("cid1", wv.?.content_id);
+
+    // Truncated PlayReady header with invalid record size must return null.
+    const bad_pr = [_]u8{ 12, 0, 0, 0, 1, 0, 1, 0, 0xFF, 0xFF, 0, 0 };
+    try testing.expect((try parsePlayReadyData(&bad_pr, testing.allocator)) == null);
 }

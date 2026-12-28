@@ -158,13 +158,25 @@ pub const Timecode = struct {
         // Use @round so a fractional frame at the boundary (e.g. 29.9999
         // instead of 30 due to FP representation) doesn't silently drop a
         // frame via truncation toward zero.
-        const frame_number: u64 = @intFromFloat(@round(secs * rate.framesPerSecond()));
+        const raw = if (std.math.isFinite(secs)) @round(secs * rate.framesPerSecond()) else 0.0;
+        const frame_number: u64 = if (!std.math.isFinite(raw) or raw <= 0.0)
+            0
+        else if (raw >= 1.8e19)
+            std.math.maxInt(u64)
+        else
+            @intFromFloat(raw);
         return fromFrameNumber(frame_number, rate);
     }
 
     /// Create timecode from milliseconds
     pub fn fromMilliseconds(ms: u64, rate: FrameRate) Timecode {
-        const frame_number = @as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(ms)) * rate.framesPerSecond() / 1000.0)));
+        const raw = @round(@as(f64, @floatFromInt(ms)) * rate.framesPerSecond() / 1000.0);
+        const frame_number: u64 = if (!std.math.isFinite(raw) or raw <= 0.0)
+            0
+        else if (raw >= 1.8e19)
+            std.math.maxInt(u64)
+        else
+            @intFromFloat(raw);
         return fromFrameNumber(frame_number, rate);
     }
 
@@ -199,7 +211,7 @@ pub const Timecode = struct {
             @as(u64, self.minutes) * 60 +
             self.seconds;
 
-        return total_seconds * fps + self.frames - dropped;
+        return (total_seconds * fps + self.frames) -| dropped;
     }
 
     /// Convert to seconds
@@ -211,7 +223,10 @@ pub const Timecode = struct {
     /// Convert to milliseconds
     pub fn toMilliseconds(self: *const Timecode, rate: FrameRate) u64 {
         // Round rather than truncate so 0.9999... doesn't drop one ms.
-        return @intFromFloat(@round(self.toSeconds(rate) * 1000.0));
+        const raw = @round(self.toSeconds(rate) * 1000.0);
+        if (!std.math.isFinite(raw) or raw <= 0.0) return 0;
+        if (raw >= 1.8e19) return std.math.maxInt(u64);
+        return @intFromFloat(raw);
     }
 
     /// Format as string (HH:MM:SS:FF or HH:MM:SS;FF for drop-frame)
@@ -230,6 +245,7 @@ pub const Timecode = struct {
     /// Parse timecode from string
     pub fn parse(str: []const u8) ?Timecode {
         if (str.len < 11) return null;
+        if (str[2] != ':' or str[5] != ':' or (str[8] != ':' and str[8] != ';')) return null;
 
         // Check for drop-frame indicator
         const is_df = str[8] == ';';
@@ -252,18 +268,20 @@ pub const Timecode = struct {
     pub fn addFrames(self: *const Timecode, frames_to_add: i64, rate: FrameRate) Timecode {
         const current = self.toFrameNumber(rate);
         const new_frame: u64 = if (frames_to_add >= 0)
-            current + @as(u64, @intCast(frames_to_add))
-        else if (@as(u64, @intCast(-frames_to_add)) > current)
-            0
+            current +| @as(u64, @intCast(frames_to_add))
         else
-            current - @as(u64, @intCast(-frames_to_add));
+            current -| @abs(frames_to_add);
 
         return Timecode.fromFrameNumber(new_frame, rate);
     }
 
     /// Add seconds to timecode
     pub fn addSeconds(self: *const Timecode, secs: f64, rate: FrameRate) Timecode {
-        const frames_to_add: i64 = @intFromFloat(secs * rate.framesPerSecond());
+        if (!std.math.isFinite(secs)) return self.*;
+        const raw = secs * rate.framesPerSecond();
+        if (!std.math.isFinite(raw)) return self.*;
+        const max_f: f64 = 9.0e18;
+        const frames_to_add: i64 = @intFromFloat(std.math.clamp(raw, -max_f, max_f));
         return self.addFrames(frames_to_add, rate);
     }
 
@@ -462,4 +480,20 @@ test "LTC encode/decode" {
     try testing.expectEqual(@as(u8, 56), decoded.?.timecode.seconds);
     try testing.expectEqual(@as(u8, 20), decoded.?.timecode.frames);
     try testing.expect(decoded.?.timecode.drop_frame);
+}
+
+test "Timecode handles invalid floats, minInt(i64) delta, and bad separators safely" {
+    const testing = std.testing;
+
+    try testing.expect(Timecode.parse("01X30Y45Z15") == null);
+    const zero_neg = Timecode.fromSeconds(-10.0, .fps_30);
+    try testing.expectEqual(@as(u8, 0), zero_neg.seconds);
+    const zero_nan = Timecode.fromSeconds(std.math.nan(f64), .fps_30);
+    try testing.expectEqual(@as(u8, 0), zero_nan.seconds);
+
+    const tc = Timecode.init(0, 1, 0, 0, false);
+    const clamped = tc.addFrames(std.math.minInt(i64), .fps_30);
+    try testing.expectEqual(@as(u8, 0), clamped.minutes);
+    const nan_added = tc.addSeconds(std.math.nan(f64), .fps_30);
+    try testing.expectEqual(@as(u8, 1), nan_added.minutes);
 }

@@ -316,8 +316,10 @@ pub const AvcFrameParser = struct {
         // Skip first_mb_in_slice
         _ = reader.readUe() orelse return null;
 
-        // Read slice_type
-        return @intCast(reader.readUe() orelse return null);
+        // Read slice_type (ITU-T H.264 Table 7-6 defines values 0..9)
+        const val = reader.readUe() orelse return null;
+        if (val > 9) return null;
+        return @intCast(val);
     }
 };
 
@@ -410,11 +412,12 @@ pub const HevcFrameParser = struct {
     }
 
     fn readUeAt(data: []const u8, bit_pos: *usize) ?u32 {
-        var leading_zeros: u5 = 0;
-        while (leading_zeros < 31) {
+        var leading_zeros: u6 = 0;
+        while (true) {
             const b = readBitAt(data, bit_pos) orelse return null;
             if (b == 1) break;
             leading_zeros += 1;
+            if (leading_zeros >= 32) return null;
         }
         if (leading_zeros == 0) return 0;
         var suffix: u32 = 0;
@@ -422,7 +425,10 @@ pub const HevcFrameParser = struct {
             const b = readBitAt(data, bit_pos) orelse return null;
             suffix = (suffix << 1) | b;
         }
-        return ((@as(u32, 1) << leading_zeros) - 1) + suffix;
+        const base: u64 = (@as(u64, 1) << @intCast(leading_zeros)) - 1;
+        const val = base + suffix;
+        if (val > std.math.maxInt(u32)) return null;
+        return @intCast(val);
     }
 
     pub fn isRandomAccessPoint(nal_type: u8) bool {
@@ -546,15 +552,24 @@ pub const Av1FrameParser = struct {
 
         if (obu_type == OBU_FRAME or obu_type == OBU_FRAME_HEADER) {
             // Parse frame header
+            const has_extension = (data[0] >> 2) & 0x01;
             const has_size = (data[0] >> 1) & 0x01;
-            var offset: usize = 1;
+            var offset: usize = 1 + has_extension;
+            if (offset >= data.len) return .unknown;
 
             if (has_size != 0) {
-                // Skip LEB128 size
-                while (offset < data.len and (data[offset] & 0x80) != 0) {
+                // Skip LEB128 size (at most 8 bytes per AV1 spec)
+                var leb_bytes: usize = 0;
+                var done = false;
+                while (offset < data.len and leb_bytes < 8) : (leb_bytes += 1) {
+                    const b = data[offset];
                     offset += 1;
+                    if ((b & 0x80) == 0) {
+                        done = true;
+                        break;
+                    }
                 }
-                offset += 1;
+                if (!done) return .unknown;
             }
 
             if (offset >= data.len) return .unknown;
@@ -599,24 +614,27 @@ const BitReader = struct {
     }
 
     fn readUe(self: *BitReader) ?u32 {
-        // Count leading zeros
-        var leading_zeros: u5 = 0;
+        // Count leading zeros (use u6 so 32 zeros cannot overflow u5)
+        var leading_zeros: u6 = 0;
         while (true) {
             const bit = self.readBit() orelse return null;
             if (bit == 1) break;
             leading_zeros += 1;
-            if (leading_zeros > 31) return null;
+            if (leading_zeros >= 32) return null;
         }
 
         if (leading_zeros == 0) return 0;
 
-        var value: u32 = 1;
+        var suffix: u32 = 0;
         for (0..leading_zeros) |_| {
             const bit = self.readBit() orelse return null;
-            value = (value << 1) | bit;
+            suffix = (suffix << 1) | bit;
         }
 
-        return value - 1;
+        const base: u64 = (@as(u64, 1) << @intCast(leading_zeros)) - 1;
+        const val = base + suffix;
+        if (val > std.math.maxInt(u32)) return null;
+        return @intCast(val);
     }
 };
 
@@ -643,9 +661,20 @@ pub const SeekTarget = union(enum) {
                 }
                 break :blk 0;
             },
-            .time_seconds => |t| @intFromFloat(t * 90000), // 90kHz PTS
-            .percentage => |p| @intFromFloat(p * @as(f64, @floatFromInt(frame_index.duration_pts))),
+            .time_seconds => |t| floatToI64Clamped(t * 90000.0), // 90kHz PTS
+            .percentage => |p| blk: {
+                if (!std.math.isFinite(p)) break :blk 0;
+                const clamped = std.math.clamp(p, 0.0, 1.0);
+                break :blk floatToI64Clamped(clamped * @as(f64, @floatFromInt(frame_index.duration_pts)));
+            },
         };
+    }
+
+    fn floatToI64Clamped(val: f64) i64 {
+        if (!std.math.isFinite(val)) return 0;
+        const max_f: f64 = 9.0e18;
+        const clamped = std.math.clamp(val, -max_f, max_f);
+        return @intFromFloat(clamped);
     }
 };
 
@@ -684,10 +713,10 @@ pub const FrameSeeker = struct {
 
         // Find target frame
         var target_frame = keyframe.*;
-        var closest_diff: u64 = std.math.maxInt(u64);
+        var closest_diff: u128 = std.math.maxInt(u128);
 
         for (self.index.frames.items) |frame| {
-            const diff = @abs(frame.pts - target_pts);
+            const diff: u128 = @abs(@as(i128, frame.pts) - @as(i128, target_pts));
             if (diff < closest_diff) {
                 closest_diff = diff;
                 target_frame = frame;
@@ -891,4 +920,30 @@ test "Keyframe statistics" {
     try testing.expectEqual(@as(u64, 15), stats.min_interval);
     try testing.expectEqual(@as(u64, 15), stats.max_interval);
     try testing.expectApproxEqAbs(@as(f64, 15.0), stats.avg_interval, 0.01);
+}
+
+test "Seeking frame parsers handle adversarial zero runs, huge ue(v), and NaN targets" {
+    const testing = std.testing;
+
+    // 32+ leading zero bits must not overflow BitReader.readUe or HevcFrameParser.readUeAt.
+    const all_zeros = [_]u8{ 0x01, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqual(FrameType.unknown, AvcFrameParser.getFrameType(&all_zeros));
+
+    const hevc_zeros = [_]u8{ 0x02, 0x01, 0x80, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqual(FrameType.p_frame, HevcFrameParser.getFrameType(&hevc_zeros));
+
+    // Huge slice_type ue(v) (> 255) must not panic @intCast(u8).
+    // first_mb_in_slice=0 (1), then 10 leading zeros + 1 + 10 bits -> ue(v) >= 1023
+    const huge_slice_type = [_]u8{ 0x01, 0x80, 0x08, 0x00, 0x00 };
+    try testing.expectEqual(FrameType.unknown, AvcFrameParser.getFrameType(&huge_slice_type));
+
+    // AV1 OBU with extension flag + unbounded LEB128 must return .unknown safely.
+    const bad_av1 = [_]u8{ 0x36, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 };
+    try testing.expectEqual(FrameType.unknown, Av1FrameParser.getFrameType(&bad_av1));
+
+    var index = FrameIndex.init(testing.allocator);
+    defer index.deinit();
+    index.duration_pts = 90000;
+    try testing.expectEqual(@as(i64, 0), (SeekTarget{ .time_seconds = std.math.nan(f64) }).toPts(&index));
+    try testing.expectEqual(@as(i64, 0), (SeekTarget{ .percentage = std.math.inf(f64) }).toPts(&index));
 }
