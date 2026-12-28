@@ -404,3 +404,14 @@ test "Content light level parsing" {
     try testing.expectEqual(@as(u16, 1000), cll.?.max_cll);
     try testing.expectEqual(@as(u16, 400), cll.?.max_fall);
 }
+
+test "HDR SEI and config parsers reject truncated inputs" {
+    const testing = std.testing;
+
+    try testing.expect(parseHdr10Plus(&[_]u8{}) == null);
+    try testing.expect(parseHdr10Plus(&[_]u8{ 0xB5, 0x00, 0x3C, 0x01 }) == null);
+    try testing.expect(parseDolbyVisionConfig(&[_]u8{ 0x01, 0x00, 0x10 }) == null);
+    const zeros: [23]u8 = @splat(0);
+    try testing.expect(parseMasteringDisplaySei(&zeros) == null);
+    try testing.expect(parseContentLightLevelSei(&[_]u8{ 0x03, 0xE8, 0x01 }) == null);
+}

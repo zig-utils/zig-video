@@ -29,10 +29,10 @@ pub const Chapter = struct {
     /// Get duration in milliseconds
     pub fn getDuration(self: *const Chapter, total_duration_ms: ?u64) ?u64 {
         if (self.end_ms) |end| {
-            return end - self.start_ms;
+            return if (end >= self.start_ms) end - self.start_ms else 0;
         }
         if (total_duration_ms) |total| {
-            return total - self.start_ms;
+            return if (total >= self.start_ms) total - self.start_ms else 0;
         }
         return null;
     }
@@ -110,15 +110,19 @@ pub const Mp4ChapterParser = struct {
         // Look for moov/udta/chpl
         const moov_offset = findAtom(self.data, 0, "moov") orelse return null;
         const moov_size = std.mem.readInt(u32, self.data[moov_offset..][0..4], .big);
+        const moov_end = @min(self.data.len, std.math.add(usize, moov_offset, moov_size) catch self.data.len);
+        if (moov_end < moov_offset or moov_end - moov_offset < 8) return null;
 
-        const udta_offset = findAtom(self.data, moov_offset + 8, "udta") orelse return null;
+        const udta_offset = findAtomIn(self.data, moov_offset + 8, moov_end, "udta") orelse return null;
         const udta_size = std.mem.readInt(u32, self.data[udta_offset..][0..4], .big);
-        _ = udta_size;
+        const udta_end = @min(moov_end, std.math.add(usize, udta_offset, udta_size) catch moov_end);
+        if (udta_end < udta_offset or udta_end - udta_offset < 8) return null;
 
-        const chpl_offset = findAtomIn(self.data, udta_offset + 8, moov_offset + moov_size, "chpl") orelse return null;
+        const chpl_offset = findAtomIn(self.data, udta_offset + 8, udta_end, "chpl") orelse return null;
         const chpl_size = std.mem.readInt(u32, self.data[chpl_offset..][0..4], .big);
+        const chpl_end = @min(udta_end, std.math.add(usize, chpl_offset, chpl_size) catch udta_end);
 
-        if (chpl_size < 17) return null;
+        if (chpl_size < 17 or chpl_end < chpl_offset or chpl_end - chpl_offset < 14) return null;
 
         var edition = ChapterEdition{};
         errdefer edition.deinit(self.allocator);
@@ -127,12 +131,12 @@ pub const Mp4ChapterParser = struct {
         var offset = chpl_offset + 13;
 
         // Read chapter count
-        const chapter_count = std.mem.readInt(u8, self.data[offset..][0..1], .big);
+        const chapter_count = self.data[offset];
         offset += 1;
 
         var i: u8 = 0;
         while (i < chapter_count) : (i += 1) {
-            if (offset + 9 > chpl_offset + chpl_size) break;
+            if (chpl_end - offset < 9) break;
 
             // Timestamp (100ns units)
             const timestamp_100ns = std.mem.readInt(u64, self.data[offset..][0..8], .big);
@@ -140,10 +144,10 @@ pub const Mp4ChapterParser = struct {
             offset += 8;
 
             // Title length
-            const title_len = self.data[offset];
+            const title_len: usize = self.data[offset];
             offset += 1;
 
-            if (offset + title_len > self.data.len) break;
+            if (chpl_end - offset < title_len) break;
 
             const title = self.data[offset..][0..title_len];
             offset += title_len;
@@ -193,9 +197,12 @@ const MkvElementId = enum(u32) {
     chap_string = 0x85,
     chap_language = 0x437C,
     chap_country = 0x437E,
+    _,
 };
 
 pub const MkvChapterParser = struct {
+    const MAX_CHAPTER_DEPTH: usize = 16;
+
     data: []const u8,
     offset: usize,
     allocator: Allocator,
@@ -218,13 +225,14 @@ pub const MkvChapterParser = struct {
 
         // Find Chapters element
         while (self.offset < self.data.len) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(self.data.len) orelse break;
+            const elem_end = element.data_offset + element.size;
 
             if (element.id == @backingInt(MkvElementId.chapters)) {
-                try self.parseChaptersElement(&editions, element.data_offset, element.data_offset + element.size);
+                try self.parseChaptersElement(&editions, element.data_offset, elem_end);
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = elem_end;
         }
 
         return editions;
@@ -239,14 +247,16 @@ pub const MkvChapterParser = struct {
         self.offset = start;
 
         while (self.offset < end) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(end) orelse break;
+            const elem_end = element.data_offset + element.size;
 
             if (element.id == @backingInt(MkvElementId.edition_entry)) {
-                const edition = try self.parseEdition(element.data_offset, element.data_offset + element.size);
+                var edition = try self.parseEdition(element.data_offset, elem_end);
+                errdefer edition.deinit(self.allocator);
                 try editions.append(self.allocator, edition);
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = elem_end;
         }
     }
 
@@ -257,38 +267,42 @@ pub const MkvChapterParser = struct {
         self.offset = start;
 
         while (self.offset < end) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(end) orelse break;
+            const elem_end = element.data_offset + element.size;
 
-            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
+            switch (@as(MkvElementId, @fromBackingInt(element.id))) {
                 .edition_uid => edition.uid = self.readUint(element.data_offset, element.size),
                 .edition_flag_hidden => edition.is_hidden = self.readUint(element.data_offset, element.size) != 0,
                 .edition_flag_default => edition.is_default = self.readUint(element.data_offset, element.size) != 0,
                 .edition_flag_ordered => edition.is_ordered = self.readUint(element.data_offset, element.size) != 0,
                 .chapter_atom => {
-                    const chapter = try self.parseChapterAtom(element.data_offset, element.data_offset + element.size);
+                    var chapter = try self.parseChapterAtom(element.data_offset, elem_end, 0);
+                    errdefer chapter.deinit(self.allocator);
                     try edition.chapters.append(self.allocator, chapter);
                 },
                 else => {},
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = elem_end;
         }
 
         return edition;
     }
 
-    fn parseChapterAtom(self: *MkvChapterParser, start: usize, end: usize) !Chapter {
+    fn parseChapterAtom(self: *MkvChapterParser, start: usize, end: usize, depth: usize) !Chapter {
         var chapter = Chapter{
             .start_ms = 0,
             .title = "",
         };
+        errdefer chapter.deinit(self.allocator);
 
         self.offset = start;
 
         while (self.offset < end) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(end) orelse break;
+            const elem_end = element.data_offset + element.size;
 
-            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
+            switch (@as(MkvElementId, @fromBackingInt(element.id))) {
                 .chapter_uid => chapter.uid = self.readUint(element.data_offset, element.size),
                 .chapter_time_start => {
                     // Nanoseconds to milliseconds
@@ -298,17 +312,20 @@ pub const MkvChapterParser = struct {
                     chapter.end_ms = self.readUint(element.data_offset, element.size) / 1_000_000;
                 },
                 .chapter_display => {
-                    try self.parseChapterDisplay(&chapter, element.data_offset, element.data_offset + element.size);
+                    try self.parseChapterDisplay(&chapter, element.data_offset, elem_end);
                 },
                 .chapter_atom => {
-                    // Nested chapter
-                    const child = try self.parseChapterAtom(element.data_offset, element.data_offset + element.size);
-                    try chapter.children.append(self.allocator, child);
+                    // Nested chapter (bounded recursion depth)
+                    if (depth + 1 < MAX_CHAPTER_DEPTH) {
+                        var child = try self.parseChapterAtom(element.data_offset, elem_end, depth + 1);
+                        errdefer child.deinit(self.allocator);
+                        try chapter.children.append(self.allocator, child);
+                    }
                 },
                 else => {},
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = elem_end;
         }
 
         return chapter;
@@ -318,39 +335,44 @@ pub const MkvChapterParser = struct {
         self.offset = start;
 
         while (self.offset < end) {
-            const element = self.readElement() orelse break;
+            const element = self.readElement(end) orelse break;
+            const elem_end = element.data_offset + element.size;
 
-            switch (@as(MkvElementId, @fromBackingInt(@intCast(element.id)))) {
-                .chap_string => chapter.title = self.data[element.data_offset..][0..element.size],
-                .chap_language => chapter.language = self.data[element.data_offset..][0..element.size],
+            switch (@as(MkvElementId, @fromBackingInt(element.id))) {
+                .chap_string => chapter.title = self.data[element.data_offset..elem_end],
+                .chap_language => chapter.language = self.data[element.data_offset..elem_end],
                 else => {},
             }
 
-            self.offset = element.data_offset + element.size;
+            self.offset = elem_end;
         }
     }
 
     const Element = struct { id: u32, size: usize, data_offset: usize };
 
-    fn readElement(self: *MkvChapterParser) ?Element {
-        if (self.offset >= self.data.len) return null;
+    fn readElement(self: *MkvChapterParser, limit: usize) ?Element {
+        const bound = @min(limit, self.data.len);
+        if (self.offset >= bound) return null;
 
-        const id_result = readVint(self.data[self.offset..]) orelse return null;
+        const id_result = readVintId(self.data[self.offset..bound]) orelse return null;
         self.offset += id_result.length;
 
-        if (self.offset >= self.data.len) return null;
-        const size_result = readVint(self.data[self.offset..]) orelse return null;
+        if (self.offset >= bound) return null;
+        const size_result = readVint(self.data[self.offset..bound]) orelse return null;
         self.offset += size_result.length;
 
+        const remaining = bound - self.offset;
+        if (size_result.value > remaining) return null;
+
         return Element{
-            .id = @intCast(id_result.value),
+            .id = id_result.value,
             .size = @intCast(size_result.value),
             .data_offset = self.offset,
         };
     }
 
     fn readUint(self: *MkvChapterParser, offset: usize, size: usize) u64 {
-        if (offset + size > self.data.len) return 0;
+        if (size == 0 or size > 8 or offset > self.data.len or size > self.data.len - offset) return 0;
         var value: u64 = 0;
         for (0..size) |i| {
             value = (value << 8) | self.data[offset + i];
@@ -431,16 +453,39 @@ fn findAtom(data: []const u8, start: usize, atom_type: *const [4]u8) ?usize {
 }
 
 fn findAtomIn(data: []const u8, start: usize, end: usize, atom_type: *const [4]u8) ?usize {
+    const end_clamped = @min(end, data.len);
     var offset = start;
-    while (offset + 8 <= end) {
+    while (offset <= end_clamped and end_clamped - offset >= 8) {
         const size = std.mem.readInt(u32, data[offset..][0..4], .big);
         if (size < 8) break;
         if (std.mem.eql(u8, data[offset + 4 ..][0..4], atom_type)) {
             return offset;
         }
-        offset += size;
+        offset = std.math.add(usize, offset, size) catch break;
     }
     return null;
+}
+
+fn readVintId(data: []const u8) ?struct { value: u32, length: usize } {
+    if (data.len == 0) return null;
+    const first = data[0];
+    if (first == 0) return null;
+
+    var length: usize = 1;
+    var mask: u8 = 0x80;
+    while (mask > 0 and (first & mask) == 0) {
+        length += 1;
+        mask >>= 1;
+    }
+
+    if (length > 4 or length > data.len) return null;
+
+    var value: u32 = first;
+    for (1..length) |i| {
+        value = (value << 8) | data[i];
+    }
+
+    return .{ .value = value, .length = length };
 }
 
 fn readVint(data: []const u8) ?struct { value: u64, length: usize } {
@@ -483,13 +528,19 @@ fn parseTimeString(time_str: []const u8) ?u64 {
 
     var ms: u64 = 0;
     if (secs_parts.next()) |ms_str| {
-        ms = std.fmt.parseInt(u64, ms_str, 10) catch 0;
+        const clamped_ms = ms_str[0..@min(ms_str.len, 3)];
+        ms = std.fmt.parseInt(u64, clamped_ms, 10) catch 0;
         // Normalize to milliseconds
-        if (ms_str.len == 1) ms *= 100;
-        if (ms_str.len == 2) ms *= 10;
+        if (clamped_ms.len == 1) ms *= 100;
+        if (clamped_ms.len == 2) ms *= 10;
     }
 
-    return hours * 3600000 + mins * 60000 + secs * 1000 + ms;
+    const h_ms = std.math.mul(u64, hours, 3_600_000) catch return null;
+    const m_ms = std.math.mul(u64, mins, 60_000) catch return null;
+    const s_ms = std.math.mul(u64, secs, 1_000) catch return null;
+    const t1 = std.math.add(u64, h_ms, m_ms) catch return null;
+    const t2 = std.math.add(u64, t1, s_ms) catch return null;
+    return std.math.add(u64, t2, ms) catch return null;
 }
 
 // ============================================================================
@@ -533,4 +584,57 @@ test "Parse time string" {
     try testing.expectEqual(@as(u64, 3661500), parseTimeString("01:01:01.500").?);
     try testing.expectEqual(@as(u64, 0), parseTimeString("00:00:00.000").?);
     try testing.expectEqual(@as(u64, 3600000), parseTimeString("01:00:00").?);
+    try testing.expect(parseTimeString("9999999999999999999:00:00.000") == null);
+}
+
+test "MkvChapterParser parses valid edition and ignores unknown EBML IDs" {
+    const testing = std.testing;
+
+    // Chapters (0x1043A770) -> EditionEntry (0x45B9) -> ChapterAtom (0xB6) ->
+    //   ChapterTimeStart (0x91 = 1_000_000_000 ns = 1000 ms),
+    //   ChapterDisplay (0x80) -> ChapString (0x85 = "Intro"),
+    //   Unknown element (0xEC, size 1, byte 0x00)
+    const chap_display = [_]u8{ 0x85, 0x85, 'I', 'n', 't', 'r', 'o' };
+    const chapter_atom = [_]u8{
+        0x91, 0x84,                             0x3B, 0x9A, 0xCA, 0x00, // 1_000_000_000 ns
+        0x80, 0x80 | @as(u8, chap_display.len),
+    } ++ chap_display ++ [_]u8{ 0xEC, 0x81, 0x00 };
+    const edition = [_]u8{
+        0xB6, 0x80 | @as(u8, chapter_atom.len),
+    } ++ chapter_atom;
+    const chapters_box = [_]u8{
+        0x10,                                0x43, 0xA7, 0x70,
+        0x80 | @as(u8, 2 + 1 + edition.len), 0x45, 0xB9, 0x80 | @as(u8, edition.len),
+    } ++ edition;
+
+    var parser = MkvChapterParser.init(&chapters_box, testing.allocator);
+    var editions = try parser.parse();
+    defer {
+        for (editions.items) |*e| e.deinit(testing.allocator);
+        editions.deinit(testing.allocator);
+    }
+
+    try testing.expectEqual(@as(usize, 1), editions.items.len);
+    try testing.expectEqual(@as(usize, 1), editions.items[0].chapters.items.len);
+    try testing.expectEqual(@as(u64, 1000), editions.items[0].chapters.items[0].start_ms);
+    try testing.expectEqualStrings("Intro", editions.items[0].chapters.items[0].title);
+}
+
+test "Chapter duration and MP4 chapter parser handle malformed bounds safely" {
+    const testing = std.testing;
+
+    const inverted = Chapter{ .start_ms = 5000, .end_ms = 1000, .title = "Bad" };
+    try testing.expectEqual(@as(u64, 0), inverted.getDuration(null).?);
+
+    // Truncated moov/udta/chpl with inflated box sizes must not panic or OOB.
+    const bad_mp4 = [_]u8{
+        0xFF, 0xFF, 0xFF, 0xFF, 'm',  'o',  'o', 'v',
+        0xFF, 0xFF, 0xFF, 0xFF, 'u',  'd',  't', 'a',
+        0x00, 0x00, 0x00, 0x40, 'c',  'h',  'p', 'l',
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+    };
+    var parser = Mp4ChapterParser.init(&bad_mp4, testing.allocator);
+    var edition = try parser.parse();
+    defer edition.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), edition.count());
 }

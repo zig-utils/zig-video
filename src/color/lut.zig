@@ -76,17 +76,27 @@ pub const Lut1D = struct {
     }
 
     fn interpolate1D(self: *const Lut1D, table: []f32, value: f32, channel: usize) f32 {
+        if (self.size == 0 or table.len == 0) return 0.0;
+        if (self.size == 1 or table.len == 1) return table[0];
+
         // Normalize to domain
-        const normalized = (value - self.domain_min[channel]) /
-            (self.domain_max[channel] - self.domain_min[channel]);
+        const span = self.domain_max[channel] - self.domain_min[channel];
+        const normalized = if (!std.math.isFinite(value) or !std.math.isFinite(span) or span == 0.0)
+            0.0
+        else
+            (value - self.domain_min[channel]) / span;
 
         // Clamp to valid range
-        const clamped = std.math.clamp(normalized, 0.0, 1.0);
+        const clamped = if (std.math.isFinite(normalized))
+            std.math.clamp(normalized, 0.0, 1.0)
+        else
+            0.0;
 
         // Calculate index
-        const index_f = clamped * @as(f32, @floatFromInt(self.size - 1));
-        const index_low: usize = @intFromFloat(@floor(index_f));
-        const index_high: usize = @min(index_low + 1, self.size - 1);
+        const max_idx: usize = @min(@as(usize, self.size) - 1, table.len - 1);
+        const index_f = clamped * @as(f32, @floatFromInt(max_idx));
+        const index_low: usize = @min(@as(usize, @intFromFloat(@floor(index_f))), max_idx);
+        const index_high: usize = @min(index_low + 1, max_idx);
         const fraction = index_f - @as(f32, @floatFromInt(index_low));
 
         // Linear interpolation
@@ -131,7 +141,8 @@ pub const Lut3D = struct {
 
     /// Get table index for a given RGB coordinate
     fn getIndex(self: *const Lut3D, r: usize, g: usize, b: usize) usize {
-        return (b * self.size * self.size + g * self.size + r) * 3;
+        const s: usize = self.size;
+        return (b * s * s + g * s + r) * 3;
     }
 
     /// Get RGB value at table position
@@ -141,26 +152,36 @@ pub const Lut3D = struct {
         return .{ self.data[idx], self.data[idx + 1], self.data[idx + 2] };
     }
 
+    fn normalizeCoord(value: f32, min_val: f32, max_val: f32, size_f: f32) f32 {
+        const span = max_val - min_val;
+        if (!std.math.isFinite(value) or !std.math.isFinite(span) or span == 0.0) return 0.0;
+        const normalized = (value - min_val) / span;
+        if (!std.math.isFinite(normalized)) return 0.0;
+        return std.math.clamp(normalized * size_f, 0.0, size_f);
+    }
+
     /// Apply 3D LUT with trilinear interpolation
     pub fn apply(self: *const Lut3D, r: f32, g: f32, b: f32) Rgb {
-        // Normalize to domain
-        const rn = (r - self.domain_min[0]) / (self.domain_max[0] - self.domain_min[0]);
-        const gn = (g - self.domain_min[1]) / (self.domain_max[1] - self.domain_min[1]);
-        const bn = (b - self.domain_min[2]) / (self.domain_max[2] - self.domain_min[2]);
+        if (self.size == 0 or self.data.len < 3) return .{ .r = 0, .g = 0, .b = 0 };
+        if (self.size == 1) {
+            const c = self.getValueAt(0, 0, 0);
+            return .{ .r = c[0], .g = c[1], .b = c[2] };
+        }
 
-        // Clamp and scale to table indices
-        const size_f = @as(f32, @floatFromInt(self.size - 1));
-        const ri = std.math.clamp(rn * size_f, 0, size_f);
-        const gi = std.math.clamp(gn * size_f, 0, size_f);
-        const bi = std.math.clamp(bn * size_f, 0, size_f);
+        // Normalize to domain, clamp, and scale to table indices
+        const max_idx: usize = @as(usize, self.size) - 1;
+        const size_f = @as(f32, @floatFromInt(max_idx));
+        const ri = normalizeCoord(r, self.domain_min[0], self.domain_max[0], size_f);
+        const gi = normalizeCoord(g, self.domain_min[1], self.domain_max[1], size_f);
+        const bi = normalizeCoord(b, self.domain_min[2], self.domain_max[2], size_f);
 
         // Get integer and fractional parts
-        const r0: usize = @intFromFloat(@floor(ri));
-        const g0: usize = @intFromFloat(@floor(gi));
-        const b0: usize = @intFromFloat(@floor(bi));
-        const r1: usize = @min(r0 + 1, self.size - 1);
-        const g1: usize = @min(g0 + 1, self.size - 1);
-        const b1: usize = @min(b0 + 1, self.size - 1);
+        const r0: usize = @min(@as(usize, @intFromFloat(@floor(ri))), max_idx);
+        const g0: usize = @min(@as(usize, @intFromFloat(@floor(gi))), max_idx);
+        const b0: usize = @min(@as(usize, @intFromFloat(@floor(bi))), max_idx);
+        const r1: usize = @min(r0 + 1, max_idx);
+        const g1: usize = @min(g0 + 1, max_idx);
+        const b1: usize = @min(b0 + 1, max_idx);
 
         const rf = ri - @as(f32, @floatFromInt(r0));
         const gf = gi - @as(f32, @floatFromInt(g0));
@@ -194,24 +215,26 @@ pub const Lut3D = struct {
 
     /// Apply with tetrahedral interpolation (higher quality)
     pub fn applyTetrahedral(self: *const Lut3D, r: f32, g: f32, b: f32) Rgb {
-        // Normalize to domain
-        const rn = (r - self.domain_min[0]) / (self.domain_max[0] - self.domain_min[0]);
-        const gn = (g - self.domain_min[1]) / (self.domain_max[1] - self.domain_min[1]);
-        const bn = (b - self.domain_min[2]) / (self.domain_max[2] - self.domain_min[2]);
+        if (self.size == 0 or self.data.len < 3) return .{ .r = 0, .g = 0, .b = 0 };
+        if (self.size == 1) {
+            const c = self.getValueAt(0, 0, 0);
+            return .{ .r = c[0], .g = c[1], .b = c[2] };
+        }
 
-        // Clamp and scale
-        const size_f = @as(f32, @floatFromInt(self.size - 1));
-        const ri = std.math.clamp(rn * size_f, 0, size_f);
-        const gi = std.math.clamp(gn * size_f, 0, size_f);
-        const bi = std.math.clamp(bn * size_f, 0, size_f);
+        // Normalize to domain, clamp, and scale
+        const max_idx: usize = @as(usize, self.size) - 1;
+        const size_f = @as(f32, @floatFromInt(max_idx));
+        const ri = normalizeCoord(r, self.domain_min[0], self.domain_max[0], size_f);
+        const gi = normalizeCoord(g, self.domain_min[1], self.domain_max[1], size_f);
+        const bi = normalizeCoord(b, self.domain_min[2], self.domain_max[2], size_f);
 
         // Get base indices
-        const r0: usize = @intFromFloat(@floor(ri));
-        const g0: usize = @intFromFloat(@floor(gi));
-        const b0: usize = @intFromFloat(@floor(bi));
-        const r1: usize = @min(r0 + 1, self.size - 1);
-        const g1: usize = @min(g0 + 1, self.size - 1);
-        const b1: usize = @min(b0 + 1, self.size - 1);
+        const r0: usize = @min(@as(usize, @intFromFloat(@floor(ri))), max_idx);
+        const g0: usize = @min(@as(usize, @intFromFloat(@floor(gi))), max_idx);
+        const b0: usize = @min(@as(usize, @intFromFloat(@floor(bi))), max_idx);
+        const r1: usize = @min(r0 + 1, max_idx);
+        const g1: usize = @min(g0 + 1, max_idx);
+        const b1: usize = @min(b0 + 1, max_idx);
 
         // Fractional parts
         const rf = ri - @as(f32, @floatFromInt(r0));
@@ -326,14 +349,16 @@ pub fn parseCube(data: []const u8, allocator: Allocator) !union(enum) {
             var parts = std.mem.tokenizeScalar(u8, trimmed[10..], ' ');
             for (0..3) |i| {
                 if (parts.next()) |part| {
-                    domain_min[i] = std.fmt.parseFloat(f32, std.mem.trim(u8, part, " \t")) catch 0.0;
+                    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, part, " \t")) catch 0.0;
+                    if (std.math.isFinite(v)) domain_min[i] = v;
                 }
             }
         } else if (std.mem.startsWith(u8, trimmed, "DOMAIN_MAX")) {
             var parts = std.mem.tokenizeScalar(u8, trimmed[10..], ' ');
             for (0..3) |i| {
                 if (parts.next()) |part| {
-                    domain_max[i] = std.fmt.parseFloat(f32, std.mem.trim(u8, part, " \t")) catch 1.0;
+                    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, part, " \t")) catch 1.0;
+                    if (std.math.isFinite(v)) domain_max[i] = v;
                 }
             }
         } else {
@@ -348,8 +373,13 @@ pub fn parseCube(data: []const u8, allocator: Allocator) !union(enum) {
         }
     }
 
+    const MAX_3D_LUT_SIZE: u32 = 256;
+    const MAX_1D_LUT_SIZE: u32 = 65536;
+
     if (is_3d and lut_size > 0) {
-        const expected = lut_size * lut_size * lut_size * 3;
+        if (lut_size > MAX_3D_LUT_SIZE) return error.InvalidLutSize;
+        const size_usize: usize = lut_size;
+        const expected = size_usize * size_usize * size_usize * 3;
         if (data_values.items.len < expected) {
             return error.IncompleteLut;
         }
@@ -365,17 +395,22 @@ pub fn parseCube(data: []const u8, allocator: Allocator) !union(enum) {
         lut.title_len = title_len;
         return .{ .lut_3d = lut };
     } else if (lut_1d_size > 0) {
-        const expected = lut_1d_size * 3;
+        if (lut_1d_size > MAX_1D_LUT_SIZE) return error.InvalidLutSize;
+        const size_usize: usize = lut_1d_size;
+        const expected = size_usize * 3;
         if (data_values.items.len < expected) {
             return error.IncompleteLut;
         }
 
         // Split into R, G, B channels
-        var red = try allocator.alloc(f32, lut_1d_size);
-        var green = try allocator.alloc(f32, lut_1d_size);
-        var blue = try allocator.alloc(f32, lut_1d_size);
+        const red = try allocator.alloc(f32, size_usize);
+        errdefer allocator.free(red);
+        const green = try allocator.alloc(f32, size_usize);
+        errdefer allocator.free(green);
+        const blue = try allocator.alloc(f32, size_usize);
+        errdefer allocator.free(blue);
 
-        for (0..lut_1d_size) |i| {
+        for (0..size_usize) |i| {
             red[i] = data_values.items[i * 3];
             green[i] = data_values.items[i * 3 + 1];
             blue[i] = data_values.items[i * 3 + 2];
@@ -430,10 +465,12 @@ pub fn parse3dl(data: []const u8, allocator: Allocator) !Lut3D {
 
     // Determine cube size from data count
     const total_values = data_values.items.len;
+    if (total_values == 0 or total_values % 3 != 0) return error.InvalidLutSize;
     const cube_entries = total_values / 3;
+    if (cube_entries < 8 or cube_entries > 256 * 256 * 256) return error.InvalidLutSize;
 
     // Find cube root
-    var size: u32 = 2;
+    var size: usize = 2;
     while (size * size * size < cube_entries and size < 256) {
         size += 1;
     }
@@ -443,7 +480,7 @@ pub fn parse3dl(data: []const u8, allocator: Allocator) !Lut3D {
     }
 
     return Lut3D{
-        .size = size,
+        .size = @intCast(size),
         .data = try allocator.dupe(f32, data_values.items),
         .allocator = allocator,
     };
@@ -489,10 +526,14 @@ pub fn parseCsp(data: []const u8, allocator: Allocator) !Lut3D {
     }
 
     if (size == 0) return error.InvalidFormat;
+    if (size > 256) return error.InvalidLutSize;
+    const size_usize: usize = size;
+    const expected = size_usize * size_usize * size_usize * 3;
+    if (data_values.items.len < expected) return error.IncompleteLut;
 
     return Lut3D{
         .size = size,
-        .data = try allocator.dupe(f32, data_values.items),
+        .data = try allocator.dupe(f32, data_values.items[0..expected]),
         .allocator = allocator,
     };
 }
@@ -501,10 +542,15 @@ pub fn parseCsp(data: []const u8, allocator: Allocator) !Lut3D {
 // LUT Application to Image Buffer
 // ============================================================================
 
+fn floatToU8(v: f32) u8 {
+    if (!std.math.isFinite(v)) return 0;
+    return @intFromFloat(std.math.clamp(v * 255.0, 0.0, 255.0));
+}
+
 pub const LutProcessor = struct {
     /// Apply 3D LUT to RGB float buffer (values 0.0-1.0)
     pub fn apply3D(lut: *const Lut3D, buffer: []f32, width: u32, height: u32, use_tetrahedral: bool) void {
-        const pixels = width * height;
+        const pixels = @as(usize, width) * @as(usize, height);
         var i: usize = 0;
         while (i < pixels and i * 3 + 2 < buffer.len) : (i += 1) {
             const r = buffer[i * 3];
@@ -524,7 +570,7 @@ pub const LutProcessor = struct {
 
     /// Apply 1D LUT to RGB float buffer
     pub fn apply1D(lut: *const Lut1D, buffer: []f32, width: u32, height: u32) void {
-        const pixels = width * height;
+        const pixels = @as(usize, width) * @as(usize, height);
         var i: usize = 0;
         while (i < pixels and i * 3 + 2 < buffer.len) : (i += 1) {
             const r = buffer[i * 3];
@@ -541,7 +587,7 @@ pub const LutProcessor = struct {
 
     /// Apply 3D LUT to 8-bit RGB buffer
     pub fn apply3D_u8(lut: *const Lut3D, buffer: []u8, width: u32, height: u32) void {
-        const pixels = width * height;
+        const pixels = @as(usize, width) * @as(usize, height);
         var i: usize = 0;
         while (i < pixels and i * 3 + 2 < buffer.len) : (i += 1) {
             const r = @as(f32, @floatFromInt(buffer[i * 3])) / 255.0;
@@ -550,15 +596,15 @@ pub const LutProcessor = struct {
 
             const result = lut.apply(r, g, b);
 
-            buffer[i * 3] = @intFromFloat(std.math.clamp(result.r * 255.0, 0, 255));
-            buffer[i * 3 + 1] = @intFromFloat(std.math.clamp(result.g * 255.0, 0, 255));
-            buffer[i * 3 + 2] = @intFromFloat(std.math.clamp(result.b * 255.0, 0, 255));
+            buffer[i * 3] = floatToU8(result.r);
+            buffer[i * 3 + 1] = floatToU8(result.g);
+            buffer[i * 3 + 2] = floatToU8(result.b);
         }
     }
 
     /// Apply 1D LUT to 8-bit RGB buffer
     pub fn apply1D_u8(lut: *const Lut1D, buffer: []u8, width: u32, height: u32) void {
-        const pixels = width * height;
+        const pixels = @as(usize, width) * @as(usize, height);
         var i: usize = 0;
         while (i < pixels and i * 3 + 2 < buffer.len) : (i += 1) {
             const r = @as(f32, @floatFromInt(buffer[i * 3])) / 255.0;
@@ -567,9 +613,9 @@ pub const LutProcessor = struct {
 
             const result = lut.apply(r, g, b);
 
-            buffer[i * 3] = @intFromFloat(std.math.clamp(result.r * 255.0, 0, 255));
-            buffer[i * 3 + 1] = @intFromFloat(std.math.clamp(result.g * 255.0, 0, 255));
-            buffer[i * 3 + 2] = @intFromFloat(std.math.clamp(result.b * 255.0, 0, 255));
+            buffer[i * 3] = floatToU8(result.r);
+            buffer[i * 3 + 1] = floatToU8(result.g);
+            buffer[i * 3 + 2] = floatToU8(result.b);
         }
     }
 };
@@ -581,15 +627,17 @@ pub const LutProcessor = struct {
 pub const LutGenerator = struct {
     /// Create identity 3D LUT
     pub fn createIdentity3D(size: u32, allocator: Allocator) !Lut3D {
-        const total = size * size * size * 3;
-        var data = try allocator.alloc(f32, total);
+        if (size < 2 or size > 256) return error.InvalidLutSize;
+        const size_usize: usize = size;
+        const total = size_usize * size_usize * size_usize * 3;
+        const data = try allocator.alloc(f32, total);
 
         const size_f = @as(f32, @floatFromInt(size - 1));
         var idx: usize = 0;
 
-        for (0..size) |bi| {
-            for (0..size) |gi| {
-                for (0..size) |ri| {
+        for (0..size_usize) |bi| {
+            for (0..size_usize) |gi| {
+                for (0..size_usize) |ri| {
                     data[idx] = @as(f32, @floatFromInt(ri)) / size_f;
                     data[idx + 1] = @as(f32, @floatFromInt(gi)) / size_f;
                     data[idx + 2] = @as(f32, @floatFromInt(bi)) / size_f;
@@ -607,6 +655,7 @@ pub const LutGenerator = struct {
 
     /// Create identity 1D LUT
     pub fn createIdentity1D(size: u32, allocator: Allocator) !Lut1D {
+        if (size < 2 or size > 65536) return error.InvalidLutSize;
         const red = try allocator.alloc(f32, size);
         errdefer allocator.free(red);
         const green = try allocator.alloc(f32, size);
@@ -633,9 +682,13 @@ pub const LutGenerator = struct {
 
     /// Create gamma correction 1D LUT
     pub fn createGamma1D(size: u32, gamma: f32, allocator: Allocator) !Lut1D {
-        var red = try allocator.alloc(f32, size);
-        var green = try allocator.alloc(f32, size);
-        var blue = try allocator.alloc(f32, size);
+        if (size < 2 or size > 65536) return error.InvalidLutSize;
+        const red = try allocator.alloc(f32, size);
+        errdefer allocator.free(red);
+        const green = try allocator.alloc(f32, size);
+        errdefer allocator.free(green);
+        const blue = try allocator.alloc(f32, size);
+        errdefer allocator.free(blue);
 
         const size_f = @as(f32, @floatFromInt(size - 1));
         const inv_gamma = 1.0 / gamma;
@@ -659,9 +712,13 @@ pub const LutGenerator = struct {
 
     /// Create contrast adjustment 1D LUT
     pub fn createContrast1D(size: u32, contrast: f32, allocator: Allocator) !Lut1D {
-        var red = try allocator.alloc(f32, size);
-        var green = try allocator.alloc(f32, size);
-        var blue = try allocator.alloc(f32, size);
+        if (size < 2 or size > 65536) return error.InvalidLutSize;
+        const red = try allocator.alloc(f32, size);
+        errdefer allocator.free(red);
+        const green = try allocator.alloc(f32, size);
+        errdefer allocator.free(green);
+        const blue = try allocator.alloc(f32, size);
+        errdefer allocator.free(blue);
 
         const size_f = @as(f32, @floatFromInt(size - 1));
         const factor = (259.0 * (contrast + 255.0)) / (255.0 * (259.0 - contrast));
@@ -712,9 +769,11 @@ pub const LutWriter = struct {
         });
 
         // Data
-        const entries = lut.size * lut.size * lut.size;
+        const size_usize: usize = lut.size;
+        const entries = size_usize * size_usize * size_usize;
         for (0..entries) |i| {
             const idx = i * 3;
+            if (idx + 2 >= lut.data.len) break;
             try writer.print("{d:.6} {d:.6} {d:.6}\n", .{
                 lut.data[idx],
                 lut.data[idx + 1],
@@ -879,4 +938,22 @@ test "LutWriter writes valid 3D and 1D .cube files" {
     };
     try testing.expect(parsed1d == .lut_1d);
     try testing.expectEqual(@as(u32, 4), parsed1d.lut_1d.size);
+}
+
+test "LUT parsers reject oversized dimensions and handle NaN/degenerate domains" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidLutSize, parseCube("LUT_3D_SIZE 4000\n", testing.allocator));
+    try testing.expectError(error.InvalidLutSize, parseCube("LUT_1D_SIZE 100000\n", testing.allocator));
+    try testing.expectError(error.InvalidLutSize, parseCsp("CSPLUTV100\n3D\n9999\n", testing.allocator));
+    try testing.expectError(error.IncompleteLut, parseCsp("CSPLUTV100\n3D\n2\n0.0 0.0 0.0\n", testing.allocator));
+    try testing.expectError(error.InvalidLutSize, parse3dl("0 1023\n0 1023\n0 0 0 0\n", testing.allocator));
+
+    var lut3d = try LutGenerator.createIdentity3D(2, testing.allocator);
+    defer lut3d.deinit();
+    lut3d.domain_max = lut3d.domain_min; // Zero span
+    const r = lut3d.apply(std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32));
+    try testing.expect(std.math.isFinite(r.r));
+    const rt = lut3d.applyTetrahedral(std.math.nan(f32), 0.5, 0.5);
+    try testing.expect(std.math.isFinite(rt.r));
 }

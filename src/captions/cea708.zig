@@ -38,6 +38,7 @@ pub const PenSize = enum(u2) {
     small = 0,
     standard = 1,
     large = 2,
+    _,
 };
 
 pub const FontStyle = enum(u3) {
@@ -65,6 +66,7 @@ pub const TextTag = enum(u4) {
     score_description = 10,
     expletive = 11,
     // 12-15 reserved
+    _,
 };
 
 pub const Opacity = enum(u2) {
@@ -186,52 +188,59 @@ pub const Window = struct {
             return;
         }
 
+        const max_row: u4 = @intCast(@min(@as(usize, self.row_count), CAPTION_BUFFER_SIZE - 1));
+        const max_col: u6 = @intCast(@min(@as(usize, self.column_count), CAPTION_BUFFER_SIZE - 1));
+
         self.buffer[self.pen_row][self.pen_column] = .{
             .char = char,
             .attributes = self.pen_attributes,
             .color = self.pen_color,
         };
 
-        // Advance pen
-        self.pen_column += 1;
-        if (self.pen_column >= self.column_count + 1) {
-            if (self.window_attributes.word_wrap) {
-                self.pen_column = 0;
+        // Advance pen without u4/u6 overflow
+        if (self.pen_column < max_col) {
+            self.pen_column += 1;
+        } else if (self.window_attributes.word_wrap) {
+            self.pen_column = 0;
+            if (self.pen_row < max_row) {
                 self.pen_row += 1;
-                if (self.pen_row >= self.row_count + 1) {
-                    self.pen_row = self.row_count;
-                    // Scroll
-                    self.scrollUp();
-                }
             } else {
-                self.pen_column = self.column_count;
+                self.pen_row = max_row;
+                self.scrollUp();
             }
+        } else {
+            self.pen_column = max_col;
         }
     }
 
     pub fn backspace(self: *Window) void {
         if (self.pen_column > 0) {
             self.pen_column -= 1;
-            self.buffer[self.pen_row][self.pen_column] = .{};
+            if (self.pen_row < CAPTION_BUFFER_SIZE and self.pen_column < CAPTION_BUFFER_SIZE) {
+                self.buffer[self.pen_row][self.pen_column] = .{};
+            }
         }
     }
 
     pub fn carriageReturn(self: *Window) void {
+        const max_row: u4 = @intCast(@min(@as(usize, self.row_count), CAPTION_BUFFER_SIZE - 1));
         self.pen_column = 0;
-        self.pen_row += 1;
-        if (self.pen_row >= self.row_count + 1) {
-            self.pen_row = self.row_count;
+        if (self.pen_row < max_row) {
+            self.pen_row += 1;
+        } else {
+            self.pen_row = max_row;
             self.scrollUp();
         }
     }
 
     fn scrollUp(self: *Window) void {
+        const max_row: usize = @min(@as(usize, self.row_count), CAPTION_BUFFER_SIZE - 1);
         var r: usize = 0;
-        while (r < self.row_count) : (r += 1) {
+        while (r < max_row) : (r += 1) {
             @memcpy(&self.buffer[r], &self.buffer[r + 1]);
         }
         // Clear last row
-        for (&self.buffer[self.row_count]) |*cell| {
+        for (&self.buffer[max_row]) |*cell| {
             cell.* = .{};
         }
     }
@@ -240,9 +249,12 @@ pub const Window = struct {
         var output: std.ArrayList(u8) = .empty;
         errdefer output.deinit(allocator);
 
-        for (0..self.row_count + 1) |r| {
+        const num_rows: usize = @min(@as(usize, self.row_count) + 1, CAPTION_BUFFER_SIZE);
+        const num_cols: usize = @min(@as(usize, self.column_count) + 1, CAPTION_BUFFER_SIZE);
+
+        for (0..num_rows) |r| {
             var has_content = false;
-            for (0..self.column_count + 1) |c| {
+            for (0..num_cols) |c| {
                 if (self.buffer[r][c].char != ' ') {
                     has_content = true;
                     break;
@@ -250,13 +262,13 @@ pub const Window = struct {
             }
 
             if (has_content) {
-                for (0..self.column_count + 1) |c| {
-                    const char = self.buffer[r][c].char;
+                for (0..num_cols) |c| {
+                    const char: u21 = self.buffer[r][c].char;
                     var encoded: [4]u8 = undefined;
-                    const encoded_len = try std.unicode.utf8Encode(@intCast(char), &encoded);
+                    const encoded_len = std.unicode.utf8Encode(char, &encoded) catch continue;
                     try output.appendSlice(allocator, encoded[0..encoded_len]);
                 }
-                if (r < self.row_count) {
+                if (r + 1 < num_rows) {
                     try output.append(allocator, '\n');
                 }
             }
@@ -365,7 +377,7 @@ pub const Cea708Decoder = struct {
 
             // Commands (0x80-0x9F)
             if (byte >= 0x80 and byte <= 0x9F) {
-                offset = try self.handleCommand(service, data, offset - 1, &events);
+                offset = try self.handleCommand(service, data[0..end_offset], offset - 1, &events);
                 continue;
             }
 
@@ -504,7 +516,7 @@ pub const Cea708Decoder = struct {
                 if (pos + 1 >= data.len) return pos;
                 const window = service.getCurrentWindow();
                 window.pen_row = @truncate(data[pos] & 0x0F);
-                window.pen_column = @truncate(data[pos + 1] & 0x3F);
+                window.pen_column = @min(@as(u6, @truncate(data[pos + 1] & 0x3F)), CAPTION_BUFFER_SIZE - 1);
                 pos += 2;
             },
             CMD_SET_WINDOW_ATTRIBUTES => {
@@ -531,11 +543,16 @@ pub const Cea708Decoder = struct {
         if (data.len < 2) return;
 
         const window = service.getCurrentWindow();
-        window.pen_attributes.size = @fromBackingInt(@intCast(@as(u2, @truncate(data[0] & 0x03))));
-        window.pen_attributes.offset = @intCast((data[0] >> 2) & 0x03);
-        window.pen_attributes.text_tag = @fromBackingInt(@intCast(@as(u4, @truncate((data[0] >> 4) & 0x0F))));
+        window.pen_attributes.size = @fromBackingInt(@as(u2, @truncate(data[0] & 0x03)));
+        window.pen_attributes.offset = switch (@as(u2, @truncate((data[0] >> 2) & 0x03))) {
+            0 => -1, // subscript
+            1 => 0, // normal
+            2 => 1, // superscript
+            3 => 0, // reserved
+        };
+        window.pen_attributes.text_tag = @fromBackingInt(@as(u4, @truncate((data[0] >> 4) & 0x0F)));
 
-        window.pen_attributes.font = @fromBackingInt(@intCast(@as(u3, @truncate(data[1] & 0x07))));
+        window.pen_attributes.font = @fromBackingInt(@as(u3, @truncate(data[1] & 0x07)));
         window.pen_attributes.edge_type = @truncate((data[1] >> 3) & 0x07);
         window.pen_attributes.underline = (data[1] & 0x40) != 0;
         window.pen_attributes.italic = (data[1] & 0x80) != 0;
@@ -617,7 +634,9 @@ pub const Cea708Decoder = struct {
         window.anchor_horizontal = data[2];
 
         window.row_count = @truncate(data[3] & 0x0F);
-        window.column_count = @truncate(data[4] & 0x3F);
+        window.column_count = @min(@as(u6, @truncate(data[4] & 0x3F)), CAPTION_BUFFER_SIZE - 1);
+        window.pen_row = @min(window.pen_row, window.row_count);
+        window.pen_column = @min(window.pen_column, window.column_count);
 
         window.row_lock = (data[5] & 0x08) != 0;
         window.column_lock = (data[5] & 0x10) != 0;
@@ -672,4 +691,34 @@ test "CEA-708 decoder init" {
 
     decoder.reset();
     try testing.expectEqual(@as(ServiceNumber, 1), decoder.current_service);
+}
+
+test "CEA-708 decoder handles reserved pen attributes and max window bounds without panic" {
+    const testing = std.testing;
+
+    var decoder = Cea708Decoder.init(testing.allocator);
+    // Service 1, block size 24:
+    // DEFINE_WINDOW id=0, row_count=15 (max u4), column_count=63 (max u6)
+    // SET_PEN_ATTRIBUTES with reserved size=3, offset=3, text_tag=15
+    // SET_PEN_LOCATION row=15, col=63
+    // Write characters + CR + BS + DISPLAY_WINDOWS(0x01)
+    const pkt = [_]u8{
+        0x01,                 24,
+        CMD_DEFINE_WINDOW,    0x20,
+        0x00,                 0x00,
+        0x0F,                 0x3F,
+        0x00,                 CMD_SET_PEN_ATTRIBUTES,
+        0xFF,                 0xFF,
+        CMD_SET_PEN_LOCATION, 0x0F,
+        0x3F,                 'H',
+        'i',                  0x0D,
+        0x08,                 CMD_DISPLAY_WINDOWS,
+        0x01,                 '!',
+        '!',                  '!',
+        '!',                  0x00,
+        0x00,
+    };
+    const events = try decoder.decodePacket(&pkt);
+    defer decoder.deinitEvents(events);
+    try testing.expect(events.len >= 1);
 }

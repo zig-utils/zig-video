@@ -186,7 +186,7 @@ pub const ScreenBuffer = struct {
 
                 for (row[0..end]) |cell| {
                     var encoded: [4]u8 = undefined;
-                    const encoded_len = try std.unicode.utf8Encode(cell.char, &encoded);
+                    const encoded_len = std.unicode.utf8Encode(cell.char, &encoded) catch continue;
                     try output.appendSlice(allocator, encoded[0..encoded_len]);
                 }
 
@@ -261,11 +261,11 @@ pub const Cea608Decoder = struct {
 
         self.last_cmd = 0;
 
-        // Basic characters
+        // Basic characters (0x20..0x7F mapped through CEA-608 BASIC_CHARS)
         if (b1 >= 0x20) {
-            try self.writeCharacter(b1);
+            try self.writeCharacter(BASIC_CHARS[b1 - 0x20]);
             if (b2 >= 0x20) {
-                try self.writeCharacter(b2);
+                try self.writeCharacter(BASIC_CHARS[b2 - 0x20]);
             }
             return null;
         }
@@ -313,8 +313,10 @@ pub const Cea608Decoder = struct {
                 }
             },
             CC_DELETE_TO_END_OF_ROW => {
-                for (self.current_col..32) |col| {
-                    self.writeToBuffer(self.current_row, @intCast(col), ' ', self.current_style);
+                if (self.current_col < 32) {
+                    for (self.current_col..32) |col| {
+                        self.writeToBuffer(self.current_row, @intCast(col), ' ', self.current_style);
+                    }
                 }
             },
             CC_ROLL_UP_2 => {
@@ -368,9 +370,13 @@ pub const Cea608Decoder = struct {
         const row_idx = ((b1 & 0x07) << 1) | ((b2 >> 5) & 0x01);
         self.current_row = row_map[row_idx];
 
-        // Calculate indent (column)
-        const indent = (b2 >> 1) & 0x0F;
-        self.current_col = indent * 4;
+        // Calculate indent (column): bit 4 selects indent mode (0..7 * 4 = 0..28)
+        if (b2 & 0x10 != 0) {
+            const indent = (b2 >> 1) & 0x07;
+            self.current_col = indent * 4;
+        } else {
+            self.current_col = 0;
+        }
 
         // Set style
         if (b2 & 0x01 != 0) {
@@ -583,7 +589,7 @@ pub const Cea608UserData = struct {
         if (data[4] != 0x03) return null;
 
         // Check cc_count
-        const cc_count = data[5] & 0x1F;
+        const cc_count: usize = data[5] & 0x1F;
         if (cc_count == 0 or data.len < 7 + cc_count * 3) return null;
 
         // First CC data pair
@@ -663,4 +669,14 @@ test "CEA-608 parity calculation" {
     try testing.expectEqual(@as(u8, 1), calculateParity(0b0000001));
     try testing.expectEqual(@as(u8, 0), calculateParity(0b0000011));
     try testing.expectEqual(@as(u8, 1), calculateParity(0b0000111));
+}
+
+test "CEA-608 high PAC indent followed by delete-to-end-of-row does not panic" {
+    const testing = std.testing;
+
+    var decoder = Cea608Decoder.init(testing.allocator);
+    // PAC with all indent bits set (0x7E) followed by delete-to-end-of-row.
+    _ = try decoder.decode(0x14, 0x7E);
+    try testing.expect(decoder.current_col < 32);
+    _ = try decoder.decode(0x14, CC_DELETE_TO_END_OF_ROW);
 }
