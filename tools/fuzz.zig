@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.probeMemory(a, slice) catch {};
 
         // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 27) {
+        switch (i % 28) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -404,6 +404,15 @@ pub fn main(init: std.process.Init) !void {
                     .not_valid_after = slice,
                 };
                 _ = kdm.isValid(1700000000);
+            },
+            27 => {
+                var cap = video.CaptionHandler.init(a);
+                defer cap.deinit();
+                cap.extractFromSei(slice, 1000) catch {};
+                _ = video.SmptTimecode.fromString(slice);
+                var corr = video.CorruptionHandler.init(a);
+                defer corr.deinit();
+                _ = corr.findNextSyncPoint(slice, 0);
             },
             else => unreachable,
         }

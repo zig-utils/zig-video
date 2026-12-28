@@ -53,8 +53,8 @@ pub const ImageBuffer = struct {
             .rgba64 => 8,
         };
 
-        const stride = width * bytes_per_pixel;
-        const size = stride * height;
+        const stride = std.math.mul(u32, width, bytes_per_pixel) catch return error.InvalidDimensions;
+        const size = std.math.mul(usize, stride, height) catch return error.InvalidDimensions;
 
         const data = try allocator.alloc(u8, size);
         @memset(data, 0);
@@ -73,9 +73,8 @@ pub const ImageBuffer = struct {
         self.allocator.free(self.data);
     }
 
-    /// Get pixel at coordinates
-    pub fn getPixel(self: *const Self, x: u32, y: u32) []const u8 {
-        const bpp: u32 = switch (self.format) {
+    fn bytesPerPixel(format: ImageFormat) usize {
+        return switch (format) {
             .rgb24, .bgr24 => 3,
             .rgba32, .bgra32 => 4,
             .gray8 => 1,
@@ -83,28 +82,30 @@ pub const ImageBuffer = struct {
             .rgb48 => 6,
             .rgba64 => 8,
         };
-        const offset = y * self.stride + x * bpp;
+    }
+
+    /// Get pixel at coordinates
+    pub fn getPixel(self: *const Self, x: u32, y: u32) []const u8 {
+        const bpp = bytesPerPixel(self.format);
+        const offset = @as(usize, y) * @as(usize, self.stride) + @as(usize, x) * bpp;
+        if (offset + bpp > self.data.len) return self.data[0..0];
         return self.data[offset .. offset + bpp];
     }
 
     /// Set pixel at coordinates
     pub fn setPixel(self: *Self, x: u32, y: u32, pixel: []const u8) void {
-        const bpp: u32 = switch (self.format) {
-            .rgb24, .bgr24 => 3,
-            .rgba32, .bgra32 => 4,
-            .gray8 => 1,
-            .gray16 => 2,
-            .rgb48 => 6,
-            .rgba64 => 8,
-        };
-        const offset = y * self.stride + x * bpp;
+        const bpp = bytesPerPixel(self.format);
+        const offset = @as(usize, y) * @as(usize, self.stride) + @as(usize, x) * bpp;
+        if (pixel.len < bpp or offset + bpp > self.data.len) return;
         @memcpy(self.data[offset .. offset + bpp], pixel[0..bpp]);
     }
 
     /// Get row data
     pub fn getRow(self: *const Self, y: u32) []const u8 {
-        const offset = y * self.stride;
-        return self.data[offset .. offset + self.stride];
+        const stride_usize: usize = self.stride;
+        const offset = @as(usize, y) * stride_usize;
+        if (offset + stride_usize > self.data.len) return self.data[0..0];
+        return self.data[offset .. offset + stride_usize];
     }
 };
 
@@ -132,9 +133,17 @@ pub fn videoFrameToImage(allocator: std.mem.Allocator, video_frame: *const Video
         // NV12/NV21 to RGB conversion
         try convertNvToRgb(video_frame, &image);
     } else {
-        // Direct copy for RGB formats
+        // Row-by-row copy respecting source stride padding
         const src_data = video_frame.getPlane(0) orelse return error.InvalidData;
-        @memcpy(image.data, src_data[0..image.data.len]);
+        const src_stride: usize = video_frame.strides[0];
+        const dst_stride: usize = image.stride;
+        const row_bytes = @min(src_stride, dst_stride);
+        for (0..image.height) |row| {
+            const s_off = row * src_stride;
+            const d_off = row * dst_stride;
+            if (s_off + row_bytes > src_data.len or d_off + row_bytes > image.data.len) break;
+            @memcpy(image.data[d_off .. d_off + row_bytes], src_data[s_off .. s_off + row_bytes]);
+        }
     }
 
     return image;
@@ -149,9 +158,17 @@ pub fn imageToVideoFrame(allocator: std.mem.Allocator, image: *const ImageBuffer
         // RGB to YUV conversion
         try convertRgbToYuv(image, &video_frame);
     } else {
-        // Direct copy for RGB formats
+        // Row-by-row copy respecting destination stride padding
         const dst_data = video_frame.getPlane(0) orelse return error.InvalidData;
-        @memcpy(dst_data[0..image.data.len], image.data);
+        const src_stride: usize = image.stride;
+        const dst_stride: usize = video_frame.strides[0];
+        const row_bytes = @min(src_stride, dst_stride);
+        for (0..image.height) |row| {
+            const s_off = row * src_stride;
+            const d_off = row * dst_stride;
+            if (s_off + row_bytes > image.data.len or d_off + row_bytes > dst_data.len) break;
+            @memcpy(dst_data[d_off .. d_off + row_bytes], image.data[s_off .. s_off + row_bytes]);
+        }
     }
 
     return video_frame;
@@ -162,15 +179,19 @@ fn convertYuvToRgb(video_frame: *const VideoFrame, image: *ImageBuffer) !void {
     const u_data = video_frame.getPlane(1) orelse return error.InvalidData;
     const v_data = video_frame.getPlane(2) orelse return error.InvalidData;
 
-    const y_stride = video_frame.strides[0];
-    const u_stride = video_frame.strides[1];
-    const v_stride = video_frame.strides[2];
+    const y_stride: usize = video_frame.strides[0];
+    const u_stride: usize = video_frame.strides[1];
+    const v_stride: usize = video_frame.strides[2];
 
-    // Chroma subsampling factor
-    const chroma_shift: u5 = switch (video_frame.format) {
-        .yuv420p => 1,
-        .yuv422p => 1,
+    // Separate X and Y chroma shifts (yuv422p is subsampled horizontally only)
+    const shift_x: u5 = switch (video_frame.format) {
+        .yuv420p, .yuv422p => 1,
         .yuv444p => 0,
+        else => 1,
+    };
+    const shift_y: u5 = switch (video_frame.format) {
+        .yuv420p => 1,
+        .yuv422p, .yuv444p => 0,
         else => 1,
     };
 
@@ -178,9 +199,14 @@ fn convertYuvToRgb(video_frame: *const VideoFrame, image: *ImageBuffer) !void {
     while (y < image.height) : (y += 1) {
         var x: u32 = 0;
         while (x < image.width) : (x += 1) {
-            const y_val = @as(i32, y_data[y * y_stride + x]);
-            const u_val = @as(i32, u_data[(y >> chroma_shift) * u_stride + (x >> chroma_shift)]) - 128;
-            const v_val = @as(i32, v_data[(y >> chroma_shift) * v_stride + (x >> chroma_shift)]) - 128;
+            const y_idx = @as(usize, y) * y_stride + x;
+            const u_idx = @as(usize, y >> shift_y) * u_stride + (x >> shift_x);
+            const v_idx = @as(usize, y >> shift_y) * v_stride + (x >> shift_x);
+            if (y_idx >= y_data.len or u_idx >= u_data.len or v_idx >= v_data.len) continue;
+
+            const y_val = @as(i32, y_data[y_idx]);
+            const u_val = @as(i32, u_data[u_idx]) - 128;
+            const v_val = @as(i32, v_data[v_idx]) - 128;
 
             // BT.709 YUV to RGB conversion
             const r = std.math.clamp(y_val + ((v_val * 1436) >> 10), 0, 255);
@@ -200,8 +226,8 @@ fn convertNvToRgb(video_frame: *const VideoFrame, image: *ImageBuffer) !void {
     const y_data = video_frame.getPlane(0) orelse return error.InvalidData;
     const uv_data = video_frame.getPlane(1) orelse return error.InvalidData;
 
-    const y_stride = video_frame.strides[0];
-    const uv_stride = video_frame.strides[1];
+    const y_stride: usize = video_frame.strides[0];
+    const uv_stride: usize = video_frame.strides[1];
 
     const is_nv21 = video_frame.format == .nv21;
 
@@ -209,8 +235,11 @@ fn convertNvToRgb(video_frame: *const VideoFrame, image: *ImageBuffer) !void {
     while (y < image.height) : (y += 1) {
         var x: u32 = 0;
         while (x < image.width) : (x += 1) {
-            const y_val = @as(i32, y_data[y * y_stride + x]);
-            const uv_offset = (y >> 1) * uv_stride + (x & ~@as(u32, 1));
+            const y_idx = @as(usize, y) * y_stride + x;
+            const uv_offset = @as(usize, y >> 1) * uv_stride + (x & ~@as(u32, 1));
+            if (y_idx >= y_data.len or uv_offset + 1 >= uv_data.len) continue;
+
+            const y_val = @as(i32, y_data[y_idx]);
 
             const u_val: i32 = if (is_nv21)
                 @as(i32, uv_data[uv_offset + 1]) - 128
@@ -240,14 +269,18 @@ fn convertRgbToYuv(image: *const ImageBuffer, video_frame: *VideoFrame) !void {
     const u_data = video_frame.getPlane(1) orelse return error.InvalidData;
     const v_data = video_frame.getPlane(2) orelse return error.InvalidData;
 
-    const y_stride = video_frame.strides[0];
-    const u_stride = video_frame.strides[1];
-    const v_stride = video_frame.strides[2];
+    const y_stride: usize = video_frame.strides[0];
+    const u_stride: usize = video_frame.strides[1];
+    const v_stride: usize = video_frame.strides[2];
 
-    const chroma_shift: u5 = switch (video_frame.format) {
-        .yuv420p => 1,
-        .yuv422p => 1,
+    const shift_x: u5 = switch (video_frame.format) {
+        .yuv420p, .yuv422p => 1,
         .yuv444p => 0,
+        else => 1,
+    };
+    const shift_y: u5 = switch (video_frame.format) {
+        .yuv420p => 1,
+        .yuv422p, .yuv444p => 0,
         else => 1,
     };
 
@@ -256,21 +289,29 @@ fn convertRgbToYuv(image: *const ImageBuffer, video_frame: *VideoFrame) !void {
         var x: u32 = 0;
         while (x < image.width) : (x += 1) {
             const pixel = image.getPixel(x, y);
+            if (pixel.len < 3) continue;
             const r = @as(i32, pixel[0]);
             const g = @as(i32, pixel[1]);
             const b = @as(i32, pixel[2]);
 
             // BT.709 RGB to YUV
-            const y_val = ((r * 66 + g * 129 + b * 25 + 128) >> 8) + 16;
-            y_data[y * y_stride + x] = @intCast(std.math.clamp(y_val, 16, 235));
+            const y_idx = @as(usize, y) * y_stride + x;
+            if (y_idx < y_data.len) {
+                const y_val = ((r * 66 + g * 129 + b * 25 + 128) >> 8) + 16;
+                y_data[y_idx] = @intCast(std.math.clamp(y_val, 16, 235));
+            }
 
             // Subsample chroma
-            if ((x & ((@as(u32, 1) << chroma_shift) - 1)) == 0 and (y & ((@as(u32, 1) << chroma_shift) - 1)) == 0) {
-                const u_val = ((-r * 38 - g * 74 + b * 112 + 128) >> 8) + 128;
-                const v_val = ((r * 112 - g * 94 - b * 18 + 128) >> 8) + 128;
+            if ((x & ((@as(u32, 1) << shift_x) - 1)) == 0 and (y & ((@as(u32, 1) << shift_y) - 1)) == 0) {
+                const u_idx = @as(usize, y >> shift_y) * u_stride + (x >> shift_x);
+                const v_idx = @as(usize, y >> shift_y) * v_stride + (x >> shift_x);
+                if (u_idx < u_data.len and v_idx < v_data.len) {
+                    const u_val = ((-r * 38 - g * 74 + b * 112 + 128) >> 8) + 128;
+                    const v_val = ((r * 112 - g * 94 - b * 18 + 128) >> 8) + 128;
 
-                u_data[(y >> chroma_shift) * u_stride + (x >> chroma_shift)] = @intCast(std.math.clamp(u_val, 16, 240));
-                v_data[(y >> chroma_shift) * v_stride + (x >> chroma_shift)] = @intCast(std.math.clamp(v_val, 16, 240));
+                    u_data[u_idx] = @intCast(std.math.clamp(u_val, 16, 240));
+                    v_data[v_idx] = @intCast(std.math.clamp(v_val, 16, 240));
+                }
             }
         }
     }
@@ -399,6 +440,8 @@ pub fn rawDataToVideoFrame(
     target_format: types.PixelFormat,
     denormalize: bool,
 ) !VideoFrame {
+    if (raw.channels == 0 or raw.channels > 4) return error.InvalidChannels;
+
     // Create intermediate RGB image
     const img_format: ImageBuffer.ImageFormat = if (raw.channels == 1)
         .gray8
@@ -414,7 +457,7 @@ pub fn rawDataToVideoFrame(
     while (y < raw.height) : (y += 1) {
         var x: u32 = 0;
         while (x < raw.width) : (x += 1) {
-            var pixel: [4]u8 = undefined;
+            var pixel: [4]u8 = .{ 0, 0, 0, 255 };
 
             var c: u8 = 0;
             while (c < raw.channels) : (c += 1) {
@@ -422,10 +465,13 @@ pub fn rawDataToVideoFrame(
                 if (denormalize) {
                     value *= 255.0;
                 }
-                pixel[c] = @intFromFloat(std.math.clamp(value, 0, 255));
+                pixel[c] = if (std.math.isFinite(value))
+                    @intFromFloat(std.math.clamp(value, 0.0, 255.0))
+                else
+                    0;
             }
 
-            image.setPixel(x, y, pixel[0..raw.channels]);
+            image.setPixel(x, y, pixel[0..@max(raw.channels, @as(u8, if (img_format == .rgba32) 4 else raw.channels))]);
         }
     }
 
@@ -453,8 +499,11 @@ pub const AudioBuffer = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, num_samples: u64, channels: u8, sample_rate: u32, layout: ChannelLayout) !Self {
-        const total_samples = num_samples * channels;
-        const samples = try allocator.alloc(f32, @intCast(total_samples));
+        if (channels == 0) return error.InvalidChannels;
+        const total_samples_u64 = std.math.mul(u64, num_samples, channels) catch return error.Overflow;
+        if (total_samples_u64 > std.math.maxInt(usize) / @sizeOf(f32)) return error.Overflow;
+        const total_samples: usize = @intCast(total_samples_u64);
+        const samples = try allocator.alloc(f32, total_samples);
         @memset(samples, 0);
 
         return .{
@@ -498,9 +547,11 @@ pub const AudioBuffer = struct {
 
     /// Get channel data slice (planar layout only)
     pub fn getChannelSlice(self: *Self, channel: u8) ?[]f32 {
-        if (self.layout != .planar) return null;
-        const start = @as(usize, channel) * @as(usize, @intCast(self.num_samples));
-        const end = start + @as(usize, @intCast(self.num_samples));
+        if (self.layout != .planar or channel >= self.channels) return null;
+        const count: usize = @intCast(self.num_samples);
+        const start = @as(usize, channel) * count;
+        const end = start + count;
+        if (end > self.samples.len) return null;
         return self.samples[start..end];
     }
 };
@@ -607,4 +658,16 @@ test "AudioBuffer basic operations" {
 
     const duration = buffer.getDurationSeconds();
     try std.testing.expectApproxEqAbs(@as(f64, 1000.0 / 44100.0), duration, 0.0001);
+    try std.testing.expect(buffer.getChannelSlice(5) == null);
+    try std.testing.expectError(error.InvalidChannels, AudioBuffer.init(allocator, 10, 0, 48000, .planar));
+
+    // Guard NaN in RawFrameData -> VideoFrame conversion and yuv422p subsampling
+    var raw = try RawFrameData.init(allocator, 4, 4, 3, .hwc);
+    defer raw.deinit();
+    raw.set(0, 0, 0, std.math.nan(f32));
+    var vf = try rawDataToVideoFrame(allocator, &raw, .yuv422p, true);
+    defer vf.deinit();
+    var img = try videoFrameToImage(allocator, &vf);
+    defer img.deinit();
+    try std.testing.expectEqual(@as(u32, 4), img.width);
 }

@@ -87,10 +87,11 @@ pub const AudioDescriptionTrack = struct {
     }
 
     pub fn setDescription(self: *Self, desc: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, desc);
         if (self.info.description) |old| {
             self.allocator.free(old);
         }
-        self.info.description = try self.allocator.dupe(u8, desc);
+        self.info.description = dup;
     }
 
     pub fn setTimingOffset(self: *Self, offset_ms: i32) void {
@@ -203,26 +204,26 @@ pub const CaptionHandler = struct {
         var offset: usize = 0;
         while (offset < sei_data.len) {
             // Parse SEI payload type
-            var payload_type: u32 = 0;
+            var payload_type: usize = 0;
             while (offset < sei_data.len and sei_data[offset] == 0xFF) {
-                payload_type += 255;
+                payload_type = std.math.add(usize, payload_type, 255) catch return;
                 offset += 1;
             }
             if (offset >= sei_data.len) break;
-            payload_type += sei_data[offset];
+            payload_type = std.math.add(usize, payload_type, sei_data[offset]) catch return;
             offset += 1;
 
             // Parse SEI payload size
-            var payload_size: u32 = 0;
+            var payload_size: usize = 0;
             while (offset < sei_data.len and sei_data[offset] == 0xFF) {
-                payload_size += 255;
+                payload_size = std.math.add(usize, payload_size, 255) catch return;
                 offset += 1;
             }
             if (offset >= sei_data.len) break;
-            payload_size += sei_data[offset];
+            payload_size = std.math.add(usize, payload_size, sei_data[offset]) catch return;
             offset += 1;
 
-            if (offset + payload_size > sei_data.len) break;
+            if (payload_size > sei_data.len - offset) break;
 
             // Check for caption payload types
             if (payload_type == 4) {
@@ -438,10 +439,11 @@ pub const SignLanguageTrack = struct {
     }
 
     pub fn setInterpreterName(self: *Self, name: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, name);
         if (self.info.interpreter_name) |old| {
             self.allocator.free(old);
         }
-        self.info.interpreter_name = try self.allocator.dupe(u8, name);
+        self.info.interpreter_name = dup;
     }
 
     /// Calculate overlay rectangle based on frame dimensions
@@ -452,16 +454,16 @@ pub const SignLanguageTrack = struct {
             .large => 0.35,
         };
 
-        const w: u32 = @intFromFloat(@as(f32, @floatFromInt(frame_width)) * size_factor);
-        const h: u32 = @intFromFloat(@as(f32, @floatFromInt(frame_height)) * size_factor);
+        const w: u32 = @min(frame_width, @as(u32, @intFromFloat(@as(f32, @floatFromInt(frame_width)) * size_factor)));
+        const h: u32 = @min(frame_height, @as(u32, @intFromFloat(@as(f32, @floatFromInt(frame_height)) * size_factor)));
         const margin: u32 = 10;
 
         const pos: struct { x: u32, y: u32 } = switch (self.info.position) {
-            .top_left => .{ .x = margin, .y = margin },
-            .top_right => .{ .x = frame_width - w - margin, .y = margin },
-            .bottom_left => .{ .x = margin, .y = frame_height - h - margin },
-            .bottom_right => .{ .x = frame_width - w - margin, .y = frame_height - h - margin },
-            .center_right => .{ .x = frame_width - w - margin, .y = (frame_height - h) / 2 },
+            .top_left => .{ .x = @min(margin, frame_width -| w), .y = @min(margin, frame_height -| h) },
+            .top_right => .{ .x = (frame_width -| w) -| margin, .y = @min(margin, frame_height -| h) },
+            .bottom_left => .{ .x = @min(margin, frame_width -| w), .y = (frame_height -| h) -| margin },
+            .bottom_right => .{ .x = (frame_width -| w) -| margin, .y = (frame_height -| h) -| margin },
+            .center_right => .{ .x = (frame_width -| w) -| margin, .y = (frame_height -| h) / 2 },
         };
 
         return .{ .x = pos.x, .y = pos.y, .w = w, .h = h };
@@ -645,4 +647,22 @@ test "CaptionHandler exports WebVTT" {
     try std.testing.expect(std.mem.startsWith(u8, vtt, "WEBVTT\n\n"));
     try std.testing.expect(std.mem.indexOf(u8, vtt, "00:00:01.250 --> 00:00:04.500") != null);
     try std.testing.expect(std.mem.indexOf(u8, vtt, "Hello captions") != null);
+}
+
+test "SignLanguageTrack small frame and CaptionHandler SEI extraction are bounds-safe" {
+    const allocator = std.testing.allocator;
+    var track = SignLanguageTrack.init(allocator, 3);
+    defer track.deinit();
+    track.setPosition(.bottom_right);
+    const tiny_rect = track.getOverlayRect(4, 4);
+    try std.testing.expect(tiny_rect.x + tiny_rect.w <= 4);
+    try std.testing.expect(tiny_rect.y + tiny_rect.h <= 4);
+
+    var ch = CaptionHandler.init(allocator);
+    defer ch.deinit();
+    // Payload type 4, size 12: B5 00 31 "GA94" cc_count=1 valid=1 type=0 'H' 'i'
+    const sei = [_]u8{ 0x04, 12, 0xB5, 0x00, 0x31, 'G', 'A', '9', '4', 0x01, 0x04, 'H', 'i', 0x00 };
+    try ch.extractFromSei(&sei, 500);
+    try std.testing.expectEqual(@as(usize, 1), ch.getCues().len);
+    try std.testing.expectEqualStrings("Hi", ch.getCues()[0].text);
 }
