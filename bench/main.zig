@@ -60,6 +60,27 @@ fn benchScaleBilinear() void {
     sink +%= dst.data[0];
 }
 
+fn benchScaleBicubic() void {
+    const filter = video.ScaleFilter.init(bench_alloc, SCALE_DST_W, SCALE_DST_H, .bicubic);
+    var dst = filter.apply(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
+fn benchColorFilter() void {
+    const filter = video.ColorFilter.init(bench_alloc, .{ .brightness = 0.05, .contrast = 1.1, .saturation = 1.25, .gamma = 1.1 });
+    var dst = filter.apply(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
+fn benchGaussianBlur5x5() void {
+    const filter = video.BlurFilter.init(bench_alloc, 3);
+    var dst = filter.applyGaussian(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
 fn benchMjpegEncode() void {
     const enc = video.MjpegEncoder.init(bench_alloc, .{ .quality = 85, .chroma_subsampling = .yuv420 });
     const bytes = enc.encodeRgb24(&mjpeg_rgb, MJPEG_W, MJPEG_H) catch return;
@@ -205,6 +226,9 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("yuv420p->rgb24 640x360 BT.709", benchYuv420ToRgb);
     try suite.add("rgb24->yuv420p 640x360 BT.709", benchRgbToYuv420);
     try suite.add("scale bilinear 320x180->160x90 RGBA", benchScaleBilinear);
+    try suite.add("scale bicubic 320x180->160x90 RGBA", benchScaleBicubic);
+    try suite.add("color filter 320x180 RGBA (sat+gamma)", benchColorFilter);
+    try suite.add("gaussian blur 5x5 320x180 RGBA", benchGaussianBlur5x5);
     try suite.add("mjpeg encode 320x240 q85", benchMjpegEncode);
     try suite.add("mjpeg decode 320x240", benchMjpegDecode);
     try suite.add("probe mp4 header", benchProbeMp4);

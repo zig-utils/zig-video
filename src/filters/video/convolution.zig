@@ -188,44 +188,85 @@ pub const ConvolutionFilter = struct {
                 const kh = self.kernel.height;
                 const kw_half = kw / 2;
                 const kh_half = kh / 2;
+                const div = if (std.math.isFinite(self.kernel.divisor) and self.kernel.divisor != 0) self.kernel.divisor else 1;
+                const inv_div: f32 = 1.0 / div;
+                const bias = self.kernel.bias;
 
-                for (0..input.height) |y| {
-                    for (0..input.width) |x| {
-                        for (0..bytes_per_pixel) |ch| {
-                            // Skip alpha channel
-                            if (bytes_per_pixel == 4 and ch == 3) {
-                                const offset = y * dst_stride + x * bytes_per_pixel + ch;
-                                const src_offset = y * src_stride + x * bytes_per_pixel + ch;
-                                if (offset < dst.len and src_offset < src.len) {
-                                    dst[offset] = src[src_offset];
-                                }
-                                continue;
-                            }
+                const max_src_row_need = @as(usize, input.width) * bytes_per_pixel;
+                const src_bounds_ok = (@as(usize, input.height) - 1) * src_stride + max_src_row_need <= src.len;
+                const dst_bounds_ok = (@as(usize, input.height) - 1) * dst_stride + max_src_row_need <= dst.len;
 
-                            var sum: f32 = 0;
+                if (bytes_per_pixel == 4 and src_bounds_ok and dst_bounds_ok) {
+                    const Vec4f = @Vector(4, f32);
+                    const zero4: Vec4f = @splat(0.0);
+                    const max4: Vec4f = @splat(255.0);
+                    const v_inv_div: Vec4f = @splat(inv_div);
+                    const v_bias: Vec4f = @splat(bias);
+                    const max_y_i: i64 = @as(i64, @intCast(input.height)) - 1;
+                    const max_x_i: i64 = @as(i64, @intCast(input.width)) - 1;
 
+                    for (0..input.height) |y| {
+                        const dst_row = dst[y * dst_stride ..];
+                        const src_row_self = src[y * src_stride ..];
+                        for (0..input.width) |x| {
+                            var acc: Vec4f = zero4;
                             for (0..kh) |ky| {
+                                const sy = @as(i64, @intCast(y)) + @as(i64, @intCast(ky)) - @as(i64, @intCast(kh_half));
+                                const csy: usize = @intCast(@max(0, @min(max_y_i, sy)));
+                                const s_row = src[csy * src_stride ..];
                                 for (0..kw) |kx| {
-                                    const sy = @as(i64, @intCast(y)) + @as(i64, @intCast(ky)) - @as(i64, @intCast(kh_half));
+                                    const w = self.kernel.get(kx, ky);
+                                    if (w == 0) continue;
                                     const sx = @as(i64, @intCast(x)) + @as(i64, @intCast(kx)) - @as(i64, @intCast(kw_half));
+                                    const csx: usize = @intCast(@max(0, @min(max_x_i, sx)));
+                                    const px: Vec4f = @floatFromInt(@as(@Vector(4, u8), s_row[csx * 4 ..][0..4].*));
+                                    acc += px * @as(Vec4f, @splat(w));
+                                }
+                            }
+                            const res = @max(zero4, @min(max4, @round(acc * v_inv_div + v_bias)));
+                            var out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(res));
+                            out_px[3] = src_row_self[x * 4 + 3];
+                            dst_row[x * 4 ..][0..4].* = out_px;
+                        }
+                    }
+                } else {
+                    for (0..input.height) |y| {
+                        for (0..input.width) |x| {
+                            for (0..bytes_per_pixel) |ch| {
+                                // Skip alpha channel
+                                if (bytes_per_pixel == 4 and ch == 3) {
+                                    const offset = y * dst_stride + x * bytes_per_pixel + ch;
+                                    const src_offset = y * src_stride + x * bytes_per_pixel + ch;
+                                    if (offset < dst.len and src_offset < src.len) {
+                                        dst[offset] = src[src_offset];
+                                    }
+                                    continue;
+                                }
 
-                                    // Clamp to image bounds
-                                    const csy: usize = @intCast(@max(0, @min(@as(i64, @intCast(input.height)) - 1, sy)));
-                                    const csx: usize = @intCast(@max(0, @min(@as(i64, @intCast(input.width)) - 1, sx)));
+                                var sum: f32 = 0;
 
-                                    const src_offset = csy * src_stride + csx * bytes_per_pixel + ch;
-                                    if (src_offset < src.len) {
-                                        const pixel: f32 = @floatFromInt(src[src_offset]);
-                                        sum += pixel * self.kernel.get(kx, ky);
+                                for (0..kh) |ky| {
+                                    for (0..kw) |kx| {
+                                        const sy = @as(i64, @intCast(y)) + @as(i64, @intCast(ky)) - @as(i64, @intCast(kh_half));
+                                        const sx = @as(i64, @intCast(x)) + @as(i64, @intCast(kx)) - @as(i64, @intCast(kw_half));
+
+                                        // Clamp to image bounds
+                                        const csy: usize = @intCast(@max(0, @min(@as(i64, @intCast(input.height)) - 1, sy)));
+                                        const csx: usize = @intCast(@max(0, @min(@as(i64, @intCast(input.width)) - 1, sx)));
+
+                                        const src_offset = csy * src_stride + csx * bytes_per_pixel + ch;
+                                        if (src_offset < src.len) {
+                                            const pixel: f32 = @floatFromInt(src[src_offset]);
+                                            sum += pixel * self.kernel.get(kx, ky);
+                                        }
                                     }
                                 }
-                            }
 
-                            const div = if (std.math.isFinite(self.kernel.divisor) and self.kernel.divisor != 0) self.kernel.divisor else 1;
-                            const result = sum / div + self.kernel.bias;
-                            const dst_offset = y * dst_stride + x * bytes_per_pixel + ch;
-                            if (dst_offset < dst.len) {
-                                dst[dst_offset] = clampU8(result);
+                                const result = sum * inv_div + bias;
+                                const dst_offset = y * dst_stride + x * bytes_per_pixel + ch;
+                                if (dst_offset < dst.len) {
+                                    dst[dst_offset] = clampU8(result);
+                                }
                             }
                         }
                     }
@@ -268,13 +309,98 @@ pub const BlurFilter = struct {
         };
     }
 
+    /// Exact separable 1D-H + 1D-V SIMD convolution for packed 4-byte RGBA/BGRA frames.
+    /// Keeps float intermediate sums so `(sum_h * sum_v) / (div^2)` matches 2D convolution.
+    fn applySeparableRgba(self: *const Self, input: *const VideoFrame, weights: []const f32, inv_div_sq: f32) !VideoFrame {
+        var output = try VideoFrame.init(self.allocator, input.width, input.height, input.format);
+        errdefer output.deinit();
+
+        const w: usize = input.width;
+        const h: usize = input.height;
+        const src = input.getPlane(0).?;
+        const dst = output.getPlane(0).?;
+        const src_stride: usize = input.strides[0];
+        const dst_stride: usize = output.strides[0];
+        const half: i64 = @intCast(weights.len / 2);
+        const max_x_i: i64 = @as(i64, @intCast(w)) - 1;
+        const max_y_i: i64 = @as(i64, @intCast(h)) - 1;
+
+        const Vec4f = @Vector(4, f32);
+        const zero4: Vec4f = @splat(0.0);
+        const max4: Vec4f = @splat(255.0);
+        const v_inv: Vec4f = @splat(inv_div_sq);
+
+        const tmp = try self.allocator.alloc(Vec4f, w * h);
+        defer self.allocator.free(tmp);
+
+        // Horizontal 1D pass
+        for (0..h) |y| {
+            const s_row = src[y * src_stride ..];
+            const t_row = tmp[y * w ..];
+            for (0..w) |x| {
+                var acc: Vec4f = zero4;
+                for (weights, 0..) |wt, k| {
+                    const sx = @as(i64, @intCast(x)) + @as(i64, @intCast(k)) - half;
+                    const csx: usize = @intCast(@max(0, @min(max_x_i, sx)));
+                    const px: Vec4f = @floatFromInt(@as(@Vector(4, u8), s_row[csx * 4 ..][0..4].*));
+                    acc += px * @as(Vec4f, @splat(wt));
+                }
+                t_row[x] = acc;
+            }
+        }
+
+        // Vertical 1D pass
+        for (0..h) |y| {
+            const d_row = dst[y * dst_stride ..];
+            const s_row = src[y * src_stride ..];
+            for (0..w) |x| {
+                var acc: Vec4f = zero4;
+                for (weights, 0..) |wt, k| {
+                    const sy = @as(i64, @intCast(y)) + @as(i64, @intCast(k)) - half;
+                    const csy: usize = @intCast(@max(0, @min(max_y_i, sy)));
+                    acc += tmp[csy * w + x] * @as(Vec4f, @splat(wt));
+                }
+                const res = @max(zero4, @min(max4, @round(acc * v_inv)));
+                var out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(res));
+                out_px[3] = s_row[x * 4 + 3];
+                d_row[x * 4 ..][0..4].* = out_px;
+            }
+        }
+
+        output.pts = input.pts;
+        output.duration = input.duration;
+        return output;
+    }
+
+    fn canUseSeparableRgba(input: *const VideoFrame) bool {
+        if (input.width == 0 or input.height == 0) return false;
+        if (getBytesPerPixel(input.format) != 4) return false;
+        const src = input.getPlane(0) orelse return false;
+        const need = (@as(usize, input.height) - 1) * @as(usize, input.strides[0]) + @as(usize, input.width) * 4;
+        return need <= src.len;
+    }
+
     /// Apply box blur
     pub fn apply(self: *const Self, input: *const VideoFrame) !VideoFrame {
-        const kernel = switch (self.radius) {
-            1, 2 => Kernels.box_blur_3x3,
-            else => Kernels.box_blur_5x5,
-        };
+        const use_3x3 = self.radius <= 2;
+        if (canUseSeparableRgba(input)) {
+            const w3 = [_]f32{ 1, 1, 1 };
+            const w5 = [_]f32{ 1, 1, 1, 1, 1 };
+            const weights: []const f32 = if (use_3x3) &w3 else &w5;
+            const inv_div_sq: f32 = if (use_3x3) 1.0 / 9.0 else 1.0 / 25.0;
 
+            var result = try self.applySeparableRgba(input, weights, inv_div_sq);
+            errdefer result.deinit();
+            const iterations = (self.radius - 1) / 2;
+            for (0..iterations) |_| {
+                const next = try self.applySeparableRgba(&result, weights, inv_div_sq);
+                result.deinit();
+                result = next;
+            }
+            return result;
+        }
+
+        const kernel = if (use_3x3) Kernels.box_blur_3x3 else Kernels.box_blur_5x5;
         var filter = ConvolutionFilter.init(self.allocator, kernel);
 
         // Apply multiple times for larger radius
@@ -293,11 +419,14 @@ pub const BlurFilter = struct {
 
     /// Apply Gaussian blur
     pub fn applyGaussian(self: *const Self, input: *const VideoFrame) !VideoFrame {
-        const kernel = switch (self.radius) {
-            1, 2 => Kernels.gaussian_blur_3x3,
-            else => Kernels.gaussian_blur_5x5,
-        };
+        const use_3x3 = self.radius <= 2;
+        if (canUseSeparableRgba(input)) {
+            const w3 = [_]f32{ 1, 2, 1 };
+            const w5 = [_]f32{ 1, 4, 6, 4, 1 };
+            return self.applySeparableRgba(input, if (use_3x3) &w3 else &w5, if (use_3x3) 1.0 / 16.0 else 1.0 / 256.0);
+        }
 
+        const kernel = if (use_3x3) Kernels.gaussian_blur_3x3 else Kernels.gaussian_blur_5x5;
         var filter = ConvolutionFilter.init(self.allocator, kernel);
         return try filter.apply(input);
     }
@@ -491,4 +620,42 @@ test "ConvolutionFilter guards NaN divisor, NaN bias, and short kernel data" {
     var frame_out = try filter.apply(&frame_in);
     defer frame_out.deinit();
     try std.testing.expectEqual(@as(u8, 128), frame_out.data[3]);
+}
+
+test "Separable RGBA BlurFilter matches 2D RGB24 ConvolutionFilter bit-exact" {
+    const allocator = std.testing.allocator;
+    var rgba = try VideoFrame.init(allocator, 11, 9, .rgba32);
+    defer rgba.deinit();
+    var rgb = try VideoFrame.init(allocator, 11, 9, .rgb24);
+    defer rgb.deinit();
+
+    for (0..9) |y| {
+        for (0..11) |x| {
+            const px = [4]u8{
+                @intCast((x * 23 + y * 11) % 256),
+                @intCast((y * 29 + x * 7 + 15) % 256),
+                @intCast((x * 13 + y * 19 + 80) % 256),
+                213,
+            };
+            rgba.setPixelRGBA(@intCast(x), @intCast(y), px);
+            rgb.setPixelRGBA(@intCast(x), @intCast(y), px);
+        }
+    }
+
+    const blur5 = BlurFilter.init(allocator, 3);
+    var g_rgba = try blur5.applyGaussian(&rgba);
+    defer g_rgba.deinit();
+    var g_rgb = try blur5.applyGaussian(&rgb);
+    defer g_rgb.deinit();
+
+    for (0..9) |y| {
+        for (0..11) |x| {
+            const p4 = g_rgba.getPixelRGBA(@intCast(x), @intCast(y)).?;
+            const p3 = g_rgb.getPixelRGBA(@intCast(x), @intCast(y)).?;
+            try std.testing.expectEqual(p3[0], p4[0]);
+            try std.testing.expectEqual(p3[1], p4[1]);
+            try std.testing.expectEqual(p3[2], p4[2]);
+            try std.testing.expectEqual(@as(u8, 213), p4[3]);
+        }
+    }
 }

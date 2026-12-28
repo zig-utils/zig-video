@@ -344,37 +344,106 @@ pub const ScaleFilter = struct {
                 const src_stride = @as(usize, input.strides[0]);
                 const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
+                if (input.width == 0 or input.height == 0) return output;
 
-                for (0..self.height) |dst_y| {
-                    const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
-                    const src_y_int: i32 = @intFromFloat(@floor(src_yf));
-                    const y_frac = src_yf - @floor(src_yf);
+                const max_src_x_i: i32 = @as(i32, @intCast(input.width)) - 1;
+                const max_src_y_i: i32 = @as(i32, @intCast(input.height)) - 1;
 
-                    for (0..self.width) |dst_x| {
-                        const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
-                        const src_x_int: i32 = @intFromFloat(@floor(src_xf));
-                        const x_frac = src_xf - @floor(src_xf);
+                // Precompute 4-tap horizontal indices and Catmull-Rom weights once for all rows
+                const XTap = struct { idx: [4]usize, w: [4]f32 };
+                const x_table = try self.allocator.alloc(XTap, self.width);
+                defer self.allocator.free(x_table);
+                for (0..self.width) |dst_x| {
+                    const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
+                    const src_x_int: i32 = @intFromFloat(@floor(src_xf));
+                    const x_frac = src_xf - @floor(src_xf);
+                    var tap: XTap = undefined;
+                    inline for (0..4) |i| {
+                        tap.idx[i] = @intCast(clamp(src_x_int - 1 + @as(i32, @intCast(i)), 0, max_src_x_i));
+                        tap.w[i] = cubicWeight(@as(f32, @floatFromInt(i)) - 1.0 - x_frac);
+                    }
+                    x_table[dst_x] = tap;
+                }
 
-                        for (0..bytes_per_pixel) |ch| {
-                            var result: f32 = 0;
+                const max_src_row_need = @as(usize, input.width) * bytes_per_pixel;
+                const max_dst_row_need = @as(usize, self.width) * bytes_per_pixel;
+                const src_bounds_ok = (@as(usize, input.height) - 1) * src_stride + max_src_row_need <= src_plane.len;
+                const dst_bounds_ok = (@as(usize, self.height) - 1) * dst_stride + max_dst_row_need <= dst_plane.len;
 
-                            // 4x4 kernel
-                            for (0..4) |j| {
-                                const y_idx = clamp(src_y_int - 1 + @as(i32, @intCast(j)), 0, @as(i32, @intCast(input.height)) - 1);
-                                const wy = cubicWeight(@as(f32, @floatFromInt(j)) - 1 - y_frac);
+                if (bytes_per_pixel == 4 and src_bounds_ok and dst_bounds_ok) {
+                    // SIMD 4-channel Catmull-Rom bicubic kernel
+                    const Vec4f = @Vector(4, f32);
+                    const zero4: Vec4f = @splat(0.0);
+                    const max4: Vec4f = @splat(255.0);
 
-                                for (0..4) |i| {
-                                    const x_idx = clamp(src_x_int - 1 + @as(i32, @intCast(i)), 0, @as(i32, @intCast(input.width)) - 1);
-                                    const wx = cubicWeight(@as(f32, @floatFromInt(i)) - 1 - x_frac);
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y_int: i32 = @intFromFloat(@floor(src_yf));
+                        const y_frac = src_yf - @floor(src_yf);
 
-                                    const pixel = getPixel(src_plane, @intCast(x_idx), @intCast(y_idx), src_stride, bytes_per_pixel, ch);
-                                    result += pixel * wx * wy;
-                                }
+                        var rows: [4][]const u8 = undefined;
+                        var wy_v: [4]Vec4f = undefined;
+                        inline for (0..4) |j| {
+                            const y_idx: usize = @intCast(clamp(src_y_int - 1 + @as(i32, @intCast(j)), 0, max_src_y_i));
+                            rows[j] = src_plane[y_idx * src_stride ..];
+                            wy_v[j] = @splat(cubicWeight(@as(f32, @floatFromInt(j)) - 1.0 - y_frac));
+                        }
+                        const dst_row = dst_plane[dst_y * dst_stride ..];
+
+                        for (x_table, 0..) |xt, dst_x| {
+                            const wx0: Vec4f = @splat(xt.w[0]);
+                            const wx1: Vec4f = @splat(xt.w[1]);
+                            const wx2: Vec4f = @splat(xt.w[2]);
+                            const wx3: Vec4f = @splat(xt.w[3]);
+                            const o0 = xt.idx[0] * 4;
+                            const o1 = xt.idx[1] * 4;
+                            const o2 = xt.idx[2] * 4;
+                            const o3 = xt.idx[3] * 4;
+
+                            var acc: Vec4f = zero4;
+                            inline for (0..4) |j| {
+                                const r = rows[j];
+                                const p0: Vec4f = @floatFromInt(@as(@Vector(4, u8), r[o0..][0..4].*));
+                                const p1: Vec4f = @floatFromInt(@as(@Vector(4, u8), r[o1..][0..4].*));
+                                const p2: Vec4f = @floatFromInt(@as(@Vector(4, u8), r[o2..][0..4].*));
+                                const p3: Vec4f = @floatFromInt(@as(@Vector(4, u8), r[o3..][0..4].*));
+                                const row_sum = p0 * wx0 + p1 * wx1 + p2 * wx2 + p3 * wx3;
+                                acc += row_sum * wy_v[j];
                             }
 
-                            const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
-                            if (dst_offset < dst_plane.len) {
-                                dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                            const clamped = @max(zero4, @min(max4, @round(acc)));
+                            const out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(clamped));
+                            dst_row[dst_x * 4 ..][0..4].* = out_px;
+                        }
+                    }
+                } else {
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y_int: i32 = @intFromFloat(@floor(src_yf));
+                        const y_frac = src_yf - @floor(src_yf);
+
+                        var y_idx: [4]usize = undefined;
+                        var wy: [4]f32 = undefined;
+                        inline for (0..4) |j| {
+                            y_idx[j] = @intCast(clamp(src_y_int - 1 + @as(i32, @intCast(j)), 0, max_src_y_i));
+                            wy[j] = cubicWeight(@as(f32, @floatFromInt(j)) - 1.0 - y_frac);
+                        }
+
+                        for (x_table, 0..) |xt, dst_x| {
+                            for (0..bytes_per_pixel) |ch| {
+                                var result: f32 = 0;
+                                inline for (0..4) |j| {
+                                    var row_sum: f32 = 0;
+                                    inline for (0..4) |i| {
+                                        row_sum += getPixel(src_plane, xt.idx[i], y_idx[j], src_stride, bytes_per_pixel, ch) * xt.w[i];
+                                    }
+                                    result += row_sum * wy[j];
+                                }
+
+                                const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
+                                if (dst_offset < dst_plane.len) {
+                                    dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                }
                             }
                         }
                     }
@@ -651,4 +720,42 @@ test "Linear interpolation" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), lerp(0, 10, 0), 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), lerp(0, 10, 0.5), 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), lerp(0, 10, 1.0), 0.001);
+}
+
+test "SIMD bicubic RGBA matches RGB24 scalar path on identical color channels" {
+    const allocator = std.testing.allocator;
+    var rgba = try VideoFrame.init(allocator, 16, 12, .rgba32);
+    defer rgba.deinit();
+    var rgb = try VideoFrame.init(allocator, 16, 12, .rgb24);
+    defer rgb.deinit();
+
+    for (0..12) |y| {
+        for (0..16) |x| {
+            const px = [4]u8{
+                @intCast((x * 17 + y * 5) % 256),
+                @intCast((y * 23 + x * 3) % 256),
+                @intCast((x * 9 + y * 13 + 40) % 256),
+                255,
+            };
+            rgba.setPixelRGBA(@intCast(x), @intCast(y), px);
+            rgb.setPixelRGBA(@intCast(x), @intCast(y), px);
+        }
+    }
+
+    const filter = ScaleFilter.init(allocator, 8, 6, .bicubic);
+    var out_rgba = try filter.apply(&rgba);
+    defer out_rgba.deinit();
+    var out_rgb = try filter.apply(&rgb);
+    defer out_rgb.deinit();
+
+    for (0..6) |y| {
+        for (0..8) |x| {
+            const p4 = out_rgba.getPixelRGBA(@intCast(x), @intCast(y)).?;
+            const p3 = out_rgb.getPixelRGBA(@intCast(x), @intCast(y)).?;
+            try std.testing.expectEqual(p3[0], p4[0]);
+            try std.testing.expectEqual(p3[1], p4[1]);
+            try std.testing.expectEqual(p3[2], p4[2]);
+            try std.testing.expectEqual(@as(u8, 255), p4[3]);
+        }
+    }
 }
