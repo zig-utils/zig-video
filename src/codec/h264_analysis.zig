@@ -382,14 +382,24 @@ pub const ExpGolomb = struct {
         if (leading_zeros == 0) return 0;
 
         const value = try self.readBits(leading_zeros);
-        return ((@as(u32, 1) << @intCast(leading_zeros)) - 1) + value;
+        const base: u64 = (@as(u64, 1) << @intCast(leading_zeros)) - 1;
+        const result = base + value;
+        if (result > std.math.maxInt(u32)) return error.InvalidExpGolomb;
+        return @intCast(result);
     }
 
     /// Read signed exponential-Golomb code
     pub fn readSe(self: *ExpGolomb) !i32 {
         const code = try self.readUe();
-        const sign: i32 = if (code & 1 == 1) 1 else -1;
-        return sign * @as(i32, @intCast((@as(u64, code) + 1) >> 1));
+        if (code == 0) return 0;
+        const mag: u64 = (@as(u64, code) + 1) >> 1;
+        if (code & 1 == 1) {
+            if (mag > std.math.maxInt(i32)) return error.InvalidExpGolomb;
+            return @intCast(mag);
+        } else {
+            if (mag > @as(u64, std.math.maxInt(i32)) + 1) return error.InvalidExpGolomb;
+            return @intCast(-@as(i64, @intCast(mag)));
+        }
     }
 
     /// Skip emulation prevention bytes
@@ -453,10 +463,10 @@ pub const SpsParser = struct {
             }
 
             const bit_depth_luma_minus8 = try eg.readUe();
-            sps.bit_depth_luma = @truncate(bit_depth_luma_minus8 + 8);
+            sps.bit_depth_luma = @truncate(@min(bit_depth_luma_minus8, 247) + 8);
 
             const bit_depth_chroma_minus8 = try eg.readUe();
-            sps.bit_depth_chroma = @truncate(bit_depth_chroma_minus8 + 8);
+            sps.bit_depth_chroma = @truncate(@min(bit_depth_chroma_minus8, 247) + 8);
 
             sps.qpprime_y_zero_transform_bypass_flag = (try eg.readBit()) == 1;
             sps.seq_scaling_matrix_present_flag = (try eg.readBit()) == 1;
@@ -628,7 +638,7 @@ pub const SpsParser = struct {
         while (i < size) : (i += 1) {
             if (next_scale != 0) {
                 const delta_scale = try eg.readSe();
-                next_scale = @mod(last_scale + delta_scale + 256, 256);
+                next_scale = @intCast(@mod(@as(i64, last_scale) + @as(i64, delta_scale) + 256, 256));
             }
             last_scale = if (next_scale == 0) last_scale else next_scale;
         }
@@ -728,6 +738,7 @@ pub const SliceHeaderParser = struct {
         header.slice_type = @fromBackingInt(@intCast(@as(u3, @truncate(slice_type_val % 5))));
 
         header.pps_id = try eg.readUe();
+        if (sps.log2_max_frame_num_minus4 > 12) return error.InvalidNalData;
         header.frame_num = try eg.readBits(sps.log2_max_frame_num_minus4 + 4);
 
         if (!sps.frame_mbs_only_flag) {
@@ -749,6 +760,7 @@ pub const SliceHeaderParser = struct {
         }
 
         if (sps.pic_order_cnt_type == 0) {
+            if (sps.log2_max_pic_order_cnt_lsb_minus4 > 12) return error.InvalidNalData;
             header.pic_order_cnt_lsb = try eg.readBits(sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
             if (pps.bottom_field_pic_order_in_frame_present_flag and !header.field_pic_flag) {
                 header.delta_pic_order_cnt_bottom = try eg.readSe();

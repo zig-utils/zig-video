@@ -367,8 +367,9 @@ pub const VpsParser = struct {
 
         vps.sub_layer_ordering_info_present_flag = (try eg.readBit()) == 1;
 
-        const start_i = if (vps.sub_layer_ordering_info_present_flag) @as(u32, 0) else vps.max_sub_layers_minus1;
-        for (start_i..vps.max_sub_layers_minus1 + 1) |i| {
+        const start_i: usize = if (vps.sub_layer_ordering_info_present_flag) 0 else vps.max_sub_layers_minus1;
+        const end_i: usize = @as(usize, vps.max_sub_layers_minus1) + 1;
+        for (start_i..end_i) |i| {
             vps.max_dec_pic_buffering[i] = try eg.readUe();
             vps.max_num_reorder_pics[i] = try eg.readUe();
             vps.max_latency_increase[i] = try eg.readUe();
@@ -478,8 +479,9 @@ pub const SpsParser = struct {
         sps.log2_max_pic_order_cnt_lsb_minus4 = try eg.readUe();
 
         sps.sub_layer_ordering_info_present_flag = (try eg.readBit()) == 1;
-        const start_i = if (sps.sub_layer_ordering_info_present_flag) @as(u32, 0) else sps.max_sub_layers_minus1;
-        for (start_i..sps.max_sub_layers_minus1 + 1) |i| {
+        const start_i: usize = if (sps.sub_layer_ordering_info_present_flag) 0 else sps.max_sub_layers_minus1;
+        const end_i: usize = @as(usize, sps.max_sub_layers_minus1) + 1;
+        for (start_i..end_i) |i| {
             sps.max_dec_pic_buffering[i] = try eg.readUe();
             sps.max_num_reorder_pics[i] = try eg.readUe();
             sps.max_latency_increase[i] = try eg.readUe();

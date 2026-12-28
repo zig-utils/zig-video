@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.probeMemory(a, slice) catch {};
 
         // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 19) {
+        switch (i % 23) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -251,6 +251,86 @@ pub fn main(init: std.process.Init) !void {
                 if (video.nal_convert.addEmulationPrevention(slice, a)) |ep| {
                     a.free(ep);
                 } else |_| {}
+            },
+            19 => {
+                if (video.lut.parseCube(slice, a)) |res| {
+                    switch (res) {
+                        .lut_1d => |*l| {
+                            var lut = l.*;
+                            _ = lut.apply(0.5, 0.25, 0.75);
+                            lut.deinit();
+                        },
+                        .lut_3d => |*l| {
+                            var lut = l.*;
+                            _ = lut.apply(0.5, 0.25, 0.75);
+                            _ = lut.applyTetrahedral(0.5, 0.25, 0.75);
+                            lut.deinit();
+                        },
+                    }
+                } else |_| {}
+                if (video.lut.parse3dl(slice, a)) |l| {
+                    var lut = l;
+                    lut.deinit();
+                } else |_| {}
+                if (video.lut.parseCsp(slice, a)) |l| {
+                    var lut = l;
+                    lut.deinit();
+                } else |_| {}
+            },
+            20 => {
+                var mp4_ch = video.Mp4ChapterParser.init(slice, a);
+                if (mp4_ch.parse()) |ed| {
+                    var edition = ed;
+                    edition.deinit(a);
+                } else |_| {}
+                var mkv_ch = video.MkvChapterParser.init(slice, a);
+                if (mkv_ch.parse()) |eds| {
+                    var editions = eds;
+                    for (editions.items) |*e| e.deinit(a);
+                    editions.deinit(a);
+                } else |_| {}
+                _ = video.hdr.parseHdr10Plus(slice);
+                _ = video.hdr.parseDolbyVisionConfig(slice);
+                _ = video.hdr.parseMasteringDisplaySei(slice);
+                _ = video.hdr.parseContentLightLevelSei(slice);
+            },
+            21 => {
+                var dec608 = video.Cea608Decoder.init(a);
+                var pos: usize = 0;
+                while (pos + 1 < slice.len) : (pos += 2) {
+                    if (dec608.decode(slice[pos], slice[pos + 1]) catch null) |ev| {
+                        switch (ev) {
+                            .caption_ready => |txt| a.free(txt),
+                            else => {},
+                        }
+                    }
+                }
+                if (dec608.getDisplayedText()) |txt| a.free(txt) else |_| {}
+                _ = video.cea608.Line21Extractor.extractFromLine21(slice);
+                _ = video.cea608.Cea608UserData.extractFromUserData(slice);
+
+                var dec708 = video.Cea708Decoder.init(a);
+                if (dec708.decodePacket(slice)) |evs| {
+                    dec708.deinitEvents(evs);
+                } else |_| {}
+            },
+            22 => {
+                _ = video.subtitle_convert.detectFormat(slice);
+                if (video.subtitle_convert.convert(slice, .vtt, a)) |out| a.free(out) else |_| {}
+                if (video.rtp.SdpSession.parse(slice, a)) |s| {
+                    var sess = s;
+                    sess.deinit();
+                } else |_| {}
+                var h264_sps = video.SpsParser.init(a);
+                _ = h264_sps.parse(slice) catch {};
+                var h264_pps = video.PpsParser.init(a);
+                _ = h264_pps.parse(slice) catch {};
+                var hevc_vps = video.HevcVpsParser.init(a);
+                _ = hevc_vps.parse(slice) catch {};
+                var hevc_sps = video.HevcSpsParser.init(a);
+                _ = hevc_sps.parse(slice) catch {};
+                var hevc_pps = video.HevcPpsParser.init(a);
+                _ = hevc_pps.parse(slice) catch {};
             },
             else => unreachable,
         }

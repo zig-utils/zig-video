@@ -127,10 +127,12 @@ pub fn importSrt(data: []const u8, allocator: Allocator) !UniversalSubtitle {
     errdefer result.deinit(allocator);
 
     for (parser.cues.items) |cue| {
+        const text = try allocator.dupe(u8, cue.text);
+        errdefer allocator.free(text);
         try result.cues.append(allocator, .{
             .start_ms = cue.start_time,
             .end_ms = cue.end_time,
-            .text = try allocator.dupe(u8, cue.text),
+            .text = text,
         });
     }
 
@@ -147,10 +149,12 @@ pub fn importVtt(data: []const u8, allocator: Allocator) !UniversalSubtitle {
     errdefer result.deinit(allocator);
 
     for (parser.cues.items) |cue| {
+        const text = try allocator.dupe(u8, cue.text);
+        errdefer allocator.free(text);
         var ucue = UniversalCue{
             .start_ms = cue.start_time,
             .end_ms = cue.end_time,
-            .text = try allocator.dupe(u8, cue.text),
+            .text = text,
         };
 
         if (cue.settings.position) |pos| {
@@ -186,10 +190,14 @@ pub fn importAss(data: []const u8, allocator: Allocator) !UniversalSubtitle {
     errdefer result.deinit(allocator);
 
     for (parser.styles.items) |style| {
+        const name = try allocator.dupe(u8, style.name);
+        errdefer allocator.free(name);
+        const font_name = try allocator.dupe(u8, style.fontname);
+        errdefer allocator.free(font_name);
         try result.styles.append(allocator, .{
-            .name = try allocator.dupe(u8, style.name),
-            .font_name = try allocator.dupe(u8, style.fontname),
-            .font_size = @intFromFloat(@max(1.0, style.fontsize)),
+            .name = name,
+            .font_name = font_name,
+            .font_size = sanitizeFontSize(style.fontsize),
             .bold = style.bold,
             .italic = style.italic,
             .underline = style.underline,
@@ -204,11 +212,15 @@ pub fn importAss(data: []const u8, allocator: Allocator) !UniversalSubtitle {
     }
 
     for (parser.dialogues.items) |dialogue| {
+        const text = try allocator.dupe(u8, dialogue.text);
+        errdefer allocator.free(text);
+        const style_name = try allocator.dupe(u8, dialogue.style);
+        errdefer allocator.free(style_name);
         try result.cues.append(allocator, .{
             .start_ms = dialogue.start_time,
             .end_ms = dialogue.end_time,
-            .text = try allocator.dupe(u8, dialogue.text),
-            .style_name = try allocator.dupe(u8, dialogue.style),
+            .text = text,
+            .style_name = style_name,
         });
     }
 
@@ -229,9 +241,13 @@ pub fn importTtml(data: []const u8, allocator: Allocator) !UniversalSubtitle {
             std.fmt.parseInt(u16, std.mem.trimEnd(u8, fs, "pxpt%"), 10) catch 20
         else
             20;
+        const name = try allocator.dupe(u8, style.id);
+        errdefer allocator.free(name);
+        const font_name = if (style.font_family) |f| try allocator.dupe(u8, f) else null;
+        errdefer if (font_name) |f| allocator.free(f);
         try result.styles.append(allocator, .{
-            .name = try allocator.dupe(u8, style.id),
-            .font_name = if (style.font_family) |f| try allocator.dupe(u8, f) else null,
+            .name = name,
+            .font_name = font_name,
             .font_size = parsed_size,
             .bold = if (style.font_weight) |w| std.mem.eql(u8, w, "bold") else false,
             .italic = if (style.font_style) |s| std.mem.eql(u8, s, "italic") else false,
@@ -240,11 +256,15 @@ pub fn importTtml(data: []const u8, allocator: Allocator) !UniversalSubtitle {
     }
 
     for (parser.cues.items) |cue| {
+        const text = try allocator.dupe(u8, cue.text);
+        errdefer allocator.free(text);
+        const style_name = if (cue.style) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (style_name) |s| allocator.free(s);
         try result.cues.append(allocator, .{
             .start_ms = cue.start_time,
             .end_ms = cue.end_time,
-            .text = try allocator.dupe(u8, cue.text),
-            .style_name = if (cue.style) |s| try allocator.dupe(u8, s) else null,
+            .text = text,
+            .style_name = style_name,
         });
     }
 
@@ -301,11 +321,15 @@ pub fn exportAss(subtitle: *const UniversalSubtitle, allocator: Allocator) ![]u8
 
     if (subtitle.styles.items.len > 0) {
         for (subtitle.styles.items) |style| {
+            const name_copy = try allocator.dupe(u8, style.name);
+            errdefer allocator.free(name_copy);
+            const font_copy = try allocator.dupe(u8, style.font_name orelse "Arial");
+            errdefer allocator.free(font_copy);
             var ass_style = try ass.Style.default(allocator);
             allocator.free(ass_style.name);
             allocator.free(ass_style.fontname);
-            ass_style.name = try allocator.dupe(u8, style.name);
-            ass_style.fontname = try allocator.dupe(u8, style.font_name orelse "Arial");
+            ass_style.name = name_copy;
+            ass_style.fontname = font_copy;
             ass_style.fontsize = @floatFromInt(style.font_size);
             ass_style.bold = style.bold;
             ass_style.italic = style.italic;
@@ -316,7 +340,12 @@ pub fn exportAss(subtitle: *const UniversalSubtitle, allocator: Allocator) ![]u8
             try writer.addStyle(ass_style);
         }
     } else {
-        try writer.addStyle(try ass.Style.default(allocator));
+        const default_style = try ass.Style.default(allocator);
+        errdefer {
+            allocator.free(default_style.name);
+            allocator.free(default_style.fontname);
+        }
+        try writer.addStyle(default_style);
     }
 
     for (subtitle.cues.items) |cue| {
@@ -446,6 +475,11 @@ pub fn convert(data: []const u8, target: SubtitleFormat, allocator: Allocator) !
 // Helper Functions
 // ============================================================================
 
+fn sanitizeFontSize(size: f32) u16 {
+    if (!std.math.isFinite(size)) return 20;
+    return @intFromFloat(std.math.clamp(@round(size), 1.0, 65535.0));
+}
+
 fn parseColor(color_str: []const u8) u32 {
     // Handle common color formats
     if (color_str.len == 0) return 0xFFFFFFFF;
@@ -536,4 +570,31 @@ test "Universal cue structure" {
     try testing.expectEqual(@as(u64, 2000), cue.end_ms);
     try testing.expect(cue.bold);
     try testing.expectEqual(UniversalCue.HorizontalAlign.center, cue.align_h);
+}
+
+test "Subtitle cross-format round-trip conversion" {
+    const testing = std.testing;
+    const sample_srt = "1\n00:00:01,000 --> 00:00:03,500\nHello world\n";
+
+    const vtt_out = try srtToVtt(sample_srt, testing.allocator);
+    defer testing.allocator.free(vtt_out);
+    try testing.expect(std.mem.startsWith(u8, vtt_out, "WEBVTT"));
+    try testing.expect(std.mem.indexOf(u8, vtt_out, "Hello world") != null);
+
+    const ass_out = try vttToAss(vtt_out, testing.allocator);
+    defer testing.allocator.free(ass_out);
+    try testing.expect(std.mem.indexOf(u8, ass_out, "[Events]") != null);
+    try testing.expect(std.mem.indexOf(u8, ass_out, "Hello world") != null);
+
+    const ttml_out = try assToTtml(ass_out, testing.allocator);
+    defer testing.allocator.free(ttml_out);
+    try testing.expect(std.mem.indexOf(u8, ttml_out, "Hello world") != null);
+
+    const srt_out = try ttmlToSrt(ttml_out, testing.allocator);
+    defer testing.allocator.free(srt_out);
+    try testing.expect(std.mem.indexOf(u8, srt_out, "Hello world") != null);
+
+    try testing.expectEqual(@as(u16, 20), sanitizeFontSize(std.math.nan(f32)));
+    try testing.expectEqual(@as(u16, 65535), sanitizeFontSize(1e9));
+    try testing.expectEqual(@as(u16, 1), sanitizeFontSize(-50.0));
 }
