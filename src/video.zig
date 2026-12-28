@@ -381,6 +381,7 @@ pub const OpusChannelMappingFamily = opus.ChannelMappingFamily;
 
 pub const flac = @import("codecs/audio/flac.zig");
 pub const FlacReader = flac.FlacReader;
+pub const FlacDecodedFrame = flac.DecodedFrame;
 pub const FlacStreamInfo = flac.StreamInfo;
 pub const FlacMetadataBlockHeader = flac.MetadataBlockHeader;
 pub const FlacBlockType = flac.BlockType;

@@ -213,7 +213,11 @@ pub fn main(init: std.process.Init) !void {
             16 => {
                 if (video.FlacReader.init(a, slice)) |r| {
                     var reader = r;
-                    reader.deinit();
+                    defer reader.deinit();
+                    if (reader.decodeNextFrame() catch null) |f| {
+                        var frame = f;
+                        frame.deinit();
+                    }
                 } else |_| {}
                 if (video.FlacPicture.parse(a, slice)) |p| {
                     var pic = p;
