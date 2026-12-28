@@ -432,6 +432,8 @@ pub fn main(init: std.process.Init) !void {
                     var p = proj;
                     p.deinit(a);
                 } else |_| {}
+                if (video.remuxMemory(a, slice, .ts, .{})) |out| a.free(out) else |_| {}
+                if (video.remuxMemory(a, slice, .mp4, .{})) |out| a.free(out) else |_| {}
             },
             else => unreachable,
         }
