@@ -140,6 +140,7 @@ pub fn annexBToLengthPrefixed(
     length_size: u8,
     allocator: Allocator,
 ) ![]u8 {
+    if (length_size != 1 and length_size != 2 and length_size != 4) return error.InvalidLengthSize;
     var nals = try parseAnnexB(data, allocator);
     defer nals.deinit(allocator);
 

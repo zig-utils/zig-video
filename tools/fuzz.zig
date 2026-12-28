@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.probeMemory(a, slice) catch {};
 
         // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 23) {
+        switch (i % 26) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -331,6 +331,50 @@ pub fn main(init: std.process.Init) !void {
                 _ = hevc_sps.parse(slice) catch {};
                 var hevc_pps = video.HevcPpsParser.init(a);
                 _ = hevc_pps.parse(slice) catch {};
+            },
+            23 => {
+                var cenc = video.CencParser.init(slice, a);
+                if (cenc.parsePssh(slice)) |p| {
+                    var pssh = p;
+                    pssh.deinit(a);
+                } else |_| {}
+                _ = cenc.parseTenc(slice) catch {};
+                if (cenc.findPsshBoxes()) |boxes| {
+                    var list = boxes;
+                    for (list.items) |*b| b.deinit(a);
+                    list.deinit(a);
+                } else |_| {}
+                _ = video.drm.parseWidevineData(slice);
+                _ = video.drm.parsePlayReadyData(slice, a) catch {};
+            },
+            24 => {
+                _ = video.AvcFrameParser.getFrameType(slice);
+                _ = video.HevcFrameParser.getFrameType(slice);
+                _ = video.Mpeg2FrameParser.getFrameType(slice);
+                _ = video.Mpeg2FrameParser.findGopHeader(slice);
+                _ = video.Vp9SeekFrameParser.getFrameType(slice);
+                _ = video.Av1FrameParser.getFrameType(slice);
+                _ = video.Timecode.parse(slice);
+                _ = video.LtcFrame.decode(slice);
+            },
+            25 => {
+                if (video.parseAnnexB(slice, a)) |nals| {
+                    var list = nals;
+                    list.deinit(a);
+                } else |_| {}
+                if (video.parseLengthPrefixed(slice, 4, a)) |nals| {
+                    var list = nals;
+                    list.deinit(a);
+                } else |_| {}
+                if (video.annexBToLengthPrefixed(slice, 4, a)) |out| a.free(out) else |_| {}
+                if (video.lengthPrefixedToAnnexB(slice, 4, true, a)) |out| a.free(out) else |_| {}
+                if (video.nal_convert.removeEmulationPrevention(slice, a)) |out| a.free(out) else |_| {}
+                _ = video.extractParameterSets(slice, .h264, a) catch {};
+                _ = video.extractParameterSets(slice, .h265, a) catch {};
+                if (video.rtmp.RtmpUrl.parse(slice, a)) |u| {
+                    var url = u;
+                    url.deinit(a);
+                } else |_| {}
             },
             else => unreachable,
         }

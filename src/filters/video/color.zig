@@ -80,31 +80,35 @@ pub const ColorFilter = struct {
         return init(allocator, .{ .gamma = value });
     }
 
+    fn clampToU8(v: f32) u8 {
+        if (!std.math.isFinite(v)) return 0;
+        return @intFromFloat(@round(std.math.clamp(v, 0.0, 255.0)));
+    }
+
     fn buildLuts(self: *Self) void {
         const adj = &self.adjustment;
+        const contrast_val = if (std.math.isFinite(adj.contrast)) adj.contrast else 1.0;
+        const brightness_val = if (std.math.isFinite(adj.brightness)) adj.brightness else 0.0;
+        const gamma_val = if (std.math.isFinite(adj.gamma) and adj.gamma > 0.001) adj.gamma else 1.0;
 
         for (0..256) |i| {
             // Apply brightness and contrast
             var value = @as(f32, @floatFromInt(i));
 
             // Contrast (centered at 128)
-            value = (value - 128) * adj.contrast + 128;
+            value = (value - 128) * contrast_val + 128;
 
             // Brightness
-            value += adj.brightness * 255;
+            value += brightness_val * 255;
 
-            // Clamp
-            value = @max(0, @min(255, value));
-
-            self.lut[i] = @intFromFloat(@round(value));
+            self.lut[i] = clampToU8(value);
         }
 
         // Build gamma LUT separately
         for (0..256) |i| {
             var value = @as(f32, @floatFromInt(i)) / 255.0;
-            value = std.math.pow(f32, value, 1.0 / adj.gamma);
-            value = @max(0, @min(1, value)) * 255;
-            self.gamma_lut[i] = @intFromFloat(@round(value));
+            value = std.math.pow(f32, value, 1.0 / gamma_val);
+            self.gamma_lut[i] = clampToU8(value * 255.0);
         }
     }
 
@@ -163,24 +167,25 @@ pub const ColorFilter = struct {
                 var b_f = @as(f32, @floatFromInt(self.lut[b]));
 
                 // Apply saturation
-                if (adj.saturation != 1.0) {
+                const sat = if (std.math.isFinite(adj.saturation)) adj.saturation else 1.0;
+                if (sat != 1.0) {
                     const luminance = 0.299 * r_f + 0.587 * g_f + 0.114 * b_f;
-                    r_f = luminance + (r_f - luminance) * adj.saturation;
-                    g_f = luminance + (g_f - luminance) * adj.saturation;
-                    b_f = luminance + (b_f - luminance) * adj.saturation;
+                    r_f = luminance + (r_f - luminance) * sat;
+                    g_f = luminance + (g_f - luminance) * sat;
+                    b_f = luminance + (b_f - luminance) * sat;
                 }
 
                 // Apply gamma
                 if (adj.gamma != 1.0) {
-                    r_f = @floatFromInt(self.gamma_lut[@intFromFloat(@round(@max(0, @min(255, r_f))))]);
-                    g_f = @floatFromInt(self.gamma_lut[@intFromFloat(@round(@max(0, @min(255, g_f))))]);
-                    b_f = @floatFromInt(self.gamma_lut[@intFromFloat(@round(@max(0, @min(255, b_f))))]);
+                    r_f = @floatFromInt(self.gamma_lut[clampToU8(r_f)]);
+                    g_f = @floatFromInt(self.gamma_lut[clampToU8(g_f)]);
+                    b_f = @floatFromInt(self.gamma_lut[clampToU8(b_f)]);
                 }
 
                 // Clamp and write
-                dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, r_f))));
-                dst[dst_offset + 1] = @intFromFloat(@round(@max(0, @min(255, g_f))));
-                dst[dst_offset + 2] = @intFromFloat(@round(@max(0, @min(255, b_f))));
+                dst[dst_offset] = clampToU8(r_f);
+                dst[dst_offset + 1] = clampToU8(g_f);
+                dst[dst_offset + 2] = clampToU8(b_f);
 
                 // Copy alpha if present
                 if (bytes_per_pixel == 4) {
@@ -204,26 +209,27 @@ pub const ColorFilter = struct {
 
                     // Apply gamma
                     if (adj.gamma != 1.0) {
-                        value = @floatFromInt(self.gamma_lut[@intFromFloat(@round(@max(0, @min(255, value))))]);
+                        value = @floatFromInt(self.gamma_lut[clampToU8(value)]);
                     }
 
-                    dst[i] = @intFromFloat(@round(@max(0, @min(255, value))));
+                    dst[i] = clampToU8(value);
                 }
             }
         }
 
         // Apply saturation to UV planes
+        const sat = if (std.math.isFinite(adj.saturation)) adj.saturation else 1.0;
         for (1..3) |plane_idx| {
             if (input.getPlane(@intCast(plane_idx))) |src| {
                 if (output.getPlane(@intCast(plane_idx))) |dst| {
                     for (0..src.len) |i| {
                         if (i >= dst.len) break;
 
-                        if (adj.saturation != 1.0) {
+                        if (sat != 1.0) {
                             // UV values are centered at 128
                             const uv = @as(f32, @floatFromInt(src[i])) - 128;
-                            const adjusted = uv * adj.saturation + 128;
-                            dst[i] = @intFromFloat(@round(@max(0, @min(255, adjusted))));
+                            const adjusted = uv * sat + 128;
+                            dst[i] = clampToU8(adjusted);
                         } else {
                             dst[i] = src[i];
                         }
@@ -246,10 +252,10 @@ pub const ColorFilter = struct {
             var value = @as(f32, @floatFromInt(self.lut[src[i]]));
 
             if (adj.gamma != 1.0) {
-                value = @floatFromInt(self.gamma_lut[@intFromFloat(@round(@max(0, @min(255, value))))]);
+                value = @floatFromInt(self.gamma_lut[clampToU8(value)]);
             }
 
-            dst[i] = @intFromFloat(@round(@max(0, @min(255, value))));
+            dst[i] = clampToU8(value);
         }
     }
 };
@@ -455,4 +461,20 @@ test "InvertFilter initialization" {
 test "GrayscaleFilter initialization" {
     const allocator = std.testing.allocator;
     _ = GrayscaleFilter.init(allocator);
+}
+
+test "ColorFilter guards zero/negative/NaN gamma and non-finite adjustments" {
+    const allocator = std.testing.allocator;
+    const filter = ColorFilter.init(allocator, .{
+        .brightness = std.math.nan(f32),
+        .contrast = std.math.inf(f32),
+        .saturation = std.math.nan(f32),
+        .gamma = 0.0,
+    });
+    var frame_in = try VideoFrame.init(allocator, 2, 2, .rgba32);
+    defer frame_in.deinit();
+    @memset(frame_in.data, 128);
+    var frame_out = try filter.apply(&frame_in);
+    defer frame_out.deinit();
+    try std.testing.expectEqual(@as(u8, 128), frame_out.data[3]);
 }
