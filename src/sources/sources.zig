@@ -2,6 +2,49 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
 
+fn validFps(r: types.Rational) ?f64 {
+    if (r.num <= 0 or r.denom <= 0) return null;
+    const fps = @as(f64, @floatFromInt(r.num)) / @as(f64, @floatFromInt(r.denom));
+    if (!std.math.isFinite(fps) or fps <= 0.0) return null;
+    return fps;
+}
+
+fn frameIndexToUs(frame_idx: u64, r: types.Rational) u64 {
+    if (r.num <= 0 or r.denom <= 0) return 0;
+    const num: u128 = @intCast(r.num);
+    const den: u128 = @intCast(r.denom);
+    const us = (@as(u128, frame_idx) * den * 1_000_000) / num;
+    return @intCast(@min(us, std.math.maxInt(u64)));
+}
+
+fn frameDurationUs(r: types.Rational) u64 {
+    return frameIndexToUs(1, r);
+}
+
+fn totalFramesForDuration(duration_us: u64, r: types.Rational) u64 {
+    if (r.num <= 0 or r.denom <= 0) return 0;
+    const num: u128 = @intCast(r.num);
+    const den: u128 = @intCast(r.denom);
+    const total = (@as(u128, duration_us) * num) / (den * 1_000_000);
+    return @intCast(@min(total, std.math.maxInt(u64)));
+}
+
+fn samplesForDuration(duration_us: u64, sample_rate: u32) u64 {
+    if (sample_rate == 0) return 0;
+    const total = (@as(u128, duration_us) * sample_rate) / 1_000_000;
+    return @intCast(@min(total, std.math.maxInt(u64)));
+}
+
+fn sampleIndexToUs(sample_idx: u64, sample_rate: u32) u64 {
+    if (sample_rate == 0) return 0;
+    const us = (@as(u128, sample_idx) * 1_000_000) / sample_rate;
+    return @intCast(@min(us, std.math.maxInt(u64)));
+}
+
+fn clampTimestamp(us: u64) types.Timestamp {
+    return types.Timestamp.fromMicroseconds(@intCast(@min(us, @as(u64, std.math.maxInt(i64)))));
+}
+
 /// Video source interface
 pub const VideoSource = struct {
     ptr: *anyopaque,
@@ -143,12 +186,9 @@ pub const ImageSequenceSource = struct {
         var video_frame = try frame.VideoFrame.init(self.allocator, self.width, self.height, .rgb24);
 
         // Set timestamp based on frame index and frame rate
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_index)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
-
-        const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
-        video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
+        const timestamp_us = frameIndexToUs(self.current_index, self.frame_rate);
+        video_frame.pts = clampTimestamp(timestamp_us);
+        video_frame.duration = types.Duration.fromMicroseconds(frameDurationUs(self.frame_rate));
 
         video_frame.is_key_frame = true;
         video_frame.decode_order = self.current_index;
@@ -166,9 +206,7 @@ pub const ImageSequenceSource = struct {
 
     fn getDurationImpl(ptr: *anyopaque) u64 {
         const self: *ImageSequenceSource = @ptrCast(@alignCast(ptr));
-        const frame_count = self.image_paths.len;
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
-        return @intFromFloat(@as(f64, @floatFromInt(frame_count)) / fps * 1_000_000.0);
+        return frameIndexToUs(self.image_paths.len, self.frame_rate);
     }
 
     fn getFrameRateImpl(ptr: *anyopaque) types.Rational {
@@ -240,8 +278,8 @@ pub const CanvasSource = struct {
     fn getNextFrameImpl(ptr: *anyopaque) !?frame.VideoFrame {
         const self: *CanvasSource = @ptrCast(@alignCast(ptr));
 
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
-        const total_frames = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.duration_us)) / 1_000_000.0 * fps));
+        if (validFps(self.frame_rate) == null) return null;
+        const total_frames = totalFramesForDuration(self.duration_us, self.frame_rate);
 
         if (self.current_frame >= total_frames) return null;
 
@@ -253,11 +291,8 @@ pub const CanvasSource = struct {
         try self.render_callback(self.current_frame, video_frame.data, self.user_data);
 
         // Set frame metadata
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_frame)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
-
-        const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
-        video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
+        video_frame.pts = clampTimestamp(frameIndexToUs(self.current_frame, self.frame_rate));
+        video_frame.duration = types.Duration.fromMicroseconds(frameDurationUs(self.frame_rate));
 
         video_frame.is_key_frame = true;
         video_frame.decode_order = self.current_frame;
@@ -337,16 +372,21 @@ pub const ToneGeneratorSource = struct {
     fn getNextSamplesImpl(ptr: *anyopaque, sample_count: usize) !?frame.AudioFrame {
         const self: *ToneGeneratorSource = @ptrCast(@alignCast(ptr));
 
-        const total_samples = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.duration_us)) / 1_000_000.0 * @as(f64, @floatFromInt(self.sample_rate))));
+        if (self.sample_rate == 0 or self.channels == 0 or sample_count == 0) return null;
+        const total_samples = samplesForDuration(self.duration_us, self.sample_rate);
 
         if (self.samples_generated >= total_samples) return null;
 
-        const samples_to_generate = @min(sample_count, @as(usize, @intCast(total_samples - self.samples_generated)));
+        const remaining = total_samples - self.samples_generated;
+        const samples_to_generate: u32 = @intCast(@min(
+            @min(@as(u64, sample_count), remaining),
+            @as(u64, std.math.maxInt(u32)),
+        ));
 
         // Create audio frame (f32 planar format)
         var audio_frame = try frame.AudioFrame.init(
             self.allocator,
-            @intCast(samples_to_generate),
+            samples_to_generate,
             .f32p,
             self.channels,
             self.sample_rate,
@@ -367,9 +407,7 @@ pub const ToneGeneratorSource = struct {
         }
 
         // Set timestamp
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples_generated)) /
-            @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
+        audio_frame.pts = clampTimestamp(sampleIndexToUs(self.samples_generated, self.sample_rate));
 
         self.samples_generated += samples_to_generate;
 
@@ -441,16 +479,21 @@ pub const SilenceSource = struct {
     fn getNextSamplesImpl(ptr: *anyopaque, sample_count: usize) !?frame.AudioFrame {
         const self: *SilenceSource = @ptrCast(@alignCast(ptr));
 
-        const total_samples = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.duration_us)) / 1_000_000.0 * @as(f64, @floatFromInt(self.sample_rate))));
+        if (self.sample_rate == 0 or self.channels == 0 or sample_count == 0) return null;
+        const total_samples = samplesForDuration(self.duration_us, self.sample_rate);
 
         if (self.samples_generated >= total_samples) return null;
 
-        const samples_to_generate = @min(sample_count, @as(usize, @intCast(total_samples - self.samples_generated)));
+        const remaining = total_samples - self.samples_generated;
+        const samples_to_generate: u32 = @intCast(@min(
+            @min(@as(u64, sample_count), remaining),
+            @as(u64, std.math.maxInt(u32)),
+        ));
 
         // Create audio frame (f32 planar format)
         var audio_frame = try frame.AudioFrame.init(
             self.allocator,
-            @intCast(samples_to_generate),
+            samples_to_generate,
             .f32p,
             self.channels,
             self.sample_rate,
@@ -459,9 +502,7 @@ pub const SilenceSource = struct {
 
         // Frame is already zero-initialized, so silence is automatic
         // Just set timestamp
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples_generated)) /
-            @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
+        audio_frame.pts = clampTimestamp(sampleIndexToUs(self.samples_generated, self.sample_rate));
 
         self.samples_generated += samples_to_generate;
 
@@ -557,12 +598,8 @@ pub const RawVideoSource = struct {
         @memcpy(video_frame.data[0..copy_size], pixel_data[0..copy_size]);
 
         // Set frame metadata
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_frame)) / fps * 1_000_000.0));
-        video_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
-
-        const frame_duration_us = @as(u64, @intFromFloat(1_000_000.0 / fps));
-        video_frame.duration = types.Duration.fromMicroseconds(frame_duration_us);
+        video_frame.pts = clampTimestamp(frameIndexToUs(self.current_frame, self.frame_rate));
+        video_frame.duration = types.Duration.fromMicroseconds(frameDurationUs(self.frame_rate));
 
         video_frame.is_key_frame = true;
         video_frame.decode_order = @intCast(self.current_frame);
@@ -580,8 +617,7 @@ pub const RawVideoSource = struct {
 
     fn getDurationImpl(ptr: *anyopaque) u64 {
         const self: *RawVideoSource = @ptrCast(@alignCast(ptr));
-        const fps = @as(f64, @floatFromInt(self.frame_rate.num)) / @as(f64, @floatFromInt(self.frame_rate.denom));
-        return @intFromFloat(@as(f64, @floatFromInt(self.frames.len)) / fps * 1_000_000.0);
+        return frameIndexToUs(self.frames.len, self.frame_rate);
     }
 
     fn getFrameRateImpl(ptr: *anyopaque) types.Rational {
@@ -639,15 +675,19 @@ pub const RawAudioSource = struct {
     fn getNextSamplesImpl(ptr: *anyopaque, sample_count: usize) !?frame.AudioFrame {
         const self: *RawAudioSource = @ptrCast(@alignCast(ptr));
 
+        if (self.channels == 0 or self.sample_rate == 0 or sample_count == 0) return null;
         const total_frames = self.samples.len / self.channels;
         if (self.current_sample >= total_frames) return null;
 
-        const frames_to_read = @min(sample_count, total_frames - self.current_sample);
+        const frames_to_read: u32 = @intCast(@min(
+            @min(sample_count, total_frames - self.current_sample),
+            @as(usize, std.math.maxInt(u32)),
+        ));
 
         // Create audio frame (f32 interleaved format)
         var audio_frame = try frame.AudioFrame.init(
             self.allocator,
-            @intCast(frames_to_read),
+            frames_to_read,
             .f32le,
             self.channels,
             self.sample_rate,
@@ -666,9 +706,7 @@ pub const RawAudioSource = struct {
         }
 
         // Set timestamp
-        const timestamp_us = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.current_sample)) /
-            @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0));
-        audio_frame.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
+        audio_frame.pts = clampTimestamp(sampleIndexToUs(self.current_sample, self.sample_rate));
 
         self.current_sample += frames_to_read;
 
@@ -692,8 +730,9 @@ pub const RawAudioSource = struct {
 
     fn getDurationImpl(ptr: *anyopaque) u64 {
         const self: *RawAudioSource = @ptrCast(@alignCast(ptr));
+        if (self.channels == 0 or self.sample_rate == 0) return 0;
         const total_samples = self.samples.len / self.channels;
-        return @intFromFloat(@as(f64, @floatFromInt(total_samples)) / @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0);
+        return sampleIndexToUs(total_samples, self.sample_rate);
     }
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -743,4 +782,15 @@ test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudio
     var raf = (try ra.asAudioSource().getNextSamples(2)).?;
     defer raf.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), raf.getSampleF32(0, 1).?, 0.001);
+
+    // Invalid rates/channels must return null/0 rather than dividing by zero
+    var bad_canvas = CanvasSource.init(allocator, 4, 2, .{ .num = 0, .denom = 0 }, 100_000, Cb.render, null);
+    try std.testing.expect((try bad_canvas.asVideoSource().getNextFrame()) == null);
+
+    var bad_tone = ToneGeneratorSource.init(allocator, 440.0, 0, 2, 10_000);
+    try std.testing.expect((try bad_tone.asAudioSource().getNextSamples(64)) == null);
+
+    var bad_raw_audio = RawAudioSource.init(allocator, 0, 0, &raw_pcm);
+    try std.testing.expectEqual(@as(u64, 0), bad_raw_audio.asAudioSource().getDuration());
+    try std.testing.expect((try bad_raw_audio.asAudioSource().getNextSamples(64)) == null);
 }

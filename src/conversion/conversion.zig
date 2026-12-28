@@ -201,8 +201,9 @@ pub const Converter = struct {
         const audio_bits = @as(f64, @floatFromInt(audio_bitrate_kbps)) * 1000.0 * duration_sec;
         const video_bits = target_size_bits - audio_bits;
         const video_bitrate_kbps = video_bits / (duration_sec * 1000.0);
-
-        return @intFromFloat(@max(100.0, video_bitrate_kbps)); // Minimum 100 kbps
+        if (!std.math.isFinite(video_bitrate_kbps)) return std.math.maxInt(u32);
+        const clamped = std.math.clamp(video_bitrate_kbps, 100.0, @as(f64, @floatFromInt(std.math.maxInt(u32))));
+        return @intFromFloat(clamped); // Minimum 100 kbps
     }
 };
 
@@ -362,6 +363,7 @@ test "Conversion bitrate calculation, cancellation token, and presets" {
     const bps = Converter.calculateBitrate(10_000_000, 10, 128);
     try std.testing.expect(bps > 7000 and bps < 9000);
     try std.testing.expectEqual(@as(u32, 100), Converter.calculateBitrate(0, 10, 128));
+    try std.testing.expectEqual(std.math.maxInt(u32), Converter.calculateBitrate(1, 10_000, 0));
 
     const web = Presets.h264WebOptimized();
     try std.testing.expectEqualStrings("h264", web.codec);

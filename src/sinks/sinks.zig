@@ -236,7 +236,8 @@ pub const AudioSampleSink = struct {
     pub fn getDuration(self: *const AudioSampleSink) u64 {
         if (self.sample_rate == 0) return 0;
         const frame_count = self.getFrameCount();
-        return @intFromFloat(@as(f64, @floatFromInt(frame_count)) / @as(f64, @floatFromInt(self.sample_rate)) * 1_000_000.0);
+        const us = (@as(u128, frame_count) * 1_000_000) / self.sample_rate;
+        return @intCast(@min(us, std.math.maxInt(u64)));
     }
 
     fn writeSamplesImpl(ptr: *anyopaque, audio_frame: frame.AudioFrame) !void {
@@ -247,8 +248,9 @@ pub const AudioSampleSink = struct {
         const channels = audio_frame.channels;
 
         // Reserve space for new samples
-        const total_new_samples = @as(usize, num_samples) * @as(usize, channels);
-        try self.samples.ensureTotalCapacity(self.allocator, self.samples.items.len + total_new_samples);
+        const total_new_samples = std.math.mul(usize, @as(usize, num_samples), @as(usize, channels)) catch return error.OutOfMemory;
+        const target_len = std.math.add(usize, self.samples.items.len, total_new_samples) catch return error.OutOfMemory;
+        try self.samples.ensureTotalCapacity(self.allocator, target_len);
 
         // Extract samples and append to buffer (interleaved format)
         for (0..num_samples) |sample_idx| {
@@ -321,7 +323,7 @@ pub const WaveformSink = struct {
         // Process samples in windows to generate waveform points
         var sample_idx: usize = 0;
         while (sample_idx < num_samples) {
-            const window_end = @min(sample_idx + self.window_size, num_samples);
+            const window_end = @min(sample_idx +| self.window_size, num_samples);
             const window_samples = window_end - sample_idx;
 
             if (window_samples == 0) break;
@@ -551,6 +553,16 @@ test "VideoFrameSink, ImageSequenceSink, AudioSampleSink, WaveformSink, NullSink
     try w_sink.asAudioSink().writeSamples(af);
     try std.testing.expectEqual(@as(usize, 2), w_sink.getPeaks().len);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), w_sink.getPeaks()[0].rms, 0.001);
+
+    var w_zero = WaveformSink.init(allocator, 48000, 2, 0);
+    defer w_zero.deinit();
+    try w_zero.asAudioSink().writeSamples(af);
+    try std.testing.expectEqual(@as(usize, 0), w_zero.getPeaks().len);
+
+    var w_huge = WaveformSink.init(allocator, 48000, 2, std.math.maxInt(usize));
+    defer w_huge.deinit();
+    try w_huge.asAudioSink().writeSamples(af);
+    try std.testing.expectEqual(@as(usize, 1), w_huge.getPeaks().len);
 
     var n_sink = NullSink.init();
     try n_sink.asVideoSink().writeFrame(vf);
