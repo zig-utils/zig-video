@@ -22,6 +22,8 @@ var mjpeg_encoded: []u8 = &.{};
 var webm_fixture: []u8 = &.{};
 var mp4_fixture: []u8 = &.{};
 var ts_fixture: []u8 = &.{};
+var flac_pcm: [4096 * 2]i32 = undefined;
+var flac_fixture: []u8 = &.{};
 var scale_src_frame: video.VideoFrame = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
 var sink: u64 = 0;
@@ -102,6 +104,25 @@ fn benchRemuxMp4ToTs() void {
     sink +%= out.len;
 }
 
+fn benchFlacEncode() void {
+    const out = video.encodeFlacPcmI32(bench_alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bits_per_sample = 16,
+        .block_size = 4096,
+    }, &flac_pcm) catch return;
+    defer bench_alloc.free(out);
+    sink +%= out.len;
+}
+
+fn benchFlacDecode() void {
+    var reader = video.FlacReader.init(bench_alloc, flac_fixture) catch return;
+    defer reader.deinit();
+    const pcm = reader.decodeAllPcmI32(bench_alloc) catch return;
+    defer bench_alloc.free(pcm);
+    sink +%= pcm.len;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
@@ -166,6 +187,19 @@ pub fn main(init: std.process.Init) !void {
     ts_fixture = try video.remuxMemory(bench_alloc, mp4_fixture, .ts, .{});
     defer bench_alloc.free(ts_fixture);
 
+    for (0..4096) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 48000.0;
+        flac_pcm[i * 2] = @intFromFloat(@round(@sin(t * 440.0 * 2.0 * std.math.pi) * 24000.0));
+        flac_pcm[i * 2 + 1] = @intFromFloat(@round(@cos(t * 880.0 * 2.0 * std.math.pi) * 20000.0));
+    }
+    flac_fixture = try video.encodeFlacPcmI32(bench_alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bits_per_sample = 16,
+        .block_size = 4096,
+    }, &flac_pcm);
+    defer bench_alloc.free(flac_fixture);
+
     var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
     defer suite.deinit();
     try suite.add("yuv420p->rgb24 640x360 BT.709", benchYuv420ToRgb);
@@ -177,6 +211,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("webm demux 30 packets", benchWebmDemux);
     try suite.add("mpegts pes demux 20 frames", benchTsPesDemux);
     try suite.add("remux mp4->mpegts 20 frames", benchRemuxMp4ToTs);
+    try suite.add("flac encode 4096 stereo 16-bit", benchFlacEncode);
+    try suite.add("flac decode 4096 stereo 16-bit", benchFlacDecode);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

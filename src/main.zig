@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> <output.flac|wav>\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -134,6 +134,26 @@ pub fn main(init: std.process.Init) !void {
         }
         try video.remuxFileWithIo(gpa, io, args[2], args[3], null, .{});
         try out.print("remuxed {s} -> {s}\n", .{ args[2], args[3] });
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "audio")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video audio: usage: zig-video audio <input.wav|flac> <output.flac|wav>\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        var audio = try video.Audio.loadWithIo(gpa, io, args[2]);
+        defer audio.deinit();
+        try audio.saveWithIo(io, args[3]);
+        try out.print("converted audio {s} -> {s} ({d} Hz, {d} ch, {d} samples)\n", .{
+            args[2],
+            args[3],
+            audio.sample_rate,
+            audio.channels,
+            audio.totalSamples(),
+        });
         try out.flush();
         return;
     }

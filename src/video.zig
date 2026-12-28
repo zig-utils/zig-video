@@ -381,6 +381,9 @@ pub const OpusChannelMappingFamily = opus.ChannelMappingFamily;
 
 pub const flac = @import("codecs/audio/flac.zig");
 pub const FlacReader = flac.FlacReader;
+pub const FlacWriter = flac.FlacWriter;
+pub const FlacEncoderConfig = flac.FlacEncoderConfig;
+pub const encodeFlacPcmI32 = flac.encodePcmI32;
 pub const FlacDecodedFrame = flac.DecodedFrame;
 pub const FlacStreamInfo = flac.StreamInfo;
 pub const FlacMetadataBlockHeader = flac.MetadataBlockHeader;
@@ -901,8 +904,17 @@ pub const Audio = struct {
 
     pub fn loadWithIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
         const ext = std.fs.path.extension(path);
-        if (std.mem.eql(u8, ext, ".wav") or std.mem.eql(u8, ext, ".WAV")) {
+        if (std.ascii.eqlIgnoreCase(ext, ".wav")) {
             return loadWavWithIo(allocator, io, path);
+        }
+        if (std.ascii.eqlIgnoreCase(ext, ".flac")) {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(512 * 1024 * 1024)) catch |read_err| switch (read_err) {
+                error.FileNotFound => return VideoError.FileNotFound,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return VideoError.ReadError,
+            };
+            defer allocator.free(bytes);
+            return loadFromMemory(allocator, bytes);
         }
         return VideoError.UnsupportedFormat;
     }
@@ -961,6 +973,74 @@ pub const Audio = struct {
                 .allocator = allocator,
             };
         }
+        if (flac.isFlac(data)) {
+            var reader = try FlacReader.init(allocator, data);
+            defer reader.deinit();
+            const si = reader.stream_info orelse return VideoError.InvalidHeader;
+            if (si.channels == 0 or si.channels > 8) return VideoError.InvalidChannelLayout;
+
+            const fmt: SampleFormat = switch (si.bits_per_sample) {
+                8 => .u8,
+                16 => .s16le,
+                24 => .s24le,
+                else => .s32le,
+            };
+
+            var frames: std.ArrayList(AudioFrame) = .empty;
+            errdefer {
+                for (frames.items) |*f| f.deinit();
+                frames.deinit(allocator);
+            }
+
+            var sample_cursor: u64 = 0;
+            while (try reader.decodeNextFrame()) |f| {
+                var decoded = f;
+                defer decoded.deinit();
+
+                var af = try AudioFrame.init(allocator, decoded.header.block_size, fmt, si.channels, si.sample_rate);
+                errdefer af.deinit();
+
+                switch (fmt) {
+                    .u8 => {
+                        for (decoded.samples, 0..) |s, i| {
+                            af.data[i] = @intCast(std.math.clamp(s + 128, 0, 255));
+                        }
+                    },
+                    .s16le => {
+                        for (decoded.samples, 0..) |s, i| {
+                            std.mem.writeInt(i16, af.data[i * 2 ..][0..2], @intCast(std.math.clamp(s, std.math.minInt(i16), std.math.maxInt(i16))), .little);
+                        }
+                    },
+                    .s24le => {
+                        for (decoded.samples, 0..) |s, i| {
+                            const raw: u32 = @bitCast(s);
+                            af.data[i * 3] = @truncate(raw);
+                            af.data[i * 3 + 1] = @truncate(raw >> 8);
+                            af.data[i * 3 + 2] = @truncate(raw >> 16);
+                        }
+                    },
+                    .s32le => {
+                        for (decoded.samples, 0..) |s, i| {
+                            std.mem.writeInt(i32, af.data[i * 4 ..][0..4], s, .little);
+                        }
+                    },
+                    else => unreachable,
+                }
+                if (si.sample_rate > 0) {
+                    af.pts = Timestamp.fromSeconds(@as(f64, @floatFromInt(sample_cursor)) / @as(f64, @floatFromInt(si.sample_rate)));
+                }
+                sample_cursor += decoded.header.block_size;
+                try frames.append(allocator, af);
+            }
+
+            return Self{
+                .frames = frames,
+                .sample_rate = si.sample_rate,
+                .channels = si.channels,
+                .format = fmt,
+                .allocator = allocator,
+            };
+        }
         return VideoError.UnsupportedFormat;
     }
 
@@ -975,7 +1055,7 @@ pub const Audio = struct {
 
     pub fn saveWithIo(self: *const Self, io: std.Io, path: []const u8) !void {
         const ext = std.fs.path.extension(path);
-        if (std.mem.eql(u8, ext, ".wav") or std.mem.eql(u8, ext, ".WAV")) {
+        if (std.ascii.eqlIgnoreCase(ext, ".wav")) {
             var writer = try WavWriter.init(self.allocator, self.channels, self.sample_rate, self.format);
             defer writer.deinit();
 
@@ -983,6 +1063,30 @@ pub const Audio = struct {
                 try writer.writeFrame(audio_frame);
             }
             try writer.writeToFileWithIo(io, path);
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(ext, ".flac")) {
+            const bps: u8 = switch (self.format) {
+                .u8, .s8 => 8,
+                .s16le, .s16be, .s16p => 16,
+                .s24le, .s24be => 24,
+                .s32le, .s32be, .s32p => 32,
+                .f32le, .f32be, .f32p, .f64le, .f64be, .f64p => 24,
+            };
+            var writer = try FlacWriter.init(self.allocator, .{
+                .sample_rate = self.sample_rate,
+                .channels = self.channels,
+                .bits_per_sample = bps,
+            });
+            defer writer.deinit();
+
+            for (self.frames.items) |*audio_frame| {
+                try writer.writeAudioFrame(audio_frame);
+            }
+            const flac_bytes = try writer.finalize();
+            defer self.allocator.free(flac_bytes);
+
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = flac_bytes }) catch return VideoError.WriteError;
             return;
         }
         return VideoError.UnsupportedFormat;
@@ -1014,4 +1118,54 @@ pub const VERSION = struct {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "Audio lossless WAV <-> FLAC file round-trip" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const wav_in = try std.fs.path.join(allocator, &.{ root, "in.wav" });
+    defer allocator.free(wav_in);
+    const flac_mid = try std.fs.path.join(allocator, &.{ root, "mid.flac" });
+    defer allocator.free(flac_mid);
+    const wav_out = try std.fs.path.join(allocator, &.{ root, "out.wav" });
+    defer allocator.free(wav_out);
+
+    // Create a 16-bit stereo WAV on disk
+    var w = try WavWriter.init(allocator, 2, 48000, .s16le);
+    defer w.deinit();
+    var af = try AudioFrame.init(allocator, 512, .s16le, 2, 48000);
+    defer af.deinit();
+    for (0..512) |i| {
+        const l: i16 = @intCast(@as(i32, @intCast(i * 40)) - 10000);
+        const r: i16 = @intCast(10000 - @as(i32, @intCast(i * 30)));
+        std.mem.writeInt(i16, af.data[(i * 2) * 2 ..][0..2], l, .little);
+        std.mem.writeInt(i16, af.data[(i * 2 + 1) * 2 ..][0..2], r, .little);
+    }
+    try w.writeFrame(&af);
+    try w.writeToFileWithIo(io, wav_in);
+
+    // Load WAV -> Save FLAC
+    var loaded_wav = try Audio.loadWithIo(allocator, io, wav_in);
+    defer loaded_wav.deinit();
+    try loaded_wav.saveWithIo(io, flac_mid);
+
+    // Load FLAC -> Save WAV
+    var loaded_flac = try Audio.loadWithIo(allocator, io, flac_mid);
+    defer loaded_flac.deinit();
+    try std.testing.expectEqual(@as(u32, 48000), loaded_flac.sample_rate);
+    try std.testing.expectEqual(@as(u8, 2), loaded_flac.channels);
+    try std.testing.expectEqual(@as(u64, 512), loaded_flac.totalSamples());
+    try loaded_flac.saveWithIo(io, wav_out);
+
+    // Verify bit-exact PCM identity between original WAV and round-tripped WAV
+    var r_out = try WavReader.fromFileWithIo(allocator, io, wav_out);
+    defer r_out.deinit();
+    var out_frame = (try r_out.readFrames(512)).?;
+    defer out_frame.deinit();
+    try std.testing.expectEqualSlices(u8, af.data, out_frame.data);
 }

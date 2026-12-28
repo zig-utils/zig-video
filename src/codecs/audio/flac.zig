@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const types = @import("../../core/types.zig");
+const frame_mod = @import("../../core/frame.zig");
 const err = @import("../../core/error.zig");
 
 const VideoError = err.VideoError;
@@ -893,6 +894,621 @@ pub const FlacReader = struct {
 };
 
 // ============================================================================
+// FLAC Encoder (RFC 9639 Lossless Writer)
+// ============================================================================
+
+pub const FlacEncoderConfig = struct {
+    sample_rate: u32 = 44100,
+    channels: u8 = 2,
+    bits_per_sample: u8 = 16,
+    block_size: u16 = 4096,
+    use_mid_side: bool = true,
+};
+
+const FlacBitWriter = struct {
+    allocator: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    cur: u8 = 0,
+    bits: u4 = 0,
+
+    fn deinit(self: *FlacBitWriter) void {
+        self.bytes.deinit(self.allocator);
+    }
+
+    fn clearRetainingCapacity(self: *FlacBitWriter) void {
+        self.bytes.clearRetainingCapacity();
+        self.cur = 0;
+        self.bits = 0;
+    }
+
+    fn writeBits(self: *FlacBitWriter, val: u64, n: u6) !void {
+        if (n == 0) return;
+        var rem: u6 = n;
+        while (rem > 0) {
+            const space: u6 = @as(u6, 8) - self.bits;
+            const take: u6 = @min(rem, space);
+            const shift: u6 = rem - take;
+            const mask: u64 = if (take == 64) std.math.maxInt(u64) else (@as(u64, 1) << take) - 1;
+            const chunk: u8 = @truncate((val >> shift) & mask);
+            if (take == 8) {
+                self.cur = chunk;
+            } else {
+                self.cur = (self.cur << @intCast(take)) | chunk;
+            }
+            self.bits += @intCast(take);
+            rem -= take;
+            if (self.bits == 8) {
+                try self.bytes.append(self.allocator, self.cur);
+                self.cur = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    fn writeSignedBits(self: *FlacBitWriter, val: i64, n: u6) !void {
+        if (n == 0) return;
+        const mask: u64 = if (n >= 64) std.math.maxInt(u64) else (@as(u64, 1) << n) - 1;
+        try self.writeBits(@as(u64, @bitCast(val)) & mask, n);
+    }
+
+    fn writeUnaryZerosThenOne(self: *FlacBitWriter, zeros: u64) !void {
+        var rem = zeros;
+        while (rem >= 8) : (rem -= 8) {
+            try self.writeBits(0, 8);
+        }
+        if (rem > 0) {
+            try self.writeBits(0, @intCast(rem));
+        }
+        try self.writeBits(1, 1);
+    }
+
+    fn writeRice(self: *FlacBitWriter, u: u64, k: u6) !void {
+        const q = u >> k;
+        try self.writeUnaryZerosThenOne(q);
+        if (k > 0) try self.writeBits(u, k);
+    }
+
+    fn alignZero(self: *FlacBitWriter) !void {
+        if (self.bits > 0) {
+            const rem: u4 = 8 - self.bits;
+            self.cur <<= @intCast(rem);
+            try self.bytes.append(self.allocator, self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+    }
+};
+
+fn encodeUtf8CodedNumber(val: u64, out: *[7]u8) usize {
+    if (val < 0x80) {
+        out[0] = @intCast(val);
+        return 1;
+    } else if (val < 0x800) {
+        out[0] = @intCast(0xC0 | (val >> 6));
+        out[1] = @intCast(0x80 | (val & 0x3F));
+        return 2;
+    } else if (val < 0x10000) {
+        out[0] = @intCast(0xE0 | (val >> 12));
+        out[1] = @intCast(0x80 | ((val >> 6) & 0x3F));
+        out[2] = @intCast(0x80 | (val & 0x3F));
+        return 3;
+    } else if (val < 0x200000) {
+        out[0] = @intCast(0xF0 | (val >> 18));
+        out[1] = @intCast(0x80 | ((val >> 12) & 0x3F));
+        out[2] = @intCast(0x80 | ((val >> 6) & 0x3F));
+        out[3] = @intCast(0x80 | (val & 0x3F));
+        return 4;
+    } else if (val < 0x4000000) {
+        out[0] = @intCast(0xF8 | (val >> 24));
+        out[1] = @intCast(0x80 | ((val >> 18) & 0x3F));
+        out[2] = @intCast(0x80 | ((val >> 12) & 0x3F));
+        out[3] = @intCast(0x80 | ((val >> 6) & 0x3F));
+        out[4] = @intCast(0x80 | (val & 0x3F));
+        return 5;
+    } else if (val < 0x80000000) {
+        out[0] = @intCast(0xFC | (val >> 30));
+        out[1] = @intCast(0x80 | ((val >> 24) & 0x3F));
+        out[2] = @intCast(0x80 | ((val >> 18) & 0x3F));
+        out[3] = @intCast(0x80 | ((val >> 12) & 0x3F));
+        out[4] = @intCast(0x80 | ((val >> 6) & 0x3F));
+        out[5] = @intCast(0x80 | (val & 0x3F));
+        return 6;
+    } else {
+        out[0] = 0xFE;
+        out[1] = @intCast(0x80 | ((val >> 30) & 0x3F));
+        out[2] = @intCast(0x80 | ((val >> 24) & 0x3F));
+        out[3] = @intCast(0x80 | ((val >> 18) & 0x3F));
+        out[4] = @intCast(0x80 | ((val >> 12) & 0x3F));
+        out[5] = @intCast(0x80 | ((val >> 6) & 0x3F));
+        out[6] = @intCast(0x80 | (val & 0x3F));
+        return 7;
+    }
+}
+
+fn foldSignedResidual(r: i64) u64 {
+    if (r >= 0) return @as(u64, @intCast(r)) << 1;
+    // Avoid overflow when r == minInt(i64)
+    const mag: u64 = @intCast(-(r + 1));
+    return (mag << 1) | 1;
+}
+
+/// Pure-Zig RFC 9639 lossless FLAC stream encoder.
+/// Supports 1-8 channels, 4-32 bits/sample, CONSTANT/VERBATIM/FIXED(0..4)
+/// subframes with Rice/Rice2 residual coding, optional mid-side stereo,
+/// CRC-8/CRC-16 frame integrity, and STREAMINFO MD5 signatures.
+pub const FlacWriter = struct {
+    allocator: std.mem.Allocator,
+    config: FlacEncoderConfig,
+    output: std.ArrayList(u8),
+    pending: std.ArrayList(i32),
+    md5: std.crypto.hash.Md5,
+    total_samples: u64 = 0,
+    frame_number: u64 = 0,
+    min_block_size: u16 = std.math.maxInt(u16),
+    max_block_size: u16 = 0,
+    min_frame_size: u32 = std.math.maxInt(u32),
+    max_frame_size: u32 = 0,
+    finalized: bool = false,
+
+    const Self = @This();
+
+    pub fn init(allocator: std.mem.Allocator, config: FlacEncoderConfig) !Self {
+        if (config.channels == 0 or config.channels > 8) return VideoError.InvalidChannelLayout;
+        if (config.bits_per_sample < 4 or config.bits_per_sample > 32) return VideoError.UnsupportedSampleFormat;
+        if (config.sample_rate == 0 or config.sample_rate > 655350) return VideoError.InvalidSampleRate;
+        if (config.block_size < 16) return VideoError.InvalidHeader;
+
+        var output: std.ArrayList(u8) = .empty;
+        errdefer output.deinit(allocator);
+
+        // "fLaC" magic + last metadata block STREAMINFO (34 bytes placeholder)
+        try output.appendSlice(allocator, "fLaC");
+        try output.appendSlice(allocator, &.{ 0x80, 0x00, 0x00, 34 });
+        try output.appendNTimes(allocator, 0, 34);
+
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .output = output,
+            .pending = .empty,
+            .md5 = std.crypto.hash.Md5.init(.{}),
+        };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.output.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+    }
+
+    /// Write interleaved signed PCM samples (each value sign-extended to i32).
+    pub fn writeSamplesI32(self: *Self, interleaved: []const i32) !void {
+        if (self.finalized) return VideoError.InvalidState;
+        const ch: usize = self.config.channels;
+        if (interleaved.len % ch != 0) return VideoError.InvalidHeader;
+        if (interleaved.len == 0) return;
+
+        // Update STREAMINFO MD5 with raw little-endian signed PCM bytes
+        const bytes_per_sample: usize = (@as(usize, self.config.bits_per_sample) + 7) / 8;
+        var md5_buf: [512]u8 = undefined;
+        var md5_len: usize = 0;
+        for (interleaved) |s| {
+            const raw: u32 = @bitCast(s);
+            if (md5_len + bytes_per_sample > md5_buf.len) {
+                self.md5.update(md5_buf[0..md5_len]);
+                md5_len = 0;
+            }
+            for (0..bytes_per_sample) |b| {
+                md5_buf[md5_len + b] = @truncate(raw >> @intCast(b * 8));
+            }
+            md5_len += bytes_per_sample;
+        }
+        if (md5_len > 0) self.md5.update(md5_buf[0..md5_len]);
+
+        try self.pending.appendSlice(self.allocator, interleaved);
+        self.total_samples += interleaved.len / ch;
+
+        const block_elems: usize = @as(usize, self.config.block_size) * ch;
+        var consumed: usize = 0;
+        while (self.pending.items.len - consumed >= block_elems) {
+            try self.encodeFrame(self.pending.items[consumed .. consumed + block_elems], self.config.block_size, false);
+            consumed += block_elems;
+        }
+        if (consumed > 0) {
+            const remaining = self.pending.items.len - consumed;
+            if (remaining > 0) {
+                std.mem.copyForwards(i32, self.pending.items[0..remaining], self.pending.items[consumed..]);
+            }
+            self.pending.items.len = remaining;
+        }
+    }
+
+    /// Write interleaved signed 16-bit PCM samples.
+    pub fn writeSamplesI16(self: *Self, interleaved: []const i16) !void {
+        var chunk: [1024]i32 = undefined;
+        const ch: usize = self.config.channels;
+        const max_elems = (chunk.len / ch) * ch;
+        var offset: usize = 0;
+        while (offset < interleaved.len) {
+            const take = @min(max_elems, interleaved.len - offset);
+            for (0..take) |i| chunk[i] = interleaved[offset + i];
+            try self.writeSamplesI32(chunk[0..take]);
+            offset += take;
+        }
+    }
+
+    /// Write samples from an AudioFrame (converts unsigned 8-bit, signed PCM, or float).
+    pub fn writeAudioFrame(self: *Self, af: *const frame_mod.AudioFrame) !void {
+        if (self.finalized) return VideoError.InvalidState;
+        if (af.channels != self.config.channels) return VideoError.InvalidChannelLayout;
+        if (af.sample_rate != self.config.sample_rate) return VideoError.InvalidSampleRate;
+
+        const ch: usize = af.channels;
+        const total_elems = @as(usize, af.num_samples) * ch;
+        const pcm = try self.allocator.alloc(i32, total_elems);
+        defer self.allocator.free(pcm);
+
+        switch (af.format) {
+            .s8 => {
+                if (af.data.len < total_elems) return VideoError.TruncatedData;
+                for (0..total_elems) |i| {
+                    pcm[i] = @as(i8, @bitCast(af.data[i]));
+                }
+            },
+            .u8 => {
+                if (af.data.len < total_elems) return VideoError.TruncatedData;
+                for (0..total_elems) |i| {
+                    pcm[i] = @as(i32, af.data[i]) - 128;
+                }
+            },
+            .s16le => {
+                if (af.data.len < total_elems * 2) return VideoError.TruncatedData;
+                for (0..total_elems) |i| {
+                    pcm[i] = std.mem.readInt(i16, af.data[i * 2 ..][0..2], .little);
+                }
+            },
+            .s24le => {
+                if (af.data.len < total_elems * 3) return VideoError.TruncatedData;
+                for (0..total_elems) |i| {
+                    const b0: u32 = af.data[i * 3];
+                    const b1: u32 = af.data[i * 3 + 1];
+                    const b2: u32 = af.data[i * 3 + 2];
+                    const raw: u32 = b0 | (b1 << 8) | (b2 << 16);
+                    pcm[i] = if ((raw & 0x800000) != 0) @bitCast(raw | 0xFF000000) else @intCast(raw);
+                }
+            },
+            .s32le => {
+                if (af.data.len < total_elems * 4) return VideoError.TruncatedData;
+                for (0..total_elems) |i| {
+                    pcm[i] = std.mem.readInt(i32, af.data[i * 4 ..][0..4], .little);
+                }
+            },
+            .f32le, .f64le, .s16p, .s32p, .f32p, .f64p => {
+                const max_mag: f64 = @floatFromInt((@as(u64, 1) << @intCast(self.config.bits_per_sample - 1)) - 1);
+                const min_mag: f64 = -@as(f64, @floatFromInt(@as(u64, 1) << @intCast(self.config.bits_per_sample - 1)));
+                for (0..af.num_samples) |s| {
+                    for (0..ch) |c| {
+                        const fval = af.getSampleF32(@intCast(c), @intCast(s)) orelse 0.0;
+                        const scaled = std.math.clamp(@round(@as(f64, fval) * max_mag), min_mag, max_mag);
+                        pcm[s * ch + c] = @intFromFloat(scaled);
+                    }
+                }
+            },
+            else => return VideoError.UnsupportedSampleFormat,
+        }
+
+        try self.writeSamplesI32(pcm);
+    }
+
+    /// Flush remaining buffered samples, finalize STREAMINFO metadata, and return owned FLAC bytes.
+    pub fn finalize(self: *Self) ![]u8 {
+        if (self.finalized) return VideoError.InvalidState;
+        const ch: usize = self.config.channels;
+        if (self.pending.items.len > 0) {
+            const tail_samples: u16 = @intCast(self.pending.items.len / ch);
+            try self.encodeFrame(self.pending.items, tail_samples, true);
+            self.pending.clearRetainingCapacity();
+        }
+
+        // Patch STREAMINFO payload at bytes 8..42
+        const si = self.output.items[8..42];
+        const min_bs: u16 = if (self.min_block_size == std.math.maxInt(u16)) self.config.block_size else self.min_block_size;
+        const max_bs: u16 = if (self.max_block_size == 0) min_bs else self.max_block_size;
+        const min_fs: u32 = if (self.min_frame_size == std.math.maxInt(u32)) 0 else @min(self.min_frame_size, 0xFFFFFF);
+        const max_fs: u32 = @min(self.max_frame_size, 0xFFFFFF);
+
+        std.mem.writeInt(u16, si[0..2], min_bs, .big);
+        std.mem.writeInt(u16, si[2..4], max_bs, .big);
+        si[4] = @truncate(min_fs >> 16);
+        si[5] = @truncate(min_fs >> 8);
+        si[6] = @truncate(min_fs);
+        si[7] = @truncate(max_fs >> 16);
+        si[8] = @truncate(max_fs >> 8);
+        si[9] = @truncate(max_fs);
+
+        const sr = self.config.sample_rate;
+        const ch_m1: u8 = (self.config.channels - 1) & 0x07;
+        const bps_m1: u8 = (self.config.bits_per_sample - 1) & 0x1F;
+        si[10] = @truncate(sr >> 12);
+        si[11] = @truncate(sr >> 4);
+        si[12] = (@as(u8, @truncate(sr & 0x0F)) << 4) | (ch_m1 << 1) | ((bps_m1 >> 4) & 1);
+        si[13] = ((bps_m1 & 0x0F) << 4) | @as(u8, @truncate((self.total_samples >> 32) & 0x0F));
+        std.mem.writeInt(u32, si[14..18], @truncate(self.total_samples), .big);
+
+        var digest: [16]u8 = undefined;
+        self.md5.final(&digest);
+        @memcpy(si[18..34], &digest);
+
+        self.finalized = true;
+        return self.output.toOwnedSlice(self.allocator);
+    }
+
+    fn blockSizeCode(bs: u16) u4 {
+        return switch (bs) {
+            192 => 1,
+            576 => 2,
+            1152 => 3,
+            2304 => 4,
+            4608 => 5,
+            256 => 8,
+            512 => 9,
+            1024 => 10,
+            2048 => 11,
+            4096 => 12,
+            8192 => 13,
+            16384 => 14,
+            32768 => 15,
+            else => if (bs <= 256) 6 else 7,
+        };
+    }
+
+    fn sampleRateCode(sr: u32) u4 {
+        return switch (sr) {
+            88200 => 1,
+            176400 => 2,
+            192000 => 3,
+            8000 => 4,
+            16000 => 5,
+            22050 => 6,
+            24000 => 7,
+            32000 => 8,
+            44100 => 9,
+            48000 => 10,
+            96000 => 11,
+            else => 0, // Get from STREAMINFO
+        };
+    }
+
+    fn sampleSizeCode(bps: u8) u3 {
+        return switch (bps) {
+            8 => 1,
+            12 => 2,
+            16 => 4,
+            20 => 5,
+            24 => 6,
+            32 => 7,
+            else => 0, // Get from STREAMINFO
+        };
+    }
+
+    fn encodeFrame(self: *Self, interleaved: []const i32, block_size: u16, is_last_short: bool) !void {
+        const bs: usize = block_size;
+        const ch: usize = self.config.channels;
+        const bps: u6 = @intCast(self.config.bits_per_sample);
+
+        // Deinterleave channels into planar i64
+        const planar = try self.allocator.alloc(i64, bs * ch);
+        defer self.allocator.free(planar);
+        for (0..bs) |i| {
+            for (0..ch) |c| {
+                planar[c * bs + i] = interleaved[i * ch + c];
+            }
+        }
+
+        // Encode independent subframes
+        var bw_ind = FlacBitWriter{ .allocator = self.allocator };
+        defer bw_ind.deinit();
+        for (0..ch) |c| {
+            try encodeSubframe(self.allocator, &bw_ind, planar[c * bs .. (c + 1) * bs], bps);
+        }
+        try bw_ind.alignZero();
+
+        var chosen_ch_code: u4 = @intCast(ch - 1);
+        var chosen_payload: []const u8 = bw_ind.bytes.items;
+
+        // Optionally test mid-side stereo encoding and pick the smaller frame
+        var bw_ms = FlacBitWriter{ .allocator = self.allocator };
+        defer bw_ms.deinit();
+        if (ch == 2 and self.config.use_mid_side) {
+            const ms_buf = try self.allocator.alloc(i64, bs * 2);
+            defer self.allocator.free(ms_buf);
+            const left = planar[0..bs];
+            const right = planar[bs .. 2 * bs];
+            const mid = ms_buf[0..bs];
+            const side = ms_buf[bs .. 2 * bs];
+            for (0..bs) |i| {
+                mid[i] = (left[i] + right[i]) >> 1;
+                side[i] = left[i] - right[i];
+            }
+            try encodeSubframe(self.allocator, &bw_ms, mid, bps);
+            try encodeSubframe(self.allocator, &bw_ms, side, bps + 1);
+            try bw_ms.alignZero();
+            if (bw_ms.bytes.items.len < bw_ind.bytes.items.len) {
+                chosen_ch_code = 10; // mid-side stereo
+                chosen_payload = bw_ms.bytes.items;
+            }
+        }
+
+        const frame_start = self.output.items.len;
+        const bs_code = blockSizeCode(block_size);
+        const sr_code = sampleRateCode(self.config.sample_rate);
+        const ss_code = sampleSizeCode(self.config.bits_per_sample);
+
+        // Frame header
+        try self.output.appendSlice(self.allocator, &.{
+            0xFF,
+            0xF8, // fixed-blocksize strategy (0)
+            (@as(u8, bs_code) << 4) | @as(u8, sr_code),
+            (@as(u8, chosen_ch_code) << 4) | (@as(u8, ss_code) << 1),
+        });
+
+        var utf8_buf: [7]u8 = undefined;
+        const utf8_len = encodeUtf8CodedNumber(self.frame_number, &utf8_buf);
+        try self.output.appendSlice(self.allocator, utf8_buf[0..utf8_len]);
+
+        if (bs_code == 6) {
+            try self.output.append(self.allocator, @intCast(block_size - 1));
+        } else if (bs_code == 7) {
+            var ext: [2]u8 = undefined;
+            std.mem.writeInt(u16, &ext, block_size - 1, .big);
+            try self.output.appendSlice(self.allocator, &ext);
+        }
+
+        const hdr_crc = crc8(self.output.items[frame_start..]);
+        try self.output.append(self.allocator, hdr_crc);
+
+        // Subframe bitstream
+        try self.output.appendSlice(self.allocator, chosen_payload);
+
+        // Frame footer CRC-16
+        var crc16_bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &crc16_bytes, crc16(self.output.items[frame_start..]), .big);
+        try self.output.appendSlice(self.allocator, &crc16_bytes);
+
+        const frame_len: u32 = @intCast(self.output.items.len - frame_start);
+        if (!is_last_short or self.frame_number == 0) {
+            if (block_size < self.min_block_size) self.min_block_size = block_size;
+            if (block_size > self.max_block_size) self.max_block_size = block_size;
+        }
+        if (frame_len < self.min_frame_size) self.min_frame_size = frame_len;
+        if (frame_len > self.max_frame_size) self.max_frame_size = frame_len;
+        self.frame_number += 1;
+    }
+
+    fn encodeSubframe(allocator: std.mem.Allocator, bw: *FlacBitWriter, samples: []const i64, bps: u6) !void {
+        const n = samples.len;
+        if (n == 0) return;
+
+        // 1. Check CONSTANT
+        const first = samples[0];
+        var is_constant = true;
+        for (samples[1..]) |s| {
+            if (s != first) {
+                is_constant = false;
+                break;
+            }
+        }
+        if (is_constant) {
+            try bw.writeBits(0x00, 8); // sf_type = 0 (CONSTANT), wasted = 0
+            try bw.writeSignedBits(first, bps);
+            return;
+        }
+
+        // 2. Evaluate FIXED orders 0..4 with Rice/Rice2 coding vs VERBATIM
+        const max_order: usize = @min(4, n - 1);
+        const residuals = try allocator.alloc(i64, n);
+        defer allocator.free(residuals);
+
+        const verbatim_bits: u64 = 8 + @as(u64, n) * bps;
+        var best_bits: u64 = verbatim_bits;
+        var best_order: ?usize = null;
+        var best_method: u2 = 0;
+        var best_k: u6 = 0;
+
+        for (0..max_order + 1) |order| {
+            const res_len = n - order;
+            var sum_u: u64 = 0;
+            var max_u: u64 = 0;
+            for (order..n) |i| {
+                const pred: i64 = switch (order) {
+                    0 => 0,
+                    1 => samples[i - 1],
+                    2 => 2 *% samples[i - 1] -% samples[i - 2],
+                    3 => 3 *% samples[i - 1] -% 3 *% samples[i - 2] +% samples[i - 3],
+                    4 => 4 *% samples[i - 1] -% 6 *% samples[i - 2] +% 4 *% samples[i - 3] -% samples[i - 4],
+                    else => unreachable,
+                };
+                const r = samples[i] -% pred;
+                residuals[i - order] = r;
+                const u = foldSignedResidual(r);
+                sum_u +|= u;
+                if (u > max_u) max_u = u;
+            }
+
+            // Pick Rice parameter k near log2(mean(u)) and guard against huge unary runs
+            const mean_u = sum_u / res_len;
+            var k_cand: u6 = if (mean_u == 0) 0 else @intCast(63 - @clz(mean_u));
+            // Ensure max quotient fits comfortably (<= 128) so unary never explodes
+            while (k_cand < 30 and (max_u >> k_cand) > 128) : (k_cand += 1) {}
+            if ((max_u >> k_cand) > 1024) continue;
+
+            const k_lo: u6 = if (k_cand > 0) k_cand - 1 else 0;
+            const k_hi: u6 = @min(k_cand + 1, 30);
+
+            var k: u6 = k_lo;
+            while (k <= k_hi) : (k += 1) {
+                const method: u2 = if (k < 15) 0 else 1;
+                const param_bits: u64 = if (method == 0) 4 else 5;
+                var total_bits: u64 = 8 + @as(u64, order) * bps + 6 + param_bits;
+                var overflow = false;
+                for (residuals[0..res_len]) |r| {
+                    const u = foldSignedResidual(r);
+                    const q = u >> k;
+                    if (q > 4096) {
+                        overflow = true;
+                        break;
+                    }
+                    total_bits += q + 1 + k;
+                    if (total_bits >= best_bits) break;
+                }
+                if (!overflow and total_bits < best_bits) {
+                    best_bits = total_bits;
+                    best_order = order;
+                    best_method = method;
+                    best_k = k;
+                }
+            }
+        }
+
+        if (best_order) |order| {
+            const sf_type: u8 = @intCast(8 + order);
+            try bw.writeBits(sf_type << 1, 8); // wasted = 0
+            for (0..order) |i| {
+                try bw.writeSignedBits(samples[i], bps);
+            }
+            try bw.writeBits(best_method, 2); // 0=RICE (4-bit), 1=RICE2 (5-bit)
+            try bw.writeBits(0, 4); // partition_order = 0 (single partition)
+            try bw.writeBits(best_k, if (best_method == 0) 4 else 5);
+            for (order..n) |i| {
+                const pred: i64 = switch (order) {
+                    0 => 0,
+                    1 => samples[i - 1],
+                    2 => 2 *% samples[i - 1] -% samples[i - 2],
+                    3 => 3 *% samples[i - 1] -% 3 *% samples[i - 2] +% samples[i - 3],
+                    4 => 4 *% samples[i - 1] -% 6 *% samples[i - 2] +% 4 *% samples[i - 3] -% samples[i - 4],
+                    else => unreachable,
+                };
+                try bw.writeRice(foldSignedResidual(samples[i] -% pred), best_k);
+            }
+            return;
+        }
+
+        // 3. Fallback: VERBATIM
+        try bw.writeBits(0x02, 8); // sf_type = 1 (VERBATIM), wasted = 0
+        for (samples) |s| {
+            try bw.writeSignedBits(s, bps);
+        }
+    }
+};
+
+/// One-shot convenience encoder from interleaved i32 PCM to an owned FLAC byte slice.
+pub fn encodePcmI32(allocator: std.mem.Allocator, config: FlacEncoderConfig, samples: []const i32) ![]u8 {
+    var writer = try FlacWriter.init(allocator, config);
+    defer writer.deinit();
+    try writer.writeSamplesI32(samples);
+    return writer.finalize();
+}
+
+// ============================================================================
 // FLAC Detection
 // ============================================================================
 
@@ -1172,4 +1788,81 @@ test "FlacReader decodes CONSTANT, VERBATIM, FIXED, LPC, wasted bits, and mid-si
         frame0.deinit();
     }
     try std.testing.expectError(VideoError.CorruptFrame, bad_reader.decodeNextFrame());
+}
+
+test "FlacWriter RFC 9639 lossless round-trip across 16-bit stereo, 24-bit mono, constant, and tail blocks" {
+    const allocator = std.testing.allocator;
+
+    // 1. Stereo 16-bit 48kHz sine + ramp across multiple blocks + short tail (300 samples, block_size=128)
+    const num_frames: usize = 300;
+    const stereo = try allocator.alloc(i32, num_frames * 2);
+    defer allocator.free(stereo);
+    for (0..num_frames) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 48000.0;
+        const l: i32 = @intFromFloat(@round(@sin(t * 440.0 * 2.0 * std.math.pi) * 20000.0));
+        const r: i32 = @intFromFloat(@round(@cos(t * 440.0 * 2.0 * std.math.pi) * 18000.0));
+        stereo[i * 2] = l;
+        stereo[i * 2 + 1] = r;
+    }
+
+    const encoded = try encodePcmI32(allocator, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bits_per_sample = 16,
+        .block_size = 128,
+        .use_mid_side = true,
+    }, stereo);
+    defer allocator.free(encoded);
+
+    // Must achieve real lossless compression over raw PCM (300 * 2 * 2 = 1200 bytes)
+    try std.testing.expect(encoded.len < num_frames * 4);
+    try std.testing.expect(isFlac(encoded));
+
+    // Verify STREAMINFO metadata and exact MD5 digest
+    var reader = try FlacReader.init(allocator, encoded);
+    defer reader.deinit();
+    const si = reader.stream_info.?;
+    try std.testing.expectEqual(@as(u32, 48000), si.sample_rate);
+    try std.testing.expectEqual(@as(u8, 2), si.channels);
+    try std.testing.expectEqual(@as(u8, 16), si.bits_per_sample);
+    try std.testing.expectEqual(@as(u64, num_frames), si.total_samples);
+
+    var md5_calc = std.crypto.hash.Md5.init(.{});
+    for (stereo) |s| {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(i16, &b, @intCast(s), .little);
+        md5_calc.update(&b);
+    }
+    var expected_md5: [16]u8 = undefined;
+    md5_calc.final(&expected_md5);
+    try std.testing.expectEqualSlices(u8, &expected_md5, &si.md5_signature);
+
+    // Bit-exact sample verification
+    const decoded = try reader.decodeAllPcmI32(allocator);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualSlices(i32, stereo, decoded);
+
+    // 2. Mono 24-bit with silence/constant block + high-amplitude noise
+    const mono24 = try allocator.alloc(i32, 200);
+    defer allocator.free(mono24);
+    for (0..64) |i| mono24[i] = 123456; // CONSTANT block
+    for (64..200) |i| {
+        const v: i32 = @as(i32, @intCast(i * 65537)) - 6_000_000;
+        mono24[i] = std.math.clamp(v, -8_388_608, 8_388_607);
+    }
+
+    const encoded24 = try encodePcmI32(allocator, .{
+        .sample_rate = 96000,
+        .channels = 1,
+        .bits_per_sample = 24,
+        .block_size = 64,
+    }, mono24);
+    defer allocator.free(encoded24);
+
+    var r24 = try FlacReader.init(allocator, encoded24);
+    defer r24.deinit();
+    try std.testing.expectEqual(@as(u8, 24), r24.getBitsPerSample().?);
+    const decoded24 = try r24.decodeAllPcmI32(allocator);
+    defer allocator.free(decoded24);
+    try std.testing.expectEqualSlices(i32, mono24, decoded24);
 }
