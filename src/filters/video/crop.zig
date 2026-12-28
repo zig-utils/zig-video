@@ -54,7 +54,8 @@ pub const CropFilter = struct {
         // Validate crop region. Check each component against the input
         // dimensions before summing to avoid u32 overflow bypassing the
         // bounds check (e.g. x=0xFFFFFFFF, width=1 would "wrap" past it).
-        if (self.x > input.width or self.width > input.width - self.x or
+        if (self.width == 0 or self.height == 0 or
+            self.x > input.width or self.width > input.width - self.x or
             self.y > input.height or self.height > input.height - self.y)
         {
             return VideoError.InvalidDimensions;
@@ -165,14 +166,14 @@ fn getChromaOffsetY(format: PixelFormat, luma_offset: u32) usize {
 
 fn getChromaDim(format: PixelFormat, luma_dim: u32) usize {
     return switch (format) {
-        .yuv420p, .yuv422p => (luma_dim + 1) / 2,
+        .yuv420p, .yuv422p => (@as(usize, luma_dim) + 1) / 2,
         else => luma_dim,
     };
 }
 
 fn getChromaDimY(format: PixelFormat, luma_height: u32) usize {
     return switch (format) {
-        .yuv420p => (luma_height + 1) / 2,
+        .yuv420p => (@as(usize, luma_height) + 1) / 2,
         else => luma_height,
     };
 }
@@ -212,4 +213,16 @@ test "CropFilter output size" {
 
     try std.testing.expectEqual(@as(u32, 640), size.width);
     try std.testing.expectEqual(@as(u32, 480), size.height);
+}
+
+test "CropFilter rejects zero dimensions" {
+    const allocator = std.testing.allocator;
+    var input_frame = try VideoFrame.init(allocator, 8, 8, .rgba32);
+    defer input_frame.deinit();
+
+    const zero_w = CropFilter.init(allocator, 0, 0, 0, 4);
+    try std.testing.expectError(VideoError.InvalidDimensions, zero_w.apply(&input_frame));
+
+    const zero_h = CropFilter.init(allocator, 0, 0, 4, 0);
+    try std.testing.expectError(VideoError.InvalidDimensions, zero_h.apply(&input_frame));
 }

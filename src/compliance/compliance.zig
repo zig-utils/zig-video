@@ -160,6 +160,7 @@ pub const TransferCharacteristics = struct {
         const c2: f64 = 2413.0 / 4096.0 * 32.0;
         const c3: f64 = 2392.0 / 4096.0 * 32.0;
 
+        if (!std.math.isFinite(linear) or linear <= 0.0) return 0.0;
         const y = linear / 10000.0; // Normalize to 10000 nits
         const ym1 = std.math.pow(f64, y, m1);
         return std.math.pow(f64, (c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
@@ -173,8 +174,12 @@ pub const TransferCharacteristics = struct {
         const c2: f64 = 2413.0 / 4096.0 * 32.0;
         const c3: f64 = 2392.0 / 4096.0 * 32.0;
 
-        const vm2 = std.math.pow(f64, value, 1.0 / m2);
-        const y = std.math.pow(f64, @max(vm2 - c1, 0.0) / (c2 - c3 * vm2), 1.0 / m1);
+        if (!std.math.isFinite(value) or value <= 0.0) return 0.0;
+        const clamped = std.math.clamp(value, 0.0, 1.0);
+        const vm2 = std.math.pow(f64, clamped, 1.0 / m2);
+        const denom = c2 - c3 * vm2;
+        if (denom <= 0.0) return 10000.0;
+        const y = std.math.pow(f64, @max(vm2 - c1, 0.0) / denom, 1.0 / m1);
         return y * 10000.0;
     }
 
@@ -184,6 +189,7 @@ pub const TransferCharacteristics = struct {
         const b: f64 = 1.0 - 4.0 * a;
         const c: f64 = 0.5 - a * @log(@as(f64, 4.0 * a));
 
+        if (!std.math.isFinite(linear) or linear <= 0.0) return 0.0;
         if (linear <= 1.0 / 12.0) {
             return @sqrt(3.0 * linear);
         }
@@ -461,7 +467,7 @@ pub const SmptTimecode = struct {
         const frames_per_minute = @as(u64, fps) * 60;
         const frames_per_hour = frames_per_minute * 60;
 
-        const hours: u8 = @intCast(remaining / frames_per_hour);
+        const hours: u8 = @intCast((remaining / frames_per_hour) % 24);
         remaining %= frames_per_hour;
 
         const minutes: u8 = @intCast(remaining / frames_per_minute);
@@ -500,7 +506,7 @@ pub const SmptTimecode = struct {
             d = d10 * 10;
         }
 
-        const hours: u8 = @intCast(d / 60);
+        const hours: u8 = @intCast((d / 60) % 24);
         const minutes: u8 = @intCast(d % 60);
         const frames_this_min = m;
         const seconds: u8 = @intCast(frames_this_min / fps);
@@ -549,17 +555,19 @@ pub const SmptTimecode = struct {
 
         // Subtract dropped frames
         const drop_adjustment = drop_frames * (total_minutes - total_minutes / 10);
-        frame_count -= drop_adjustment;
+        frame_count -|= drop_adjustment;
 
         return frame_count;
     }
 
     /// Convert to timestamp in microseconds
     pub fn toMicroseconds(self: Self) u64 {
-        const frame_count = self.toFrameCount();
+        const frame_count: u128 = self.toFrameCount();
         const fps = self.frame_rate.toRational();
+        if (fps.num <= 0 or fps.den <= 0) return 0;
         // timestamp_us = frame_count * 1000000 * den / num
-        return (frame_count * 1000000 * fps.den) / fps.num;
+        const us = (frame_count * 1_000_000 * @as(u128, @intCast(fps.den))) / @as(u128, @intCast(fps.num));
+        return @intCast(@min(us, std.math.maxInt(u64)));
     }
 
     /// Format as string "HH:MM:SS:FF" or "HH:MM:SS;FF" (drop-frame)
@@ -577,6 +585,7 @@ pub const SmptTimecode = struct {
     /// Parse from string
     pub fn fromString(str: []const u8) ?Self {
         if (str.len < 11) return null;
+        if (str[2] != ':' or str[5] != ':' or (str[8] != ':' and str[8] != ';')) return null;
 
         const drop_frame = str[8] == ';';
 
@@ -599,9 +608,9 @@ pub const SmptTimecode = struct {
     pub fn addFrames(self: Self, frame_delta: i64) Self {
         const current = self.toFrameCount();
         const new_count = if (frame_delta < 0)
-            current -| @as(u64, @intCast(-frame_delta))
+            current -| @abs(frame_delta)
         else
-            current + @as(u64, @intCast(frame_delta));
+            current +| @as(u64, @intCast(frame_delta));
 
         return fromFrameCount(new_count, self.frame_rate);
     }
@@ -846,4 +855,19 @@ test "TransferCharacteristics BT.709" {
     const encoded = transfer.apply(original);
     const decoded = transfer.applyInverse(encoded);
     try std.testing.expectApproxEqAbs(original, decoded, 0.001);
+}
+
+test "Compliance guards SmptTimecode wrap/minInt and PQ/HLG edge inputs" {
+    const wrapped = SmptTimecode.fromFrameCount(100_000_000, .fps_30);
+    try std.testing.expect(wrapped.hours < 24);
+    const neg_min = wrapped.addFrames(std.math.minInt(i64));
+    try std.testing.expectEqual(@as(u8, 0), neg_min.hours);
+    try std.testing.expect(SmptTimecode.fromString("01X23Y45Z12") == null);
+
+    const pq = TransferCharacteristics{ .standard = .bt2100_pq };
+    try std.testing.expectEqual(@as(f64, 0.0), pq.apply(-1.0));
+    try std.testing.expect(std.math.isFinite(pq.applyInverse(1.0)));
+
+    const hlg = TransferCharacteristics{ .standard = .bt2100_hlg };
+    try std.testing.expectEqual(@as(f64, 0.0), hlg.apply(-5.0));
 }

@@ -74,8 +74,17 @@ pub const BitrateAnalyzer = struct {
         };
 
         try self.samples.append(self.allocator, sample);
-        self.total_bytes += size_bytes;
-        self.total_duration_ms = timestamp_ms - (self.start_timestamp orelse 0);
+        self.total_bytes +|= size_bytes;
+        const start_ts = self.start_timestamp orelse timestamp_ms;
+        if (timestamp_ms < start_ts) {
+            self.total_duration_ms +|= start_ts - timestamp_ms;
+            self.start_timestamp = timestamp_ms;
+        } else {
+            const span = timestamp_ms - start_ts;
+            if (span > self.total_duration_ms) {
+                self.total_duration_ms = span;
+            }
+        }
 
         // Update min/max with moving window
         if (self.samples.items.len > 1) {
@@ -109,7 +118,7 @@ pub const BitrateAnalyzer = struct {
             window_bytes += sample.frame_size_bytes;
         }
 
-        const window_duration_ms = current.timestamp_ms - self.samples.items[window_start_index].timestamp_ms;
+        const window_duration_ms = current.timestamp_ms -| self.samples.items[window_start_index].timestamp_ms;
         if (window_duration_ms == 0) return 0.0;
 
         const window_duration_s = @as(f64, @floatFromInt(window_duration_ms)) / 1000.0;
@@ -196,10 +205,10 @@ pub const BitrateAnalyzer = struct {
 
         // Simulate VBV buffer model using average bitrate, 2-second buffer, and 1-second initial pre-roll
         var vbv_violations: u64 = 0;
-        if (avg_bitrate > 0.0 and self.samples.items.len > 1) {
-            const max_bps: u64 = @intFromFloat(@max(1.0, avg_bitrate));
-            var sim = VbvSimulator.init(max_bps * 2, max_bps);
-            sim.current_buffer_bits = @intCast(max_bps);
+        if (avg_bitrate > 0.0 and std.math.isFinite(avg_bitrate) and self.samples.items.len > 1) {
+            const max_bps: u64 = @intFromFloat(std.math.clamp(avg_bitrate, 1.0, 4.0e18));
+            var sim = VbvSimulator.init(max_bps *| 2, max_bps);
+            sim.current_buffer_bits = @intCast(@min(max_bps, @as(u64, std.math.maxInt(i64))));
             for (self.samples.items, 0..) |sample, i| {
                 const dur_ms: u64 = if (i + 1 < self.samples.items.len and self.samples.items[i + 1].timestamp_ms > sample.timestamp_ms)
                     self.samples.items[i + 1].timestamp_ms - sample.timestamp_ms
@@ -284,10 +293,11 @@ pub const VbvSimulator = struct {
     overflow_count: u64,
 
     pub fn init(buffer_size_bits: u64, max_bitrate_bps: u64) VbvSimulator {
+        const clamped_buf: u64 = @min(buffer_size_bits, @as(u64, std.math.maxInt(i64)));
         return .{
-            .buffer_size_bits = buffer_size_bits,
+            .buffer_size_bits = clamped_buf,
             .max_bitrate_bps = max_bitrate_bps,
-            .current_buffer_bits = @intCast(buffer_size_bits), // Start full
+            .current_buffer_bits = @intCast(clamped_buf), // Start full
             .underflow_count = 0,
             .overflow_count = 0,
         };
@@ -295,25 +305,26 @@ pub const VbvSimulator = struct {
 
     /// Process a frame (MPEG/H.264 HRD/VBV leaky bucket: decode removes frame, then buffer fills)
     pub fn processFrame(self: *VbvSimulator, frame_size_bits: u64, frame_duration_ms: u64) void {
-        // Remove frame bits at decode time
-        self.current_buffer_bits -= @as(i64, @intCast(frame_size_bits));
+        // Remove frame bits at decode time using i128 to prevent signed overflow
+        var level: i128 = @as(i128, self.current_buffer_bits) - @as(i128, frame_size_bits);
 
         // Check underflow
-        if (self.current_buffer_bits < 0) {
+        if (level < 0) {
             self.underflow_count += 1;
-            self.current_buffer_bits = 0;
+            level = 0;
         }
 
         // Fill buffer over frame duration at max_bitrate_bps
-        const frame_duration_s = @as(f64, @floatFromInt(frame_duration_ms)) / 1000.0;
-        const bits_from_decoder = @as(i64, @intFromFloat(@as(f64, @floatFromInt(self.max_bitrate_bps)) * frame_duration_s));
-        self.current_buffer_bits += bits_from_decoder;
+        const fill_bits: i128 = @intCast((@as(u128, self.max_bitrate_bps) * @as(u128, frame_duration_ms)) / 1000);
+        level += fill_bits;
 
         // Check overflow
-        if (self.current_buffer_bits > @as(i64, @intCast(self.buffer_size_bits))) {
+        const max_level: i128 = self.buffer_size_bits;
+        if (level > max_level) {
             self.overflow_count += 1;
-            self.current_buffer_bits = @intCast(self.buffer_size_bits);
+            level = max_level;
         }
+        self.current_buffer_bits = @intCast(std.math.clamp(level, 0, std.math.maxInt(i64)));
     }
 
     pub fn getViolations(self: *VbvSimulator) u64 {
@@ -321,6 +332,7 @@ pub const VbvSimulator = struct {
     }
 
     pub fn getBufferFullness(self: *VbvSimulator) f64 {
+        if (self.buffer_size_bits == 0) return 0.0;
         return @as(f64, @floatFromInt(self.current_buffer_bits)) / @as(f64, @floatFromInt(self.buffer_size_bits));
     }
 };
@@ -342,7 +354,7 @@ pub const GopAnalyzer = struct {
         min_frame_size: u32,
 
         pub fn getDuration(self: *const GopStats) u64 {
-            return self.end_timestamp_ms - self.start_timestamp_ms;
+            return self.end_timestamp_ms -| self.start_timestamp_ms;
         }
 
         pub fn getAverageBitrate(self: *const GopStats) f64 {
@@ -452,4 +464,37 @@ test "BitrateAnalyzer computes VBV buffer violations on bursty streams" {
     }
     const bursty_stats = try bursty.getStats();
     try std.testing.expect(bursty_stats.vbv_buffer_violations > 0);
+}
+
+test "BitrateAnalyzer, VbvSimulator, and GopStats handle out-of-order and boundary inputs" {
+    var analyzer = BitrateAnalyzer.init(std.testing.allocator, 1000);
+    defer analyzer.deinit();
+
+    // Out-of-order timestamps must not underflow and should preserve total span
+    try analyzer.addFrame(500, 1000, .i_frame, true);
+    try analyzer.addFrame(100, 500, .b_frame, false);
+    try analyzer.addFrame(300, 500, .p_frame, false);
+    const stats = try analyzer.getStats();
+    try std.testing.expectEqual(@as(u64, 3), stats.total_frames);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), stats.duration_seconds, 1e-6);
+
+    // Zero-size VBV buffer and huge frame/duration must not divide by zero or overflow
+    var zero_vbv = VbvSimulator.init(0, 1_000_000);
+    try std.testing.expectEqual(@as(f64, 0.0), zero_vbv.getBufferFullness());
+    zero_vbv.processFrame(std.math.maxInt(u64), std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(u64, 1), zero_vbv.underflow_count);
+
+    // Inverted GOP timestamps saturate duration to 0
+    const inverted_gop = GopAnalyzer.GopStats{
+        .start_timestamp_ms = 1000,
+        .end_timestamp_ms = 200,
+        .i_frame_count = 1,
+        .p_frame_count = 0,
+        .b_frame_count = 0,
+        .total_bytes = 1000,
+        .max_frame_size = 1000,
+        .min_frame_size = 1000,
+    };
+    try std.testing.expectEqual(@as(u64, 0), inverted_gop.getDuration());
+    try std.testing.expectEqual(@as(f64, 0.0), inverted_gop.getAverageBitrate());
 }

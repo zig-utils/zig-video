@@ -244,18 +244,32 @@ pub const VfrHandler = struct {
         const threshold = @divFloor(avg_duration * avg_duration, 100); // 10% variance threshold
         self.is_vfr = duration_variance > threshold;
 
-        // Calculate detected frame rate
+        // Calculate detected frame rate safely (clamp durations to [1, maxInt(u32)])
         const fps_num: u32 = 1000000;
-        const fps_den: u32 = @intCast(avg_duration);
-        const detected_fps = types.Rational{ .num = fps_num, .denom = fps_den };
+        const clampDen = struct {
+            fn f(d: u64) u32 {
+                if (d == 0 or d == std.math.maxInt(u64)) return 1;
+                return @intCast(@min(d, std.math.maxInt(u32)));
+            }
+        }.f;
+        const avg_u64: u64 = @intCast(@min(avg_duration, std.math.maxInt(u64)));
+        const detected_fps = types.Rational{ .num = fps_num, .denom = clampDen(avg_u64) };
+        const min_fps = if (self.max_frame_duration > 0)
+            types.Rational{ .num = 1000000, .denom = clampDen(self.max_frame_duration) }
+        else
+            types.Rational{ .num = 0, .denom = 1 };
+        const max_fps = if (self.min_frame_duration != std.math.maxInt(u64) and self.min_frame_duration > 0)
+            types.Rational{ .num = 1000000, .denom = clampDen(self.min_frame_duration) }
+        else
+            types.Rational{ .num = 0, .denom = 1 };
 
         return .{
             .is_vfr = self.is_vfr.?,
             .frame_count = @intCast(self.frame_times.items.len),
-            .min_fps = types.Rational{ .num = 1000000, .denom = @intCast(self.max_frame_duration) },
-            .max_fps = types.Rational{ .num = 1000000, .denom = @intCast(self.min_frame_duration) },
+            .min_fps = min_fps,
+            .max_fps = max_fps,
             .average_fps = detected_fps,
-            .variance_us = @intCast(@as(u64, @truncate(duration_variance))),
+            .variance_us = @intCast(@min(duration_variance, std.math.maxInt(u64))),
         };
     }
 
@@ -276,9 +290,11 @@ pub const VfrHandler = struct {
     /// Get interpolated timestamp for CFR output
     pub fn getCfrTimestamp(self: *const Self, frame_index: u64) ?u64 {
         if (self.target_cfr) |fps| {
+            if (fps.num <= 0 or fps.denom <= 0) return null;
             // timestamp = frame_index * (1,000,000 / fps)
-            const frame_duration_us = @divFloor(@as(u64, 1000000) * @as(u64, @intCast(fps.denom)), @as(u64, @intCast(fps.num)));
-            return frame_index * frame_duration_us;
+            const frame_duration_us = @divFloor(@as(u128, 1000000) * @as(u128, @intCast(fps.denom)), @as(u128, @intCast(fps.num)));
+            const ts = @as(u128, frame_index) * frame_duration_us;
+            return @intCast(@min(ts, std.math.maxInt(u64)));
         }
         return null;
     }
@@ -335,7 +351,8 @@ pub const LargeFileHandler = struct {
     pub fn setFileSize(self: *Self, size: u64) void {
         self.file_size = size;
         self.use_64bit_offsets = size > SIZE_4GB;
-        self.total_chunks = @divFloor(size, self.chunk_size) + 1;
+        const effective_chunk = if (self.chunk_size > 0) self.chunk_size else 1;
+        self.total_chunks = @divFloor(size, effective_chunk) + 1;
     }
 
     /// Check if file requires special handling
@@ -479,30 +496,36 @@ pub const TimecodeDiscontinuityHandler = struct {
     pub fn checkTimestamp(self: *Self, timestamp: u64, frame_duration_us: u64, position: u64) !?Discontinuity {
         defer {
             self.last_timestamp = timestamp;
-            self.expected_next = timestamp + frame_duration_us;
+            self.expected_next = timestamp +| frame_duration_us;
         }
 
         if (self.expected_next) |expected| {
-            const diff: i64 = @as(i64, @intCast(timestamp)) - @as(i64, @intCast(expected));
+            const diff_i128: i128 = @as(i128, timestamp) - @as(i128, expected);
+            const abs_diff: u128 = @abs(diff_i128);
 
             // Check if within tolerance
-            if (@abs(diff) <= self.tolerance_us) {
+            if (abs_diff <= self.tolerance_us) {
                 return null;
             }
 
+            const diff: i64 = @intCast(std.math.clamp(diff_i128, std.math.minInt(i64), std.math.maxInt(i64)));
+
             // Determine discontinuity type
-            const disc_type: Discontinuity.Type = if (diff > 0) blk: {
+            const disc_type: Discontinuity.Type = if (diff_i128 > 0) blk: {
                 // Forward jump - check if it's a 32-bit wrap
                 if (self.last_timestamp) |last| {
                     const max_32bit: u64 = 0xFFFFFFFF;
-                    if (last > max_32bit - frame_duration_us * 100 and timestamp < frame_duration_us * 100) {
+                    const wrap_window = frame_duration_us *| 100;
+                    if (last > (max_32bit -| wrap_window) and timestamp < wrap_window) {
                         break :blk .wrap_around;
                     }
                 }
                 // Check if it looks like missing frames
-                const frames_missing = @divFloor(@as(u64, @intCast(diff)), frame_duration_us);
-                if (frames_missing > 0 and frames_missing < 1000) {
-                    break :blk .missing_frames;
+                if (frame_duration_us > 0) {
+                    const frames_missing = abs_diff / frame_duration_us;
+                    if (frames_missing > 0 and frames_missing < 1000) {
+                        break :blk .missing_frames;
+                    }
                 }
                 break :blk .forward_jump;
             } else .backward_jump;
@@ -524,7 +547,7 @@ pub const TimecodeDiscontinuityHandler = struct {
 
     /// Get corrected timestamp (accounting for discontinuities)
     pub fn getCorrectedTimestamp(self: *const Self, timestamp: u64) u64 {
-        var correction: i64 = 0;
+        var correction: i128 = 0;
 
         for (self.discontinuities.items) |disc| {
             if (timestamp >= disc.actual_timestamp) {
@@ -533,11 +556,9 @@ pub const TimecodeDiscontinuityHandler = struct {
             }
         }
 
-        // Apply correction with saturation
-        if (correction < 0 and @as(u64, @intCast(-correction)) > timestamp) {
-            return 0;
-        }
-        return @intCast(@as(i64, @intCast(timestamp)) + correction);
+        const adjusted = @as(i128, timestamp) + correction;
+        if (adjusted <= 0) return 0;
+        return @intCast(@min(adjusted, std.math.maxInt(u64)));
     }
 
     /// Get discontinuity summary
@@ -696,4 +717,21 @@ test "TimecodeDiscontinuityHandler" {
 
     const summary = handler.getSummary();
     try std.testing.expectEqual(@as(u32, 1), summary.total_discontinuities);
+}
+
+test "Robustness handlers guard duplicate VFR timestamps and zero frame_duration_us" {
+    const allocator = std.testing.allocator;
+
+    var vfr = VfrHandler.init(allocator);
+    defer vfr.deinit();
+    try vfr.recordFrameTime(1000);
+    try vfr.recordFrameTime(1000);
+    const analysis = try vfr.analyze();
+    try std.testing.expectEqual(@as(u32, 2), analysis.frame_count);
+
+    var tc = TimecodeDiscontinuityHandler.init(allocator);
+    defer tc.deinit();
+    _ = try tc.checkTimestamp(0, 0, 0);
+    _ = try tc.checkTimestamp(100_000, 0, 1);
+    _ = tc.getCorrectedTimestamp(100_000);
 }
