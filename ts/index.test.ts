@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import {
   convertSubtitles,
+  decodeGifFrame,
   decodeMjpeg,
   detectFormat,
+  encodeGif,
   encodeMjpeg,
   Format,
   probe,
+  remux,
   rgbaToYuv420p,
   ScaleAlgo,
   scaleRgba,
@@ -111,5 +114,28 @@ describe('zig-video FFI', () => {
 
     const backToSrt = convertSubtitles(ttml, SubtitleFormat.Srt)
     expect(backToSrt.includes('Hello Bun FFI')).toBe(true)
+  })
+
+  it('encodes and decodes animated GIF frames and remuxes containers via C ABI', () => {
+    const f0 = new Uint8Array([
+      220, 40, 40, 220, 40, 40,
+      220, 40, 40, 220, 40, 40,
+    ])
+    const f1 = new Uint8Array([
+      40, 40, 220, 40, 40, 220,
+      40, 40, 220, 40, 40, 220,
+    ])
+    const gifBytes = encodeGif([f0, f1], 2, 2, 10)
+    expect(detectFormat(gifBytes)).toBe(Format.Gif)
+
+    const decoded1 = decodeGifFrame(gifBytes, 1)
+    expect(decoded1.width).toBe(2)
+    expect(decoded1.height).toBe(2)
+    expect(decoded1.pixels.length).toBe(12)
+    expect(decoded1.pixels[2]!).toBeGreaterThan(150)
+
+    expect(() => encodeGif([], 2, 2)).toThrow(RangeError)
+    expect(() => remux(new Uint8Array(0), Format.Mp4)).toThrow(RangeError)
+    expect(() => remux(new Uint8Array([1, 2, 3, 4]), Format.Mp4)).toThrow()
   })
 })

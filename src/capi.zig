@@ -366,6 +366,101 @@ export fn zig_video_convert_subtitles_v1(
     return .ok;
 }
 
+export fn zig_video_remux_v1(
+    input: ?[*]const u8,
+    input_len: usize,
+    target_format: u32,
+    out_bytes: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = input orelse return .invalid_argument;
+    const out = out_bytes orelse return .invalid_argument;
+    if (input_len == 0) return .invalid_argument;
+
+    const target: video.ContainerFormat = switch (target_format) {
+        1, 2 => .mp4,
+        3 => .webm,
+        4 => .mkv,
+        5 => .flv,
+        6 => .ts,
+        9 => .avi,
+        else => return .unsupported_format,
+    };
+
+    const remuxed = video.remuxMemory(capiAllocator(), src[0..input_len], target, .{}) catch |e| return mapError(e);
+    out.* = .{ .data = remuxed.ptr, .len = remuxed.len };
+    return .ok;
+}
+
+export fn zig_video_encode_gif_v1(
+    rgb24_frames: ?[*]const u8,
+    frame_count: u32,
+    width: u32,
+    height: u32,
+    delay_cs: u16,
+    out_bytes: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = rgb24_frames orelse return .invalid_argument;
+    const out = out_bytes orelse return .invalid_argument;
+    if (frame_count == 0 or width == 0 or height == 0 or width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) {
+        return .invalid_argument;
+    }
+    const frame_bytes = std.math.mul(usize, std.math.mul(usize, width, height) catch return .invalid_argument, 3) catch return .invalid_argument;
+    const total_bytes = std.math.mul(usize, frame_bytes, frame_count) catch return .invalid_argument;
+
+    var writer = video.GifWriter.init(capiAllocator(), @intCast(width), @intCast(height));
+    defer writer.deinit();
+
+    const all = src[0..total_bytes];
+    for (0..frame_count) |i| {
+        const start = i * frame_bytes;
+        writer.addFrame(all[start .. start + frame_bytes], if (delay_cs == 0) 10 else delay_cs) catch |e| return mapError(e);
+    }
+
+    const encoded = writer.write() catch |e| return mapError(e);
+    out.* = .{ .data = encoded.ptr, .len = encoded.len };
+    return .ok;
+}
+
+export fn zig_video_decode_gif_frame_v1(
+    gif_bytes: ?[*]const u8,
+    len: usize,
+    frame_index: u32,
+    out_image: ?*ImageRgb24C,
+) Status {
+    clearLastError();
+    const src = gif_bytes orelse return .invalid_argument;
+    const out = out_image orelse return .invalid_argument;
+    if (len == 0) return .invalid_argument;
+
+    var reader = video.GifReader.init(capiAllocator(), src[0..len]) catch |e| return mapError(e);
+    defer reader.deinit();
+    reader.readFrames() catch |e| return mapError(e);
+
+    if (frame_index >= reader.frames.items.len) return .invalid_argument;
+    const w: usize = reader.header.width;
+    const h: usize = reader.header.height;
+    if (w == 0 or h == 0) return .invalid_format;
+    const canvas_len = std.math.mul(usize, std.math.mul(usize, w, h) catch return .invalid_format, 3) catch return .invalid_format;
+
+    const canvas = capiAllocator().alloc(u8, canvas_len) catch |e| return mapError(e);
+    errdefer capiAllocator().free(canvas);
+    @memset(canvas, 0);
+
+    for (0..frame_index + 1) |fi| {
+        reader.renderFrameRgb24(fi, canvas) catch |e| return mapError(e);
+    }
+
+    out.* = .{
+        .pixels = canvas.ptr,
+        .byte_len = canvas.len,
+        .width = reader.header.width,
+        .height = reader.header.height,
+    };
+    return .ok;
+}
+
 export fn zig_video_bytes_free_v1(buf: ?*BytesC) void {
     const b = buf orelse return;
     if (b.data) |p| {
@@ -440,4 +535,35 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const vtt_slice = vtt_bytes.data.?[0..vtt_bytes.len];
     try std.testing.expect(std.mem.startsWith(u8, vtt_slice, "WEBVTT"));
     try std.testing.expect(std.mem.indexOf(u8, vtt_slice, "Hello C ABI") != null);
+
+    // GIF encode + decode via C ABI
+    const gif_frames = [_]u8{
+        200, 50,  50, 200, 50,  50, 200, 50,  50, 200, 50,  50,
+        50,  200, 50, 50,  200, 50, 50,  200, 50, 50,  200, 50,
+    };
+    var gif_bytes: BytesC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_encode_gif_v1(&gif_frames, 2, 2, 2, 10, &gif_bytes));
+    defer zig_video_bytes_free_v1(&gif_bytes);
+    try std.testing.expect(gif_bytes.data != null and gif_bytes.len > 13);
+
+    var decoded_gif: ImageRgb24C = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_decode_gif_frame_v1(gif_bytes.data, gif_bytes.len, 1, &decoded_gif));
+    defer zig_video_image_free_v1(&decoded_gif);
+    try std.testing.expectEqual(@as(u32, 2), decoded_gif.width);
+    try std.testing.expectEqual(@as(u32, 2), decoded_gif.height);
+    try std.testing.expectEqual(@as(usize, 12), decoded_gif.byte_len);
+
+    // Remux WebM -> WebM via C ABI
+    var wm = video.WebmMuxer.init(std.testing.allocator, .webm);
+    defer wm.deinit();
+    const vt = try wm.addVideoTrack(.{ .codec_id = video.WebmCodecId.V_VP9, .width = 160, .height = 90 });
+    try wm.writePacket(vt, 0, &.{ 0x82, 0x49, 0x83, 0x42 }, true);
+    const wm_in = try wm.finalize();
+    defer std.testing.allocator.free(wm_in);
+
+    var remux_out: BytesC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_remux_v1(wm_in.ptr, wm_in.len, 3, &remux_out));
+    defer zig_video_bytes_free_v1(&remux_out);
+    try std.testing.expect(remux_out.data != null and remux_out.len > 0);
+    try std.testing.expectEqual(@as(u32, 3), zig_video_detect_format_v1(remux_out.data, remux_out.len));
 }

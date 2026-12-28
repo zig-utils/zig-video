@@ -138,6 +138,29 @@ zig_video_status zig_video_convert_subtitles_v1(
     zig_video_bytes *out_bytes
 );
 
+zig_video_status zig_video_remux_v1(
+    const uint8_t *input,
+    size_t input_len,
+    uint32_t target_format,
+    zig_video_bytes *out_bytes
+);
+
+zig_video_status zig_video_encode_gif_v1(
+    const uint8_t *rgb24_frames,
+    uint32_t frame_count,
+    uint32_t width,
+    uint32_t height,
+    uint16_t delay_cs,
+    zig_video_bytes *out_bytes
+);
+
+zig_video_status zig_video_decode_gif_frame_v1(
+    const uint8_t *gif_bytes,
+    size_t len,
+    uint32_t frame_index,
+    zig_video_image_rgb24 *out_image
+);
+
 void zig_video_bytes_free_v1(zig_video_bytes *buf);
 void zig_video_image_free_v1(zig_video_image_rgb24 *image);
 

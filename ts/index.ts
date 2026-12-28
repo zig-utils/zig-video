@@ -108,6 +108,18 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_remux_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_encode_gif_v1: {
+    args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u16, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_decode_gif_frame_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
 } as const
@@ -334,5 +346,103 @@ export function convertSubtitles(input: string | Uint8Array, target: SubtitleFor
   }
   finally {
     lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function remux(input: Uint8Array, target: FormatCode): Uint8Array {
+  if (input.length === 0) {
+    throw new RangeError('zig-video remux: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_remux_v1(ptr(input), input.length, target, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video remux failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function encodeGif(
+  framesRgb24: Uint8Array[],
+  width: number,
+  height: number,
+  delayCs = 10,
+): Uint8Array {
+  assertPositiveDims(width, height, 'encodeGif')
+  if (framesRgb24.length === 0) {
+    throw new RangeError('zig-video encodeGif: at least one frame is required')
+  }
+  const frameBytes = width * height * 3
+  const packed = new Uint8Array(frameBytes * framesRgb24.length)
+  for (let i = 0; i < framesRgb24.length; i++) {
+    const f = framesRgb24[i]!
+    if (f.length < frameBytes) {
+      throw new RangeError('zig-video encodeGif: frame RGB24 buffer too small for dimensions')
+    }
+    packed.set(f.subarray(0, frameBytes), i * frameBytes)
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_gif_v1(
+    ptr(packed),
+    framesRgb24.length,
+    width,
+    height,
+    delayCs,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodeGif failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodeGifFrame(
+  gifBytes: Uint8Array,
+  frameIndex = 0,
+): { width: number; height: number; pixels: Uint8Array } {
+  if (gifBytes.length === 0) {
+    throw new RangeError('zig-video decodeGifFrame: input buffer must not be empty')
+  }
+  if (!Number.isInteger(frameIndex) || frameIndex < 0) {
+    throw new RangeError('zig-video decodeGifFrame: frameIndex must be a non-negative integer')
+  }
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_gif_frame_v1(
+    ptr(gifBytes),
+    gifBytes.length,
+    frameIndex,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodeGifFrame failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const pixelsPtr = Number(view.getBigUint64(0, true))
+  const byteLen = Number(view.getBigUint64(8, true))
+  const width = view.getUint32(16, true)
+  const height = view.getUint32(20, true)
+  try {
+    return { width, height, pixels: copyNativeBytes(pixelsPtr, byteLen) }
+  }
+  finally {
+    lib.symbols.zig_video_image_free_v1(ptr(outBuf))
   }
 }

@@ -76,5 +76,35 @@ int main(void) {
     }
     int vtt_ok = (vtt.data[0] == 'W' && vtt.data[1] == 'E' && vtt.data[2] == 'B' && vtt.data[3] == 'V');
     zig_video_bytes_free_v1(&vtt);
-    return vtt_ok ? 0 : 14;
+    if (!vtt_ok) {
+        return 14;
+    }
+
+    const uint8_t gif_rgb[2 * 2 * 3] = {
+        220, 40, 40, 220, 40, 40,
+        40, 220, 40, 40, 220, 40,
+    };
+    zig_video_bytes gif = {0};
+    if (zig_video_encode_gif_v1(gif_rgb, 1, 2, 2, 10, &gif) != ZIG_VIDEO_OK || gif.len < 13) {
+        zig_video_bytes_free_v1(&gif);
+        return 15;
+    }
+    zig_video_image_rgb24 gif_dec = {0};
+    if (zig_video_decode_gif_frame_v1(gif.data, gif.len, 0, &gif_dec) != ZIG_VIDEO_OK) {
+        zig_video_bytes_free_v1(&gif);
+        return 16;
+    }
+    int gif_ok = (gif_dec.width == 2 && gif_dec.height == 2 && gif_dec.byte_len == 12);
+    zig_video_image_free_v1(&gif_dec);
+    zig_video_bytes_free_v1(&gif);
+    if (!gif_ok) {
+        return 17;
+    }
+
+    zig_video_bytes bad_remux = {0};
+    if (zig_video_remux_v1(junk, sizeof junk, ZIG_VIDEO_FORMAT_MP4, &bad_remux) == ZIG_VIDEO_OK) {
+        zig_video_bytes_free_v1(&bad_remux);
+        return 18;
+    }
+    return 0;
 }
