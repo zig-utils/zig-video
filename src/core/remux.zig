@@ -14,6 +14,7 @@ const webm_muxer = @import("../containers/webm_muxer.zig");
 const mpegts = @import("../containers/mpegts.zig");
 const flv = @import("../containers/flv.zig");
 const avi = @import("../containers/avi.zig");
+const ogg = @import("../containers/ogg.zig");
 const h264 = @import("../codecs/video/h264.zig");
 const hevc = @import("../codecs/video/hevc.zig");
 const aac = @import("../codecs/audio/aac.zig");
@@ -627,6 +628,7 @@ pub fn remuxMemory(
         .mpegts => try demuxMpegTs(allocator, input),
         .flv => try demuxFlv(allocator, input),
         .avi => try demuxAvi(allocator, input),
+        .ogg => try demuxOgg(allocator, input),
         else => return error.UnsupportedFormat,
     };
     defer media.deinit(allocator);
@@ -669,7 +671,7 @@ pub fn remuxMemory(
         .webm => try muxWebm(allocator, &media, keep, .webm),
         .mkv => try muxWebm(allocator, &media, keep, .matroska),
         .avi => try muxAvi(allocator, &media, keep),
-        .ogg => return error.UnsupportedFormat,
+        .ogg => try muxOgg(allocator, &media, keep),
     };
 }
 
@@ -1774,6 +1776,224 @@ fn muxAvi(allocator: Allocator, media: *const DemuxedMedia, keep: []const bool) 
     return try writer.finalize();
 }
 
+fn demuxOgg(allocator: Allocator, input: []const u8) !DemuxedMedia {
+    var reader = try ogg.OggReader.init(allocator, input);
+    defer reader.deinit();
+
+    var all_pkts = try reader.readPackets(allocator, null);
+    defer {
+        for (all_pkts.items) |*p| p.deinit(allocator);
+        all_pkts.deinit(allocator);
+    }
+
+    var media = DemuxedMedia{};
+    errdefer media.deinit(allocator);
+
+    for (reader.streams.items) |stream| {
+        const acodec: AudioCodec = switch (stream.stream_type) {
+            .opus => .opus,
+            .vorbis => .vorbis,
+            .flac => .flac,
+            else => continue,
+        };
+
+        var sr: u32 = 48_000;
+        var ch: u8 = 2;
+        var bps: u16 = 16;
+        var pre_skip: u64 = 0;
+        var cfg: ?[]u8 = null;
+        errdefer if (cfg) |c| allocator.free(c);
+
+        // Locate BOS packet for this stream to extract codec metadata
+        for (all_pkts.items) |pkt| {
+            if (pkt.serial_number != stream.serial_number) continue;
+            if (pkt.packet_no == 0) {
+                if (acodec == .opus) {
+                    if (ogg.OpusHeadInfo.parse(pkt.data)) |oh| {
+                        ch = @max(@as(u8, 1), oh.channels);
+                        sr = 48_000; // RFC 7845 Opus granule clock is always 48 kHz
+                        pre_skip = oh.pre_skip;
+                        cfg = try allocator.dupe(u8, pkt.data);
+                    } else |_| {}
+                } else if (acodec == .vorbis) {
+                    if (ogg.VorbisInfo.parse(pkt.data)) |vi| {
+                        ch = @max(@as(u8, 1), vi.channels);
+                        sr = if (vi.sample_rate > 0) vi.sample_rate else 48_000;
+                        cfg = try allocator.dupe(u8, pkt.data);
+                    } else |_| {}
+                } else if (acodec == .flac) {
+                    // OggFLAC BOS packet embeds 34-byte STREAMINFO at bytes 17..51
+                    if (pkt.data.len >= 51 and std.mem.eql(u8, pkt.data[9..13], "fLaC")) {
+                        const si = pkt.data[17..51];
+                        const parsed_sr: u32 = (@as(u32, si[10]) << 12) | (@as(u32, si[11]) << 4) | (@as(u32, si[12]) >> 4);
+                        if (parsed_sr > 0) sr = parsed_sr;
+                        ch = ((si[12] >> 1) & 0x07) + 1;
+                        bps = (((si[12] & 0x01) << 4) | ((si[13] >> 4) & 0x0F)) + 1;
+                        cfg = try allocator.dupe(u8, si);
+                    }
+                }
+                break;
+            }
+        }
+
+        const ti = media.tracks.items.len;
+        try media.tracks.append(allocator, .{
+            .stream_type = .audio,
+            .audio_codec = acodec,
+            .timescale = sr,
+            .sample_rate = sr,
+            .channels = ch,
+            .bits_per_sample = bps,
+            .codec_config = cfg,
+        });
+        cfg = null;
+
+        // Skip stream header packets: Opus (2: OpusHead + OpusTags), Vorbis (3), FLAC (BOS + metadata blocks)
+        var prev_granule: u64 = 0;
+        var audio_index: u64 = 0;
+        for (all_pkts.items) |pkt| {
+            if (pkt.serial_number != stream.serial_number) continue;
+            if (media.packets.items.len >= MAX_REMUX_PACKETS) break;
+
+            if (acodec == .opus and pkt.packet_no < 2) continue;
+            if (acodec == .vorbis and pkt.packet_no < 3) continue;
+            if (acodec == .flac) {
+                if (pkt.packet_no == 0) continue;
+                // FLAC audio frames start with 14-bit sync code 0xFF 0xF8..0xF9; skip non-audio metadata packets
+                if (pkt.data.len < 2 or pkt.data[0] != 0xFF or (pkt.data[1] & 0xFE) != 0xF8) continue;
+            }
+            if (pkt.data.len == 0 or pkt.data.len > MAX_SAMPLE_BYTES) continue;
+
+            const has_granule = pkt.granule_position != std.math.maxInt(u64);
+            const cur_granule: u64 = if (has_granule) pkt.granule_position else prev_granule + (if (acodec == .opus) @as(u64, 960) else 1024);
+            const delta_samples: u64 = if (cur_granule > prev_granule) cur_granule - prev_granule else (if (acodec == .opus) 960 else 1024);
+            const start_samples: u64 = if (prev_granule >= pre_skip) prev_granule - pre_skip else audio_index * delta_samples;
+
+            const pts_us = convertTimestamp(@intCast(@min(start_samples, @as(u64, std.math.maxInt(i64)))), 1, sr, 1, 1_000_000);
+            const dur_us_i = convertTimestamp(@intCast(@min(delta_samples, @as(u64, std.math.maxInt(i64)))), 1, sr, 1, 1_000_000);
+
+            const copy = try allocator.dupe(u8, pkt.data);
+            errdefer allocator.free(copy);
+            try media.packets.append(allocator, .{
+                .track_index = ti,
+                .pts_us = pts_us,
+                .dts_us = pts_us,
+                .duration_us = if (dur_us_i > 0) @intCast(dur_us_i) else 20_000,
+                .is_keyframe = true,
+                .data = copy,
+            });
+
+            prev_granule = cur_granule;
+            audio_index += 1;
+        }
+    }
+
+    sortPacketsByDts(media.packets.items);
+    return media;
+}
+
+fn muxOgg(allocator: Allocator, media: *const DemuxedMedia, keep: []const bool) ![]u8 {
+    var audio_ti: ?usize = null;
+    for (media.tracks.items, 0..) |t, i| {
+        if (!keep[i]) continue;
+        if (t.stream_type == .audio) {
+            audio_ti = i;
+            break;
+        }
+    }
+    const ti = audio_ti orelse return error.UnsupportedFormat;
+    const track = &media.tracks.items[ti];
+
+    var writer = ogg.OggWriter.init(allocator);
+    defer writer.deinit();
+    const serial = writer.newStream();
+
+    const clock_hz: u32 = switch (track.audio_codec) {
+        .opus => 48_000,
+        else => if (track.sample_rate > 0) track.sample_rate else 48_000,
+    };
+
+    // Emit RFC-compliant BOS + comment header pages
+    switch (track.audio_codec) {
+        .opus => {
+            if (track.codec_config) |cfg| {
+                if (cfg.len >= 19 and std.mem.eql(u8, cfg[0..8], "OpusHead")) {
+                    try writer.writePacket(serial, 0, cfg, true, false);
+                } else {
+                    const head = try ogg.buildOpusHead(allocator, track.channels, 312, track.sample_rate);
+                    defer allocator.free(head);
+                    try writer.writePacket(serial, 0, head, true, false);
+                }
+            } else {
+                const head = try ogg.buildOpusHead(allocator, track.channels, 312, track.sample_rate);
+                defer allocator.free(head);
+                try writer.writePacket(serial, 0, head, true, false);
+            }
+            const tags = try ogg.buildOpusTags(allocator, "zig-video");
+            defer allocator.free(tags);
+            try writer.writePacket(serial, 0, tags, false, false);
+        },
+        .flac => {
+            var si: [34]u8 = @splat(0);
+            if (track.codec_config) |cfg| {
+                if (cfg.len >= 34) {
+                    @memcpy(&si, cfg[0..34]);
+                } else {
+                    si[10] = @truncate(clock_hz >> 12);
+                    si[11] = @truncate(clock_hz >> 4);
+                    const ch_m1: u8 = (@max(@as(u8, 1), track.channels) - 1) & 0x07;
+                    const bps_m1: u8 = (@as(u8, @intCast(std.math.clamp(track.bits_per_sample, 8, 32))) - 1) & 0x1F;
+                    si[12] = (@as(u8, @truncate(clock_hz & 0x0F)) << 4) | (ch_m1 << 1) | ((bps_m1 >> 4) & 1);
+                    si[13] = (bps_m1 & 0x0F) << 4;
+                }
+            } else {
+                si[10] = @truncate(clock_hz >> 12);
+                si[11] = @truncate(clock_hz >> 4);
+                const ch_m1: u8 = (@max(@as(u8, 1), track.channels) - 1) & 0x07;
+                const bps_m1: u8 = (@as(u8, @intCast(std.math.clamp(track.bits_per_sample, 8, 32))) - 1) & 0x1F;
+                si[12] = (@as(u8, @truncate(clock_hz & 0x0F)) << 4) | (ch_m1 << 1) | ((bps_m1 >> 4) & 1);
+                si[13] = (bps_m1 & 0x0F) << 4;
+            }
+            const bos = try ogg.buildOggFlacBos(allocator, &si);
+            defer allocator.free(bos);
+            try writer.writePacket(serial, 0, bos, true, false);
+            // Minimal last-metadata VORBIS_COMMENT block (0x84, len 17)
+            const vendor = "zig-video";
+            const comment = [_]u8{ 0x84, 0x00, 0x00, @intCast(8 + vendor.len), @intCast(vendor.len), 0, 0, 0 } ++ vendor.* ++ [_]u8{ 0, 0, 0, 0 };
+            try writer.writePacket(serial, 0, &comment, false, false);
+        },
+        .vorbis => {
+            if (track.codec_config) |cfg| {
+                try writer.writePacket(serial, 0, cfg, true, false);
+            } else {
+                return error.UnsupportedFormat;
+            }
+        },
+        else => return error.UnsupportedFormat,
+    }
+
+    // Count matching packets to mark EOS on the final packet
+    var total_audio_pkts: usize = 0;
+    for (media.packets.items) |pkt| {
+        if (pkt.track_index == ti and pkt.data.len > 0) total_audio_pkts += 1;
+    }
+
+    var written: usize = 0;
+    var granule: u64 = 0;
+    for (media.packets.items) |pkt| {
+        if (pkt.track_index != ti or pkt.data.len == 0) continue;
+        written += 1;
+        const delta: u64 = @max(
+            @as(u64, 1),
+            @as(u64, @intCast(@max(@as(i64, 1), convertTimestamp(@intCast(@min(pkt.duration_us, @as(u64, std.math.maxInt(i64)))), 1, 1_000_000, 1, clock_hz)))),
+        );
+        granule +|= delta;
+        try writer.writePacket(serial, granule, pkt.data, false, written == total_audio_pkts);
+    }
+
+    return try writer.generate(allocator);
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -2026,4 +2246,45 @@ test "remuxMemory round-trips MP4 -> MPEG-TS -> MP4, MP4 -> FLV -> TS, WebM -> W
     try std.testing.expectError(error.UnsupportedFormat, remuxMemory(allocator, "junk", .mp4, .{}));
     try std.testing.expectEqual(ContainerFormat.ts, containerFromExtension("clip.ts").?);
     try std.testing.expectEqual(ContainerFormat.mp4, containerFromExtension("clip.MP4").?);
+    try std.testing.expectEqual(ContainerFormat.ogg, containerFromExtension("audio.ogg").?);
+
+    // 7. WebM (Opus) -> Ogg (Opus) -> WebM (Opus) -> MP4 (Opus) round-trip
+    const opus_head = try ogg.buildOpusHead(allocator, 2, 312, 48_000);
+    defer allocator.free(opus_head);
+    var wm_opus = webm_muxer.WebmMuxer.init(allocator, .webm);
+    defer wm_opus.deinit();
+    const oat = try wm_opus.addAudioTrack(.{
+        .codec_id = webm.CodecId.A_OPUS,
+        .sample_rate = 48_000.0,
+        .channels = 2,
+        .codec_private = opus_head,
+    });
+    const op0 = [_]u8{ 0xF8, 0xFF, 0xFE, 0x01, 0x02 };
+    const op1 = [_]u8{ 0xF8, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
+    try wm_opus.writePacket(oat, 0, &op0, true);
+    try wm_opus.writePacket(oat, 20, &op1, true);
+    const webm_opus_in = try wm_opus.finalize();
+    defer allocator.free(webm_opus_in);
+
+    const ogg_bytes = try remuxMemory(allocator, webm_opus_in, .ogg, .{});
+    defer allocator.free(ogg_bytes);
+    try std.testing.expect(ogg.isOgg(ogg_bytes));
+
+    var ogg_r = try ogg.OggReader.init(allocator, ogg_bytes);
+    defer ogg_r.deinit();
+    try std.testing.expectEqual(ogg.StreamType.opus, ogg_r.getStream(0).?.stream_type);
+
+    const webm_from_ogg = try remuxMemory(allocator, ogg_bytes, .webm, .{});
+    defer allocator.free(webm_from_ogg);
+    var wr_opus = try webm.WebmReader.init(allocator, webm_from_ogg);
+    defer wr_opus.deinit();
+    var wop_pkts = try wr_opus.readPackets(allocator);
+    defer wop_pkts.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), wop_pkts.items.len);
+    try std.testing.expectEqualSlices(u8, &op0, wop_pkts.items[0].data);
+    try std.testing.expectEqualSlices(u8, &op1, wop_pkts.items[1].data);
+
+    const mp4_from_ogg = try remuxMemory(allocator, ogg_bytes, .mp4, .{});
+    defer allocator.free(mp4_from_ogg);
+    try std.testing.expectEqual(probe_mod.DetectedFormat.mp4, probe_mod.detectFormat(mp4_from_ogg));
 }

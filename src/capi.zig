@@ -560,6 +560,7 @@ export fn zig_video_remux_v1(
         4 => .mkv,
         5 => .flv,
         6 => .ts,
+        7 => .ogg,
         9 => .avi,
         else => return .unsupported_format,
     };

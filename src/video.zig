@@ -219,10 +219,16 @@ pub const isMatroska = webm.isMatroska;
 pub const ogg = @import("containers/ogg.zig");
 pub const OggReader = ogg.OggReader;
 pub const OggWriter = ogg.OggWriter;
+pub const OggPacket = ogg.OggPacket;
 pub const OggPageHeader = ogg.PageHeader;
 pub const OggStreamType = ogg.StreamType;
 pub const OggStreamInfo = ogg.StreamInfo;
 pub const OggVorbisInfo = ogg.VorbisInfo;
+pub const OggOpusHeadInfo = ogg.OpusHeadInfo;
+pub const buildOpusHead = ogg.buildOpusHead;
+pub const buildOpusTags = ogg.buildOpusTags;
+pub const buildOggFlacBos = ogg.buildOggFlacBos;
+pub const verifyOggPageCrc = ogg.verifyPageCrc;
 pub const isOgg = ogg.isOgg;
 
 pub const mpegts = @import("containers/mpegts.zig");

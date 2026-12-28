@@ -229,8 +229,15 @@ pub fn main(init: std.process.Init) !void {
                 } else |_| {}
                 if (video.OggReader.init(a, slice)) |r| {
                     var reader = r;
-                    reader.deinit();
+                    defer reader.deinit();
+                    if (reader.readPackets(a, null)) |pkts| {
+                        var list = pkts;
+                        for (list.items) |*p| p.deinit(a);
+                        list.deinit(a);
+                    } else |_| {}
                 } else |_| {}
+                if (video.remuxMemory(a, slice, .ogg, .{})) |out| a.free(out) else |_| {}
+                _ = video.OggOpusHeadInfo.parse(slice) catch {};
                 _ = video.OggVorbisInfo.parse(slice) catch {};
                 if (video.WavReader.fromMemory(a, slice)) |r| {
                     var reader = r;
