@@ -30,13 +30,15 @@ pub fn calculatePsnr(
     bit_depth: u8,
 ) !PsnrResult {
     if (reference.len != distorted.len) return error.SizeMismatch;
+    if (width == 0 or height == 0) return error.InvalidDimensions;
+    if (bit_depth == 0 or bit_depth > 16) return error.InvalidBitDepth;
 
     const pixels = std.math.mul(usize, width, height) catch return error.InvalidDimensions;
     const chroma_pixels = pixels / 4; // Assuming 4:2:0
     const expected_size = std.math.add(usize, pixels, chroma_pixels * 2) catch return error.InvalidDimensions;
     if (reference.len < expected_size) return error.InvalidFrameSize;
 
-    const max_value = (@as(f64, 1) * @as(f64, @floatFromInt(@as(u32, 1) << @intCast(bit_depth)))) - 1.0;
+    const max_value = @as(f64, @floatFromInt((@as(u32, 1) << @intCast(bit_depth)) - 1));
 
     // Calculate MSE for Y plane
     const mse_y = calculateMse(reference[0..pixels], distorted[0..pixels]);
@@ -71,6 +73,7 @@ pub fn calculatePsnr(
 }
 
 fn calculateMse(reference: []const u8, distorted: []const u8) f64 {
+    if (reference.len == 0 or reference.len != distorted.len) return 0.0;
     var sum: f64 = 0;
     for (reference, distorted) |r, d| {
         const diff = @as(f64, @floatFromInt(r)) - @as(f64, @floatFromInt(d));
@@ -210,10 +213,11 @@ fn calculateSsimWindow(
     var sum_ref_dist: f64 = 0;
     var sum_weights: f64 = 0;
 
+    const stride_usize: usize = stride;
     for (0..size) |dy| {
         for (0..size) |dx| {
-            const idx = ((y + @as(u32, @intCast(dy))) * stride + (x + @as(u32, @intCast(dx))));
-            if (idx >= ref.len) continue;
+            const idx = (@as(usize, y) + dy) * stride_usize + (@as(usize, x) + dx);
+            if (idx >= ref.len or idx >= dist.len) continue;
 
             const weight = weights[dy * size + dx];
             const r = @as(f64, @floatFromInt(ref[idx]));
@@ -304,7 +308,7 @@ fn calculateVif(
 ) !f64 {
     _ = allocator;
 
-    const pixels = width * height;
+    const pixels = std.math.mul(usize, width, height) catch return 0.0;
     var numerator: f64 = 0;
     var denominator: f64 = 0;
 
@@ -332,18 +336,21 @@ fn calculateDlm(
     allocator: Allocator,
 ) !f64 {
     _ = allocator;
+    if (width < 3 or height < 3) return 1.0;
 
     // Simple edge-based detail loss
     var detail_loss: f64 = 0;
-    var count: u32 = 0;
+    var count: u64 = 0;
+    const w_usize: usize = width;
+    const h_usize: usize = height;
 
-    for (1..height - 1) |y| {
-        for (1..width - 1) |x| {
-            const idx = y * width + x;
+    for (1..h_usize - 1) |y| {
+        for (1..w_usize - 1) |x| {
+            const idx = y * w_usize + x;
 
             // Sobel operator for edge detection
-            const edge_ref = calculateEdgeStrength(reference, @intCast(idx), width);
-            const edge_dist = calculateEdgeStrength(distorted, @intCast(idx), width);
+            const edge_ref = calculateEdgeStrength(reference, idx, w_usize);
+            const edge_dist = calculateEdgeStrength(distorted, idx, w_usize);
 
             const loss = @abs(edge_ref - edge_dist);
             detail_loss += loss;
@@ -356,7 +363,7 @@ fn calculateDlm(
 }
 
 fn calculateEdgeStrength(data: []const u8, idx: usize, stride: usize) f64 {
-    if (idx < stride or idx + stride >= data.len) return 0;
+    if (idx < stride or idx == 0 or idx + stride >= data.len or idx + 1 >= data.len) return 0;
 
     const top = @as(f64, @floatFromInt(data[idx - stride]));
     const bottom = @as(f64, @floatFromInt(data[idx + stride]));
@@ -370,17 +377,20 @@ fn calculateEdgeStrength(data: []const u8, idx: usize, stride: usize) f64 {
 }
 
 fn estimateMotion(data: []const u8, width: u32, height: u32) f64 {
+    if (width < 2 or height < 2) return 0.0;
     // Estimate motion from spatial activity
     var activity: f64 = 0;
-    var count: u32 = 0;
+    var count: u64 = 0;
+    const w_usize: usize = width;
+    const h_usize: usize = height;
 
-    for (1..height) |y| {
-        for (1..width) |x| {
-            const idx = y * width + x;
-            if (idx >= data.len or idx < width) continue;
+    for (1..h_usize) |y| {
+        for (1..w_usize) |x| {
+            const idx = y * w_usize + x;
+            if (idx >= data.len or idx < w_usize) continue;
 
             const curr = @as(f64, @floatFromInt(data[idx]));
-            const prev = @as(f64, @floatFromInt(data[idx - width]));
+            const prev = @as(f64, @floatFromInt(data[idx - w_usize]));
 
             activity += @abs(curr - prev);
             count += 1;
@@ -464,4 +474,15 @@ test "Quality level from PSNR" {
     try testing.expectEqual(QualityLevel.good, QualityLevel.fromPsnr(37.0));
     try testing.expectEqual(QualityLevel.poor, QualityLevel.fromPsnr(27.0));
     try testing.expectEqual(QualityLevel.bad, QualityLevel.fromPsnr(20.0));
+}
+
+test "Quality metrics guard invalid bit depth and tiny dimensions" {
+    const testing = std.testing;
+    const tiny: [4]u8 = @splat(100);
+    try testing.expectError(error.InvalidBitDepth, calculatePsnr(&tiny, &tiny, 2, 2, 0));
+    try testing.expectError(error.InvalidBitDepth, calculatePsnr(&tiny, &tiny, 2, 2, 32));
+    try testing.expectError(error.InvalidDimensions, calculatePsnr(&tiny, &tiny, 0, 2, 8));
+
+    const vmaf = try calculateVmafLike(&tiny, &tiny, 1, 1, testing.allocator);
+    try testing.expect(std.math.isFinite(vmaf.score));
 }

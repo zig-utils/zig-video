@@ -27,8 +27,8 @@ pub fn detectBlackFrame(
     height: u32,
     options: BlackFrameOptions,
 ) BlackFrameResult {
-    const pixels = width * height;
-    if (frame_data.len < pixels) {
+    const pixels = std.math.mul(usize, width, height) catch 0;
+    if (pixels == 0 or frame_data.len < pixels) {
         return .{
             .is_black = false,
             .average_brightness = 0,
@@ -106,8 +106,8 @@ pub const FreezeFrameDetector = struct {
     ) !?FreezeFrameEvent {
         self.total_frames += 1;
 
-        const pixels = width * height;
-        if (frame_data.len < pixels) return null;
+        const pixels = std.math.mul(usize, width, height) catch return null;
+        if (pixels == 0 or frame_data.len < pixels) return null;
 
         const luma = frame_data[0..pixels];
 
@@ -132,8 +132,7 @@ pub const FreezeFrameDetector = struct {
                     self.freeze_count = 0;
                     self.freeze_start_frame = null;
 
-                    // Update previous frame
-                    @memcpy(self.previous_frame.?, luma);
+                    try self.replacePreviousFrame(luma);
 
                     return event;
                 }
@@ -141,14 +140,27 @@ pub const FreezeFrameDetector = struct {
                 self.freeze_start_frame = null;
             }
 
-            // Update previous frame
-            @memcpy(self.previous_frame.?, luma);
+            try self.replacePreviousFrame(luma);
         } else {
             // First frame
             self.previous_frame = try self.allocator.dupe(u8, luma);
         }
 
         return null;
+    }
+
+    fn replacePreviousFrame(self: *FreezeFrameDetector, luma: []const u8) !void {
+        if (self.previous_frame) |prev| {
+            if (prev.len == luma.len) {
+                @memcpy(prev, luma);
+                return;
+            }
+            const next = try self.allocator.dupe(u8, luma);
+            self.allocator.free(prev);
+            self.previous_frame = next;
+        } else {
+            self.previous_frame = try self.allocator.dupe(u8, luma);
+        }
     }
 
     pub fn finalize(self: *FreezeFrameDetector) ?FreezeFrameEvent {
@@ -181,6 +193,7 @@ pub const FreezeFrameEvent = struct {
 
 fn calculateFrameDifference(frame1: []const u8, frame2: []const u8) f32 {
     if (frame1.len != frame2.len) return 1.0;
+    if (frame1.len == 0) return 0.0;
 
     var sum_diff: u64 = 0;
     for (frame1, frame2) |p1, p2| {
@@ -220,10 +233,12 @@ pub const SilenceDetector = struct {
         self: *SilenceDetector,
         samples: []const f32,
     ) ?SilenceEvent {
+        if (self.sample_rate == 0) return null;
         const threshold_linear = dbToLinear(self.options.noise_threshold_db);
+        const min_samples: u64 = (@as(u64, self.options.min_duration_ms) * @as(u64, self.sample_rate)) / 1000;
 
         for (samples) |sample| {
-            self.total_samples += 1;
+            self.total_samples +|= 1;
             const amplitude = @abs(sample);
 
             if (amplitude < threshold_linear) {
@@ -231,17 +246,16 @@ pub const SilenceDetector = struct {
                 if (self.silence_samples == 0) {
                     self.silence_start_sample = self.total_samples;
                 }
-                self.silence_samples += 1;
+                self.silence_samples +|= 1;
             } else {
                 // Non-silent sample
-                const min_samples = (self.options.min_duration_ms * self.sample_rate) / 1000;
-
                 if (self.silence_samples >= min_samples) {
                     // Silence period ended
+                    const dur_ms = (@as(u64, self.silence_samples) * 1000) / @as(u64, self.sample_rate);
                     const event = SilenceEvent{
                         .start_sample = self.silence_start_sample orelse 0,
                         .end_sample = self.total_samples - 1,
-                        .duration_ms = (self.silence_samples * 1000) / self.sample_rate,
+                        .duration_ms = @intCast(@min(dur_ms, std.math.maxInt(u32))),
                     };
                     self.silence_samples = 0;
                     self.silence_start_sample = null;
@@ -257,13 +271,15 @@ pub const SilenceDetector = struct {
     }
 
     pub fn finalize(self: *SilenceDetector) ?SilenceEvent {
-        const min_samples = (self.options.min_duration_ms * self.sample_rate) / 1000;
+        if (self.sample_rate == 0) return null;
+        const min_samples: u64 = (@as(u64, self.options.min_duration_ms) * @as(u64, self.sample_rate)) / 1000;
 
         if (self.silence_samples >= min_samples) {
+            const dur_ms = (@as(u64, self.silence_samples) * 1000) / @as(u64, self.sample_rate);
             return .{
                 .start_sample = self.silence_start_sample orelse 0,
                 .end_sample = self.total_samples,
-                .duration_ms = (self.silence_samples * 1000) / self.sample_rate,
+                .duration_ms = @intCast(@min(dur_ms, std.math.maxInt(u32))),
             };
         }
         return null;
@@ -306,13 +322,12 @@ pub const LoudnessRangeResult = struct {
     high_percentile: f32, // 95th percentile
 
     pub fn toString(self: *const LoudnessRangeResult) [128]u8 {
-        var buf: [128]u8 = undefined;
-        const result = std.fmt.bufPrint(&buf, "LRA: {d:.1} dB (Range: {d:.1} to {d:.1} dB)", .{
+        var buf: [128]u8 = @splat(0);
+        _ = std.fmt.bufPrint(&buf, "LRA: {d:.1} dB (Range: {d:.1} to {d:.1} dB)", .{
             self.range_db,
             self.low_percentile,
             self.high_percentile,
-        }) catch unreachable;
-        _ = result;
+        }) catch {};
         return buf;
     }
 };
@@ -321,7 +336,14 @@ pub fn analyzeLoudnessRange(
     loudness_values: []const f32,
     allocator: Allocator,
 ) !LoudnessRangeResult {
-    if (loudness_values.len == 0) {
+    // Filter out NaN/Inf values before sorting so ordering is strictly total.
+    var finite: std.ArrayList(f32) = .empty;
+    defer finite.deinit(allocator);
+    for (loudness_values) |v| {
+        if (std.math.isFinite(v)) try finite.append(allocator, v);
+    }
+
+    if (finite.items.len == 0) {
         return .{
             .range_db = 0,
             .min_loudness = 0,
@@ -331,9 +353,7 @@ pub fn analyzeLoudnessRange(
         };
     }
 
-    // Sort values for percentile calculation
-    const sorted = try allocator.dupe(f32, loudness_values);
-    defer allocator.free(sorted);
+    const sorted = finite.items;
     std.mem.sort(f32, sorted, {}, std.sort.asc(f32));
 
     const min_val = sorted[0];
@@ -367,8 +387,8 @@ pub const Histogram = struct {
     total_pixels: u32 = 0,
 
     pub fn fromFrame(frame_data: []const u8, width: u32, height: u32) Histogram {
-        const pixels = width * height;
-        if (frame_data.len < pixels) {
+        const pixels = std.math.mul(usize, width, height) catch return .{};
+        if (pixels == 0 or frame_data.len < pixels) {
             return .{};
         }
 
@@ -410,9 +430,10 @@ pub const Histogram = struct {
     }
 
     pub fn getPercentile(self: *const Histogram, percentile: f32) u8 {
-        if (self.total_pixels == 0) return 0;
+        if (self.total_pixels == 0 or !std.math.isFinite(percentile)) return 0;
 
-        const target = @as(u32, @intFromFloat(@as(f32, @floatFromInt(self.total_pixels)) * percentile));
+        const clamped = std.math.clamp(percentile, 0.0, 1.0);
+        const target = @as(u32, @intFromFloat(@as(f32, @floatFromInt(self.total_pixels)) * clamped));
         var cumulative: u32 = 0;
 
         for (self.bins, 0..) |count, value| {
@@ -514,4 +535,25 @@ test "Histogram calculation" {
 
     try testing.expectEqual(@as(u32, 256), hist.total_pixels);
     try testing.expectApproxEqAbs(@as(f32, 127.5), hist.getMean(), 1.0);
+    try testing.expectEqual(@as(u8, 0), hist.getPercentile(std.math.nan(f32)));
+    try testing.expectEqual(@as(u8, 0), hist.getPercentile(-1.0));
+}
+
+test "Detection guards resolution change, zero sample rate, and NaN loudness" {
+    const testing = std.testing;
+
+    var freeze = FreezeFrameDetector.init(testing.allocator, .{});
+    defer freeze.deinit();
+    const f1: [16]u8 = @splat(50);
+    const f2: [36]u8 = @splat(50);
+    _ = try freeze.processFrame(&f1, 4, 4);
+    _ = try freeze.processFrame(&f2, 6, 6);
+
+    var silence = SilenceDetector.init(0, .{ .min_duration_ms = 200_000 });
+    const samples: [4]f32 = @splat(0.0);
+    try testing.expect(silence.processSamples(&samples) == null);
+    try testing.expect(silence.finalize() == null);
+
+    const lra = try analyzeLoudnessRange(&.{ std.math.nan(f32), -20.0, -10.0 }, testing.allocator);
+    try testing.expect(std.math.isFinite(lra.range_db));
 }

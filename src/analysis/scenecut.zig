@@ -67,8 +67,8 @@ pub const ScenecutDetector = struct {
     ) !?ScenecutResult {
         self.frame_count += 1;
 
-        const pixels = width * height;
-        if (frame_data.len < pixels) return null;
+        const pixels = std.math.mul(usize, width, height) catch return null;
+        if (pixels == 0 or frame_data.len < pixels) return null;
 
         const luma = frame_data[0..pixels];
 
@@ -83,6 +83,7 @@ pub const ScenecutDetector = struct {
             // Check minimum scene length
             if (self.frame_count - self.last_scene_frame < self.options.min_scene_length_frames) {
                 self.previous_histogram = current_hist;
+                try self.replacePreviousFrame(luma);
                 return null;
             }
 
@@ -94,19 +95,13 @@ pub const ScenecutDetector = struct {
                 pixel_diff = calculatePixelDifference(prev_frame, luma);
             }
 
-            // Calculate edge difference
+            // Calculate edge difference and transfer ownership cleanly on success.
             const current_edges = try calculateEdgeMap(luma, width, height, self.allocator);
-            defer self.allocator.free(current_edges);
-
             if (self.previous_edges) |prev_edges| {
                 edge_diff = calculateEdgeDifference(prev_edges, current_edges);
+                self.allocator.free(prev_edges);
             }
-
-            // Store current edges for next frame
-            if (self.previous_edges) |old_edges| {
-                self.allocator.free(old_edges);
-            }
-            self.previous_edges = try self.allocator.dupe(f32, current_edges);
+            self.previous_edges = current_edges;
 
             // Determine threshold
             var threshold = self.options.threshold;
@@ -127,16 +122,13 @@ pub const ScenecutDetector = struct {
                 // Scene cut detected
                 self.last_scene_frame = self.frame_count;
 
-                // Update previous frame
-                if (self.previous_frame) |old_frame| {
-                    self.allocator.free(old_frame);
-                }
-                self.previous_frame = try self.allocator.dupe(u8, luma);
+                try self.replacePreviousFrame(luma);
                 self.previous_histogram = current_hist;
 
+                const confidence = if (threshold > 0.0) @min(combined_diff / threshold, 1.0) else 1.0;
                 return ScenecutResult{
                     .frame_number = self.frame_count,
-                    .confidence = @min(combined_diff / threshold, 1.0),
+                    .confidence = confidence,
                     .method = .combined,
                     .histogram_diff = histogram_diff,
                     .pixel_diff = pixel_diff,
@@ -145,18 +137,31 @@ pub const ScenecutDetector = struct {
             }
         } else {
             // First frame
-            self.previous_frame = try self.allocator.dupe(u8, luma);
-            self.previous_edges = try calculateEdgeMap(luma, width, height, self.allocator);
+            const frame_copy = try self.allocator.dupe(u8, luma);
+            errdefer self.allocator.free(frame_copy);
+            const edges = try calculateEdgeMap(luma, width, height, self.allocator);
+            self.previous_frame = frame_copy;
+            self.previous_edges = edges;
         }
 
         self.previous_histogram = current_hist;
-
-        // Update previous frame
-        if (self.previous_frame) |old_frame| {
-            @memcpy(old_frame, luma);
-        }
+        try self.replacePreviousFrame(luma);
 
         return null;
+    }
+
+    fn replacePreviousFrame(self: *ScenecutDetector, luma: []const u8) !void {
+        if (self.previous_frame) |old_frame| {
+            if (old_frame.len == luma.len) {
+                @memcpy(old_frame, luma);
+                return;
+            }
+            const next = try self.allocator.dupe(u8, luma);
+            self.allocator.free(old_frame);
+            self.previous_frame = next;
+        } else {
+            self.previous_frame = try self.allocator.dupe(u8, luma);
+        }
     }
 
     fn calculateAdaptiveThreshold(self: *const ScenecutDetector) !f32 {
@@ -255,6 +260,7 @@ pub const Histogram = struct {
 
 fn calculatePixelDifference(frame1: []const u8, frame2: []const u8) f32 {
     if (frame1.len != frame2.len) return 1.0;
+    if (frame1.len == 0) return 0.0;
 
     var sum_diff: u64 = 0;
     for (frame1, frame2) |p1, p2| {
@@ -276,26 +282,26 @@ fn calculateEdgeMap(
     height: u32,
     allocator: Allocator,
 ) ![]f32 {
-    var edges = try allocator.alloc(f32, luma.len);
+    const edges = try allocator.alloc(f32, luma.len);
+    @memset(edges, 0);
+    const w_usize: usize = width;
+    const h_usize: usize = height;
+    const pixels = std.math.mul(usize, w_usize, h_usize) catch return edges;
+    if (w_usize < 3 or h_usize < 3 or luma.len < pixels) return edges;
 
-    for (0..height) |y| {
-        for (0..width) |x| {
-            const idx = y * width + x;
-
-            if (x == 0 or y == 0 or x == width - 1 or y == height - 1) {
-                edges[idx] = 0;
-                continue;
-            }
+    for (1..h_usize - 1) |y| {
+        for (1..w_usize - 1) |x| {
+            const idx = y * w_usize + x;
 
             // Sobel operator
-            const nw = @as(f32, @floatFromInt(luma[idx - width - 1]));
-            const n = @as(f32, @floatFromInt(luma[idx - width]));
-            const ne = @as(f32, @floatFromInt(luma[idx - width + 1]));
+            const nw = @as(f32, @floatFromInt(luma[idx - w_usize - 1]));
+            const n = @as(f32, @floatFromInt(luma[idx - w_usize]));
+            const ne = @as(f32, @floatFromInt(luma[idx - w_usize + 1]));
             const w = @as(f32, @floatFromInt(luma[idx - 1]));
             const e = @as(f32, @floatFromInt(luma[idx + 1]));
-            const sw = @as(f32, @floatFromInt(luma[idx + width - 1]));
-            const s = @as(f32, @floatFromInt(luma[idx + width]));
-            const se = @as(f32, @floatFromInt(luma[idx + width + 1]));
+            const sw = @as(f32, @floatFromInt(luma[idx + w_usize - 1]));
+            const s = @as(f32, @floatFromInt(luma[idx + w_usize]));
+            const se = @as(f32, @floatFromInt(luma[idx + w_usize + 1]));
 
             const gx = (ne + 2.0 * e + se) - (nw + 2.0 * w + sw);
             const gy = (sw + 2.0 * s + se) - (nw + 2.0 * n + ne);
@@ -345,11 +351,12 @@ pub const MotionAnalyzer = struct {
         height: u32,
         allocator: Allocator,
     ) ![]MotionVector {
-        const blocks_x = width / self.block_size;
-        const blocks_y = height / self.block_size;
-        const num_blocks = blocks_x * blocks_y;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        const blocks_x: usize = width / self.block_size;
+        const blocks_y: usize = height / self.block_size;
+        const num_blocks = std.math.mul(usize, blocks_x, blocks_y) catch return error.InvalidDimensions;
 
-        var vectors = try allocator.alloc(MotionVector, num_blocks);
+        const vectors = try allocator.alloc(MotionVector, num_blocks);
 
         for (0..blocks_y) |by| {
             for (0..blocks_x) |bx| {
@@ -412,7 +419,9 @@ pub const MotionAnalyzer = struct {
             }
         }
 
-        const magnitude = @sqrt(@as(f32, @floatFromInt(best_dx * best_dx + best_dy * best_dy)));
+        const dx_f: f32 = @floatFromInt(best_dx);
+        const dy_f: f32 = @floatFromInt(best_dy);
+        const magnitude = @sqrt(dx_f * dx_f + dy_f * dy_f);
 
         return MotionVector{
             .dx = best_dx,
@@ -432,17 +441,18 @@ pub const MotionAnalyzer = struct {
         width: u32,
     ) u32 {
         var sad: u32 = 0;
+        const w_usize: usize = width;
 
         for (0..self.block_size) |dy| {
             for (0..self.block_size) |dx| {
-                const idx1 = (y1 + @as(u32, @intCast(dy))) * width + (x1 + @as(u32, @intCast(dx)));
-                const idx2 = (y2 + @as(u32, @intCast(dy))) * width + (x2 + @as(u32, @intCast(dx)));
+                const idx1 = (@as(usize, y1) + dy) * w_usize + (@as(usize, x1) + dx);
+                const idx2 = (@as(usize, y2) + dy) * w_usize + (@as(usize, x2) + dx);
 
                 if (idx1 >= frame1.len or idx2 >= frame2.len) continue;
 
                 const p1 = frame1[idx1];
                 const p2 = frame2[idx2];
-                sad += if (p1 > p2) p1 - p2 else p2 - p1;
+                sad +|= if (p1 > p2) p1 - p2 else p2 - p1;
             }
         }
 
@@ -656,4 +666,19 @@ test "Motion vector calculation" {
 
     const avg_motion = MotionAnalyzer.getAverageMotion(vectors);
     try testing.expect(avg_motion >= 0);
+}
+
+test "ScenecutDetector handles resolution change and zero block_size safely" {
+    const testing = std.testing;
+
+    var detector = ScenecutDetector.init(testing.allocator, .{ .min_scene_length_frames = 1 });
+    defer detector.deinit();
+
+    const f1: [16]u8 = @splat(50);
+    const f2: [36]u8 = @splat(200);
+    _ = try detector.processFrame(&f1, 4, 4);
+    _ = try detector.processFrame(&f2, 6, 6);
+
+    const bad_analyzer = MotionAnalyzer{ .block_size = 0 };
+    try testing.expectError(error.InvalidBlockSize, bad_analyzer.analyzeMotion(&f1, &f1, 4, 4, testing.allocator));
 }
