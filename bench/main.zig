@@ -19,6 +19,9 @@ var v_plane: [(WIDTH / 2) * (HEIGHT / 2)]u8 = undefined;
 var rgb_out: [WIDTH * HEIGHT * 3]u8 = undefined;
 var mjpeg_rgb: [MJPEG_W * MJPEG_H * 3]u8 = undefined;
 var mjpeg_encoded: []u8 = &.{};
+var webm_fixture: []u8 = &.{};
+var mp4_fixture: []u8 = &.{};
+var ts_fixture: []u8 = &.{};
 var scale_src_frame: video.VideoFrame = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
 var sink: u64 = 0;
@@ -103,6 +106,31 @@ fn benchProbeMp4() void {
     sink +%= @backingInt(fmt);
 }
 
+fn benchWebmDemux() void {
+    var reader = video.WebmReader.init(bench_alloc, webm_fixture) catch return;
+    defer reader.deinit();
+    var pkts = reader.readPackets(bench_alloc) catch return;
+    defer pkts.deinit(bench_alloc);
+    sink +%= pkts.items.len;
+}
+
+fn benchTsPesDemux() void {
+    var reader = video.MpegTsReader.init(ts_fixture, bench_alloc) catch return;
+    defer reader.deinit();
+    var pes = reader.readPesPackets(bench_alloc) catch return;
+    defer {
+        for (pes.items) |*p| p.deinit(bench_alloc);
+        pes.deinit(bench_alloc);
+    }
+    sink +%= pes.items.len;
+}
+
+fn benchRemuxMp4ToTs() void {
+    const out = video.remuxMemory(bench_alloc, mp4_fixture, .ts, .{}) catch return;
+    defer bench_alloc.free(out);
+    sink +%= out.len;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
@@ -131,6 +159,42 @@ pub fn main(init: std.process.Init) !void {
     defer scale_src_frame.deinit();
     @memset(scale_src_frame.data, 160);
 
+    // Build synthetic WebM, MP4, and MPEG-TS fixtures for demux/remux benchmarks
+    var wm = video.WebmMuxer.init(bench_alloc, .webm);
+    defer wm.deinit();
+    const wvt = try wm.addVideoTrack(.{ .codec_id = video.WebmCodecId.V_VP9, .width = 640, .height = 360 });
+    var frame_blob: [256]u8 = @splat(0x55);
+    for (0..30) |fi| {
+        try wm.writePacket(wvt, @intCast(fi * 33), &frame_blob, fi == 0);
+    }
+    webm_fixture = try wm.finalize();
+    defer bench_alloc.free(webm_fixture);
+
+    var mm = video.Mp4Muxer.init(bench_alloc);
+    defer mm.deinit();
+    const sps = [_]u8{ 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xED, 0x80 };
+    const pps = [_]u8{ 0x68, 0xCE, 0x3C, 0x80 };
+    const avcc = [_]u8{ 1, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, @intCast(sps.len) } ++ sps ++ [_]u8{ 1, 0x00, @intCast(pps.len) } ++ pps;
+    const mvt = try mm.addVideoTrack(.{ .width = 640, .height = 360, .codec = .h264, .timescale = 90_000, .codec_config = &avcc });
+    const lp_idr = [_]u8{ 0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21 };
+    const lp_p = [_]u8{ 0x00, 0x00, 0x00, 0x04, 0x41, 0x9A, 0x01, 0x02 };
+    for (0..20) |fi| {
+        const ts: i64 = @intCast(fi * 3000);
+        try mm.writeSample(mvt, .{
+            .data = if (fi == 0) &lp_idr else &lp_p,
+            .duration = 3000,
+            .pts = ts,
+            .dts = ts,
+            .is_keyframe = fi == 0,
+            .composition_offset = 0,
+        });
+    }
+    mp4_fixture = try mm.finalize();
+    defer bench_alloc.free(mp4_fixture);
+
+    ts_fixture = try video.remuxMemory(bench_alloc, mp4_fixture, .ts, .{});
+    defer bench_alloc.free(ts_fixture);
+
     var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
     defer suite.deinit();
     try suite.add("yuv420p->rgb24 640x360 BT.709", benchYuv420ToRgb);
@@ -139,6 +203,9 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("mjpeg encode 320x240 q85", benchMjpegEncode);
     try suite.add("mjpeg decode 320x240", benchMjpegDecode);
     try suite.add("probe mp4 header", benchProbeMp4);
+    try suite.add("webm demux 30 packets", benchWebmDemux);
+    try suite.add("mpegts pes demux 20 frames", benchTsPesDemux);
+    try suite.add("remux mp4->mpegts 20 frames", benchRemuxMp4ToTs);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

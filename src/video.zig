@@ -792,6 +792,8 @@ pub const RtpPacketizer = rtp_packetizer.Packetizer;
 // ============================================================================
 
 pub const conversion = @import("conversion/conversion.zig");
+pub const pipeline = @import("conversion/pipeline.zig");
+pub const ConversionPipeline = pipeline.ConversionPipeline;
 pub const ConversionMode = conversion.ConversionMode;
 pub const ConversionOptions = conversion.ConversionOptions;
 pub const ConversionResult = conversion.ConversionResult;

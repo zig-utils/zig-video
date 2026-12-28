@@ -44,6 +44,33 @@ fn writeFormatsList(writer: anytype) !void {
     }
 }
 
+fn subtitleFormatFromArg(name: []const u8) ?video.subtitle_convert.SubtitleFormat {
+    const clean = if (name.len > 0 and name[0] == '.') name[1..] else name;
+    if (std.ascii.eqlIgnoreCase(clean, "srt")) return .srt;
+    if (std.ascii.eqlIgnoreCase(clean, "vtt") or std.ascii.eqlIgnoreCase(clean, "webvtt")) return .vtt;
+    if (std.ascii.eqlIgnoreCase(clean, "ass") or std.ascii.eqlIgnoreCase(clean, "ssa")) return .ass;
+    if (std.ascii.eqlIgnoreCase(clean, "ttml") or std.ascii.eqlIgnoreCase(clean, "xml")) return .ttml;
+    return null;
+}
+
+fn runSubconvert(allocator: std.mem.Allocator, io: std.Io, in_path: []const u8, out_path: []const u8, format_override: ?[]const u8) !usize {
+    const target = if (format_override) |fmt|
+        subtitleFormatFromArg(fmt) orelse return error.UnsupportedFormat
+    else
+        subtitleFormatFromArg(std.fs.path.extension(out_path)) orelse return error.UnsupportedFormat;
+
+    const input = try std.Io.Dir.cwd().readFileAlloc(io, in_path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(input);
+
+    const converted = try video.convertSubtitle(input, target, allocator);
+    defer allocator.free(converted);
+
+    const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+    defer out_file.close(io);
+    try out_file.writePositionalAll(io, converted, 0);
+    return converted.len;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -55,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage: zig-video <probe [--json] <file>|formats|version>\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -95,6 +122,79 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try writeProbeLine(out, info);
         }
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "remux")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video remux: usage: zig-video remux <input> <output>\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        try video.remuxFileWithIo(gpa, io, args[2], args[3], null, .{});
+        try out.print("remuxed {s} -> {s}\n", .{ args[2], args[3] });
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "subconvert")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video subconvert: usage: zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        var fmt_override: ?[]const u8 = null;
+        var idx: usize = 4;
+        while (idx + 1 < args.len) : (idx += 1) {
+            if (std.mem.eql(u8, args[idx], "--format") or std.mem.eql(u8, args[idx], "-f")) {
+                fmt_override = args[idx + 1];
+                idx += 1;
+            }
+        }
+        const written = try runSubconvert(gpa, io, args[2], args[3], fmt_override);
+        try out.print("converted {s} -> {s} ({d} bytes)\n", .{ args[2], args[3], written });
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "transcode")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video transcode: usage: zig-video transcode <input> <output> [--width W] [--height H]\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        var width: ?u32 = null;
+        var height: ?u32 = null;
+        var idx: usize = 4;
+        while (idx + 1 < args.len) : (idx += 1) {
+            if (std.mem.eql(u8, args[idx], "--width") or std.mem.eql(u8, args[idx], "-w")) {
+                width = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, args[idx], "--height") or std.mem.eql(u8, args[idx], "-h")) {
+                height = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            }
+        }
+        var pipe = video.ConversionPipeline.initWithIo(gpa, io, .{
+            .allocator = gpa,
+            .mode = .transcode,
+            .input_path = args[2],
+            .output_path = args[3],
+            .video_encoding = .{
+                .codec = "mjpeg",
+                .width = width,
+                .height = height,
+            },
+        });
+        defer pipe.deinit();
+        const res = try pipe.execute();
+        try out.print("transcoded {s} -> {s} ({d} frames, {d} bytes)\n", .{
+            args[2],
+            args[3],
+            pipe.frames_processed,
+            res.output_size_bytes,
+        });
         try out.flush();
         return;
     }
@@ -139,4 +239,27 @@ test "main imports video library cleanly and formats probe output" {
     defer fmt_aw.deinit();
     try writeFormatsList(&fmt_aw.writer);
     try std.testing.expect(std.mem.indexOf(u8, fmt_aw.written(), "mp4\n") != null);
+
+    // Exercise subconvert CLI helper on disk
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const srt_path = try std.fs.path.join(allocator, &.{ root, "in.srt" });
+    defer allocator.free(srt_path);
+    const vtt_path = try std.fs.path.join(allocator, &.{ root, "out.vtt" });
+    defer allocator.free(vtt_path);
+
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, srt_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, "1\n00:00:01,000 --> 00:00:02,000\nCLI test\n", 0);
+    }
+    const n = try runSubconvert(allocator, io, srt_path, vtt_path, null);
+    try std.testing.expect(n > 6);
+    const vtt_out = try std.Io.Dir.cwd().readFileAlloc(io, vtt_path, allocator, .limited(4096));
+    defer allocator.free(vtt_out);
+    try std.testing.expect(std.mem.startsWith(u8, vtt_out, "WEBVTT"));
 }

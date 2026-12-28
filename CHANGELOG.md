@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added pure-Zig packet demuxers for WebM/Matroska (`Cluster`/`SimpleBlock`/`BlockGroup` + Xiph/fixed/EBML lacing), MPEG-TS (multi-packet PES reassembly with PTS/DTS), and AVI (`idx1` + `movi` scan), plus RGB24 frame rendering on `GifReader`.
+- Implemented end-to-end pure-Zig container remuxing (`remuxMemory` / `remuxFileWithIo`) across MP4, MPEG-TS, FLV, WebM/MKV, and AVI with automatic AVCC/HVCC <-> Annex-B NAL and raw AAC <-> ADTS adaptation.
+- Wired real JPEG/PPM image-sequence I/O (`ImageSequenceSource`/`ImageSequenceSink`) and real MJPEG/GIF transcoding with optional scaling in `ConversionPipeline`.
+- Expanded CLI (`remux`, `transcode`, `subconvert`), C99 ABI + Bun FFI (`remux`, `encodeGif`, `decodeGifFrame`), and benchmarks (WebM demux, MPEG-TS PES demux, MP4->TS remux).
+
 ## 0.1.0
 
 - Initial standalone Pantry release of `zig-video` extracted from Home's video library.
