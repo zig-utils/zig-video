@@ -107,7 +107,7 @@ pub const Track = struct {
     pub fn insertClip(self: *Track, clip: Clip, position_us: u64) !void {
         var new_clip = clip;
         new_clip.timeline_in = position_us;
-        new_clip.timeline_out = position_us + (clip.source_out - clip.source_in);
+        new_clip.timeline_out = position_us +| (clip.source_out -| clip.source_in);
 
         // Find insertion point
         var insert_idx: usize = 0;
@@ -120,8 +120,8 @@ pub const Track = struct {
     }
 
     pub fn overwriteClip(self: *Track, clip: Clip, position_us: u64) !void {
-        const clip_duration = clip.source_out - clip.source_in;
-        const clip_end = position_us + clip_duration;
+        const clip_duration = clip.source_out -| clip.source_in;
+        const clip_end = position_us +| clip_duration;
 
         // Remove overlapping clips
         var i: usize = 0;
@@ -145,15 +145,15 @@ pub const Track = struct {
         if (clip_index >= self.clips.items.len) return error.InvalidIndex;
 
         const removed_clip = self.clips.items[clip_index];
-        const clip_duration = removed_clip.timeline_out - removed_clip.timeline_in;
+        const clip_duration = removed_clip.timeline_out -| removed_clip.timeline_in;
 
         var removed = self.clips.orderedRemove(clip_index);
         removed.deinit();
 
         // Shift all subsequent clips
         for (self.clips.items[clip_index..]) |*clip| {
-            clip.timeline_in -= clip_duration;
-            clip.timeline_out -= clip_duration;
+            clip.timeline_in -|= clip_duration;
+            clip.timeline_out -|= clip_duration;
         }
     }
 
@@ -166,7 +166,7 @@ pub const Track = struct {
         }
 
         const offset_in_clip = split_time_us - clip.timeline_in;
-        const new_source_in = clip.source_in + offset_in_clip;
+        const new_source_in = clip.source_in +| offset_in_clip;
 
         // Create second half
         const second_half = Clip{
@@ -216,11 +216,11 @@ pub const Clip = struct {
     }
 
     pub fn getDuration(self: *const Clip) u64 {
-        return self.timeline_out - self.timeline_in;
+        return self.timeline_out -| self.timeline_in;
     }
 
     pub fn getSourceDuration(self: *const Clip) u64 {
-        return self.source_out - self.source_in;
+        return self.source_out -| self.source_in;
     }
 };
 
@@ -313,18 +313,26 @@ pub const TimelineRenderer = struct {
 
         var canvas = try VideoFrame.init(self.allocator, self.timeline.width, self.timeline.height, .rgba32);
         errdefer canvas.deinit();
-        canvas.pts = types.Timestamp.fromMicroseconds(@intCast(timestamp_us));
+        canvas.pts = types.Timestamp.fromMicroseconds(@intCast(@min(timestamp_us, @as(u64, std.math.maxInt(i64)))));
 
         var rendered_any = false;
         for (self.timeline.video_tracks.items) |*track| {
-            if (!track.enabled or track.opacity <= 0.0) continue;
+            if (!track.enabled or !std.math.isFinite(track.opacity) or track.opacity <= 0.0) continue;
 
             for (track.clips.items) |*clip| {
                 if (timestamp_us < clip.timeline_in or timestamp_us >= clip.timeline_out) continue;
 
                 const offset_us = timestamp_us - clip.timeline_in;
-                const scaled_us: u64 = @intFromFloat(@as(f64, @floatFromInt(offset_us)) * @as(f64, clip.speed));
-                const source_time_us = clip.source_in + scaled_us;
+                const safe_speed: f64 = if (std.math.isFinite(clip.speed) and clip.speed > 0.0) @as(f64, clip.speed) else 0.0;
+                const scaled_f = @as(f64, @floatFromInt(offset_us)) * safe_speed;
+                const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
+                const scaled_us: u64 = if (!std.math.isFinite(scaled_f) or scaled_f <= 0.0)
+                    0
+                else if (scaled_f >= max_u64_f)
+                    std.math.maxInt(u64)
+                else
+                    @intFromFloat(scaled_f);
+                const source_time_us = clip.source_in +| scaled_us;
 
                 var clip_frame = (try provider(self.source_ctx, clip.source_path, source_time_us, self.allocator)) orelse continue;
                 defer clip_frame.deinit();
@@ -349,13 +357,14 @@ pub const TimelineRenderer = struct {
         const provider = self.audio_source orelse return null;
         if (duration_us == 0 or self.sample_rate == 0 or self.audio_channels == 0) return null;
 
-        const num_samples: u32 = @intCast(@max(1, (@as(u128, duration_us) * self.sample_rate) / 1_000_000));
+        const raw_samples: u128 = @max(@as(u128, 1), (@as(u128, duration_us) * self.sample_rate) / 1_000_000);
+        if (raw_samples > std.math.maxInt(u32)) return error.InvalidDuration;
+        const num_samples: u32 = @intCast(raw_samples);
         var mix = try AudioFrame.init(self.allocator, num_samples, .f32le, self.audio_channels, self.sample_rate);
         errdefer mix.deinit();
-        mix.pts = types.Timestamp.fromMicroseconds(@intCast(start_us));
+        mix.pts = types.Timestamp.fromMicroseconds(@intCast(@min(start_us, @as(u64, std.math.maxInt(i64)))));
 
-        const end_us = start_us + duration_us;
-        const out_floats: []f32 = @alignCast(std.mem.bytesAsSlice(f32, mix.data));
+        const end_us = start_us +| duration_us;
         var mixed_any = false;
 
         for (self.timeline.audio_tracks.items) |*track| {
@@ -363,19 +372,21 @@ pub const TimelineRenderer = struct {
 
             for (track.clips.items) |*clip| {
                 if (clip.timeline_out <= start_us or clip.timeline_in >= end_us) continue;
-                if (clip.volume <= 0.0) continue;
+                if (!std.math.isFinite(clip.volume) or clip.volume <= 0.0) continue;
 
                 const overlap_start = @max(start_us, clip.timeline_in);
                 const overlap_end = @min(end_us, clip.timeline_out);
+                if (overlap_end <= overlap_start) continue;
                 const overlap_dur = overlap_end - overlap_start;
-                const clip_src_start = clip.source_in + (overlap_start - clip.timeline_in);
+                const clip_src_start = clip.source_in +| (overlap_start -| clip.timeline_in);
 
                 var clip_audio = (try provider(self.source_ctx, clip.source_path, clip_src_start, overlap_dur, self.allocator)) orelse continue;
                 defer clip_audio.deinit();
 
-                if (clip_audio.format != .f32le) continue;
-                const src_floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, clip_audio.data));
-                const dst_frame_offset: usize = @intCast((@as(u128, overlap_start - start_us) * self.sample_rate) / 1_000_000);
+                if (clip_audio.format != .f32le or clip_audio.channels == 0) continue;
+                const dst_offset_u128 = (@as(u128, overlap_start - start_us) * self.sample_rate) / 1_000_000;
+                if (dst_offset_u128 >= num_samples) continue;
+                const dst_frame_offset: usize = @intCast(dst_offset_u128);
                 const frames_to_mix = @min(
                     @as(usize, clip_audio.num_samples),
                     @as(usize, num_samples) -| dst_frame_offset,
@@ -386,8 +397,13 @@ pub const TimelineRenderer = struct {
                     for (0..ch_count) |ch| {
                         const dst_idx = (dst_frame_offset + f) * self.audio_channels + ch;
                         const src_idx = f * clip_audio.channels + ch;
-                        if (dst_idx < out_floats.len and src_idx < src_floats.len) {
-                            out_floats[dst_idx] += src_floats[src_idx] * clip.volume;
+                        const dst_byte = dst_idx * 4;
+                        const src_byte = src_idx * 4;
+                        if (dst_byte + 4 <= mix.data.len and src_byte + 4 <= clip_audio.data.len) {
+                            const cur: f32 = @bitCast(std.mem.readInt(u32, mix.data[dst_byte..][0..4], .little));
+                            const src_s: f32 = @bitCast(std.mem.readInt(u32, clip_audio.data[src_byte..][0..4], .little));
+                            const sum = cur + (if (std.math.isFinite(src_s)) src_s * clip.volume else 0.0);
+                            std.mem.writeInt(u32, mix.data[dst_byte..][0..4], @bitCast(sum), .little);
                         }
                     }
                 }
@@ -400,8 +416,11 @@ pub const TimelineRenderer = struct {
             return null;
         }
 
-        for (out_floats) |*s| {
-            s.* = std.math.clamp(s.*, -1.0, 1.0);
+        var byte_idx: usize = 0;
+        while (byte_idx + 4 <= mix.data.len) : (byte_idx += 4) {
+            const val: f32 = @bitCast(std.mem.readInt(u32, mix.data[byte_idx..][0..4], .little));
+            const clamped: f32 = if (std.math.isFinite(val)) std.math.clamp(val, -1.0, 1.0) else 0.0;
+            std.mem.writeInt(u32, mix.data[byte_idx..][0..4], @bitCast(clamped), .little);
         }
         return mix;
     }
@@ -415,8 +434,8 @@ pub const TimelineRenderer = struct {
     fn evaluateClipTransition(clip: *const Clip, timestamp_us: u64) TransitionEval {
         var result: TransitionEval = .{};
         if (clip.transition_in) |t| {
-            if (t.duration_us > 0 and timestamp_us < clip.timeline_in + t.duration_us) {
-                const raw = @as(f32, @floatFromInt(timestamp_us - clip.timeline_in)) / @as(f32, @floatFromInt(t.duration_us));
+            if (t.duration_us > 0 and timestamp_us < clip.timeline_in +| t.duration_us) {
+                const raw = @as(f32, @floatFromInt(timestamp_us -| clip.timeline_in)) / @as(f32, @floatFromInt(t.duration_us));
                 const p = std.math.clamp(t.apply(std.math.clamp(raw, 0.0, 1.0)), 0.0, 1.0);
                 switch (t.transition_type) {
                     .fade, .crossfade, .dissolve => result.opacity *= p,
@@ -429,8 +448,8 @@ pub const TimelineRenderer = struct {
             }
         }
         if (clip.transition_out) |t| {
-            if (t.duration_us > 0 and timestamp_us + t.duration_us > clip.timeline_out) {
-                const rem = clip.timeline_out - timestamp_us;
+            if (t.duration_us > 0 and timestamp_us +| t.duration_us > clip.timeline_out) {
+                const rem = clip.timeline_out -| timestamp_us;
                 const raw = @as(f32, @floatFromInt(rem)) / @as(f32, @floatFromInt(t.duration_us));
                 const p = std.math.clamp(t.apply(std.math.clamp(raw, 0.0, 1.0)), 0.0, 1.0);
                 switch (t.transition_type) {
@@ -469,17 +488,18 @@ pub const TimelineRenderer = struct {
         const dst_stride = dst.strides[0];
         const src_stride = src.strides[0];
 
-        const wipe_x: u32 = @intFromFloat(@as(f32, @floatFromInt(w)) * wipe_progress);
-        const wipe_y: u32 = @intFromFloat(@as(f32, @floatFromInt(h)) * wipe_progress);
+        const safe_wipe: f32 = if (std.math.isFinite(wipe_progress)) std.math.clamp(wipe_progress, 0.0, 1.0) else 0.0;
+        const wipe_x: u32 = @intFromFloat(@as(f32, @floatFromInt(w)) * safe_wipe);
+        const wipe_y: u32 = @intFromFloat(@as(f32, @floatFromInt(h)) * safe_wipe);
 
         for (0..h) |y| {
             for (0..w) |x| {
                 if (wipe_type) |wt| {
                     const visible = switch (wt) {
                         .wipe_left => x < wipe_x,
-                        .wipe_right => x >= w - wipe_x,
+                        .wipe_right => x >= w -| wipe_x,
                         .wipe_up => y < wipe_y,
-                        .wipe_down => y >= h - wipe_y,
+                        .wipe_down => y >= h -| wipe_y,
                         else => true,
                     };
                     if (!visible) continue;
@@ -553,15 +573,52 @@ fn usToFrames(us: u64, fps: types.Rational) u64 {
     if (fps.denom <= 0 or fps.num <= 0) return 0;
     const num: u128 = @intCast(fps.num);
     const den: u128 = @intCast(fps.denom);
-    return @intCast((@as(u128, us) * num) / (den * 1_000_000));
+    const frames = (@as(u128, us) * num) / (den * 1_000_000);
+    return @intCast(@min(frames, std.math.maxInt(u64)));
 }
 
 fn jsonToFloat(val: std.json.Value) !f32 {
     return switch (val) {
-        .float => |f| @floatCast(f),
+        .float => |f| if (std.math.isFinite(f)) @floatCast(f) else return error.InvalidJson,
         .integer => |i| @floatFromInt(i),
         else => error.InvalidJson,
     };
+}
+
+fn jsonExpectObject(val: std.json.Value) !std.json.ObjectMap {
+    return switch (val) {
+        .object => |obj| obj,
+        else => error.InvalidJson,
+    };
+}
+
+fn jsonExpectArray(val: std.json.Value) !std.json.Array {
+    return switch (val) {
+        .array => |arr| arr,
+        else => error.InvalidJson,
+    };
+}
+
+fn jsonExpectString(val: std.json.Value) ![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        else => error.InvalidJson,
+    };
+}
+
+fn jsonExpectBool(val: std.json.Value) !bool {
+    return switch (val) {
+        .bool => |b| b,
+        else => error.InvalidJson,
+    };
+}
+
+fn jsonExpectInt(comptime T: type, val: std.json.Value) !T {
+    const raw: i64 = switch (val) {
+        .integer => |i| i,
+        else => return error.InvalidJson,
+    };
+    return std.math.cast(T, raw) orelse return error.InvalidJson;
 }
 
 /// Final Cut Pro XML export (FCPXML 1.11)
@@ -650,7 +707,7 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
                 const start_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
-                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out -| clip.timeline_in, timeline.frame_rate);
                 const in_frames = usToFrames(clip.source_in, timeline.frame_rate);
 
                 try writer.print("            <asset-clip ref=\"r{d}\" offset=\"{d}/{d}s\" name=\"{s}\" start=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
@@ -673,7 +730,7 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
                 const offset_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
-                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out -| clip.timeline_in, timeline.frame_rate);
 
                 try writer.print("          <asset-clip ref=\"r{d}\" lane=\"{d}\" offset=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
                     clip_asset_id,
@@ -691,7 +748,7 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 const clip_asset_id = assets.get(clip.source_path) orelse 2;
                 const offset_frames = usToFrames(clip.timeline_in, timeline.frame_rate);
-                const duration_clip = usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate);
+                const duration_clip = usToFrames(clip.timeline_out -| clip.timeline_in, timeline.frame_rate);
 
                 try writer.print("          <audio ref=\"r{d}\" lane=\"-{d}\" offset=\"{d}/{d}s\" duration=\"{d}/{d}s\"/>\n", .{
                     clip_asset_id,
@@ -765,7 +822,7 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 try writer.writeAll("              <clipitem>\n");
                 try writer.print("                <name>{s}</name>\n", .{std.fs.path.basename(clip.source_path)});
-                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out -| clip.timeline_in, timeline.frame_rate)});
                 try writer.print("                <start>{d}</start>\n", .{usToFrames(clip.timeline_in, timeline.frame_rate)});
                 try writer.print("                <end>{d}</end>\n", .{usToFrames(clip.timeline_out, timeline.frame_rate)});
                 try writer.print("                <in>{d}</in>\n", .{usToFrames(clip.source_in, timeline.frame_rate)});
@@ -791,7 +848,7 @@ pub const FcpXmlExporter = struct {
             for (track.clips.items) |*clip| {
                 try writer.writeAll("              <clipitem>\n");
                 try writer.print("                <name>{s}</name>\n", .{std.fs.path.basename(clip.source_path)});
-                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out - clip.timeline_in, timeline.frame_rate)});
+                try writer.print("                <duration>{d}</duration>\n", .{usToFrames(clip.timeline_out -| clip.timeline_in, timeline.frame_rate)});
                 try writer.print("                <start>{d}</start>\n", .{usToFrames(clip.timeline_in, timeline.frame_rate)});
                 try writer.print("                <end>{d}</end>\n", .{usToFrames(clip.timeline_out, timeline.frame_rate)});
                 try writer.writeAll("                <file>\n");
@@ -935,59 +992,70 @@ pub const TimelineProject = struct {
 
     pub fn load(data: []const u8, allocator: std.mem.Allocator) !TimelineProject {
         // Parse JSON timeline project
-        // Using std.json for parsing
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
         defer parsed.deinit();
 
-        const root = parsed.value.object;
+        const root = try jsonExpectObject(parsed.value);
 
         // Extract project metadata
-        const project_name_val = root.get("project_name") orelse return error.InvalidJson;
-        const project_name = try allocator.dupe(u8, project_name_val.string);
-
-        const created_date = root.get("created_date") orelse return error.InvalidJson;
+        const project_name_str = try jsonExpectString(root.get("project_name") orelse return error.InvalidJson);
+        const created_date = try jsonExpectInt(i64, root.get("created_date") orelse return error.InvalidJson);
 
         // Extract timeline
-        const timeline_obj = (root.get("timeline") orelse return error.InvalidJson).object;
+        const timeline_obj = try jsonExpectObject(root.get("timeline") orelse return error.InvalidJson);
 
         // Parse frame rate
-        const frame_rate_obj = (timeline_obj.get("frame_rate") orelse return error.InvalidJson).object;
+        const frame_rate_obj = try jsonExpectObject(timeline_obj.get("frame_rate") orelse return error.InvalidJson);
         const frame_rate = types.Rational{
-            .num = @intCast((frame_rate_obj.get("num") orelse return error.InvalidJson).integer),
-            .denom = @intCast((frame_rate_obj.get("den") orelse return error.InvalidJson).integer),
+            .num = try jsonExpectInt(i64, frame_rate_obj.get("num") orelse return error.InvalidJson),
+            .denom = try jsonExpectInt(i64, frame_rate_obj.get("den") orelse return error.InvalidJson),
         };
 
-        const width: u32 = @intCast((timeline_obj.get("width") orelse return error.InvalidJson).integer);
-        const height: u32 = @intCast((timeline_obj.get("height") orelse return error.InvalidJson).integer);
+        const width = try jsonExpectInt(u32, timeline_obj.get("width") orelse return error.InvalidJson);
+        const height = try jsonExpectInt(u32, timeline_obj.get("height") orelse return error.InvalidJson);
+        const duration_us = try jsonExpectInt(u64, timeline_obj.get("duration_us") orelse return error.InvalidJson);
 
+        const project_name = try allocator.dupe(u8, project_name_str);
         var project = TimelineProject{
             .timeline = Timeline.init(allocator, width, height, frame_rate),
             .project_name = project_name,
-            .created_date = created_date.integer,
+            .created_date = created_date,
             .owns_strings = true,
         };
         errdefer project.deinit(allocator);
 
-        project.timeline.duration_us = @intCast((timeline_obj.get("duration_us") orelse return error.InvalidJson).integer);
+        project.timeline.duration_us = duration_us;
 
         // Load video tracks
-        const video_tracks_arr = (timeline_obj.get("video_tracks") orelse return error.InvalidJson).array;
+        const video_tracks_arr = try jsonExpectArray(timeline_obj.get("video_tracks") orelse return error.InvalidJson);
         for (video_tracks_arr.items) |track_val| {
-            const track = try deserializeTrack(allocator, track_val.object);
+            var track = try deserializeTrack(allocator, try jsonExpectObject(track_val));
+            errdefer {
+                freeTrackStrings(allocator, &track);
+                track.deinit();
+            }
             try project.timeline.video_tracks.append(allocator, track);
         }
 
         // Load audio tracks
-        const audio_tracks_arr = (timeline_obj.get("audio_tracks") orelse return error.InvalidJson).array;
+        const audio_tracks_arr = try jsonExpectArray(timeline_obj.get("audio_tracks") orelse return error.InvalidJson);
         for (audio_tracks_arr.items) |track_val| {
-            const track = try deserializeTrack(allocator, track_val.object);
+            var track = try deserializeTrack(allocator, try jsonExpectObject(track_val));
+            errdefer {
+                freeTrackStrings(allocator, &track);
+                track.deinit();
+            }
             try project.timeline.audio_tracks.append(allocator, track);
         }
 
         // Load subtitle tracks
-        const subtitle_tracks_arr = (timeline_obj.get("subtitle_tracks") orelse return error.InvalidJson).array;
+        const subtitle_tracks_arr = try jsonExpectArray(timeline_obj.get("subtitle_tracks") orelse return error.InvalidJson);
         for (subtitle_tracks_arr.items) |track_val| {
-            const track = try deserializeTrack(allocator, track_val.object);
+            var track = try deserializeTrack(allocator, try jsonExpectObject(track_val));
+            errdefer {
+                freeTrackStrings(allocator, &track);
+                track.deinit();
+            }
             try project.timeline.subtitle_tracks.append(allocator, track);
         }
 
@@ -995,9 +1063,8 @@ pub const TimelineProject = struct {
     }
 
     fn deserializeTrack(allocator: std.mem.Allocator, track_obj: std.json.ObjectMap) !Track {
-        const name = try allocator.dupe(u8, (track_obj.get("name") orelse return error.InvalidJson).string);
-
-        const track_type_str = (track_obj.get("track_type") orelse return error.InvalidJson).string;
+        const name_str = try jsonExpectString(track_obj.get("name") orelse return error.InvalidJson);
+        const track_type_str = try jsonExpectString(track_obj.get("track_type") orelse return error.InvalidJson);
         const track_type: Track.TrackType = if (std.mem.eql(u8, track_type_str, "video"))
             .video
         else if (std.mem.eql(u8, track_type_str, "audio"))
@@ -1005,41 +1072,47 @@ pub const TimelineProject = struct {
         else
             .subtitle;
 
+        const name = try allocator.dupe(u8, name_str);
         var track = Track.init(allocator, track_type, name);
         errdefer {
             freeTrackStrings(allocator, &track);
             track.deinit();
         }
 
-        track.enabled = (track_obj.get("enabled") orelse return error.InvalidJson).bool;
-        track.muted = (track_obj.get("muted") orelse return error.InvalidJson).bool;
+        track.enabled = try jsonExpectBool(track_obj.get("enabled") orelse return error.InvalidJson);
+        track.muted = try jsonExpectBool(track_obj.get("muted") orelse return error.InvalidJson);
 
         const opacity_val = track_obj.get("opacity") orelse return error.InvalidJson;
         track.opacity = try jsonToFloat(opacity_val);
 
-        const blend_mode_str = (track_obj.get("blend_mode") orelse return error.InvalidJson).string;
+        const blend_mode_str = try jsonExpectString(track_obj.get("blend_mode") orelse return error.InvalidJson);
         track.blend_mode = std.meta.stringToEnum(Track.BlendMode, blend_mode_str) orelse .normal;
 
         // Load clips
-        const clips_arr = (track_obj.get("clips") orelse return error.InvalidJson).array;
+        const clips_arr = try jsonExpectArray(track_obj.get("clips") orelse return error.InvalidJson);
         for (clips_arr.items) |clip_val| {
-            const clip_obj = clip_val.object;
+            const clip_obj = try jsonExpectObject(clip_val);
 
-            const source_path = try allocator.dupe(u8, (clip_obj.get("source_path") orelse return error.InvalidJson).string);
+            const source_path_str = try jsonExpectString(clip_obj.get("source_path") orelse return error.InvalidJson);
+            const source_in = try jsonExpectInt(u64, clip_obj.get("source_in") orelse return error.InvalidJson);
+            const source_out = try jsonExpectInt(u64, clip_obj.get("source_out") orelse return error.InvalidJson);
+            const timeline_in = try jsonExpectInt(u64, clip_obj.get("timeline_in") orelse return error.InvalidJson);
+            const timeline_out = try jsonExpectInt(u64, clip_obj.get("timeline_out") orelse return error.InvalidJson);
+            const speed = try jsonToFloat(clip_obj.get("speed") orelse return error.InvalidJson);
+            const volume = try jsonToFloat(clip_obj.get("volume") orelse return error.InvalidJson);
+
+            const source_path = try allocator.dupe(u8, source_path_str);
             errdefer allocator.free(source_path);
-
-            const speed_val = clip_obj.get("speed") orelse return error.InvalidJson;
-            const volume_val = clip_obj.get("volume") orelse return error.InvalidJson;
 
             const clip = Clip{
                 .allocator = allocator,
                 .source_path = source_path,
-                .source_in = @intCast((clip_obj.get("source_in") orelse return error.InvalidJson).integer),
-                .source_out = @intCast((clip_obj.get("source_out") orelse return error.InvalidJson).integer),
-                .timeline_in = @intCast((clip_obj.get("timeline_in") orelse return error.InvalidJson).integer),
-                .timeline_out = @intCast((clip_obj.get("timeline_out") orelse return error.InvalidJson).integer),
-                .speed = try jsonToFloat(speed_val),
-                .volume = try jsonToFloat(volume_val),
+                .source_in = source_in,
+                .source_out = source_out,
+                .timeline_in = timeline_in,
+                .timeline_out = timeline_out,
+                .speed = speed,
+                .volume = volume,
                 .transition_in = null,
                 .transition_out = null,
             };
@@ -1181,9 +1254,11 @@ test "TimelineRenderer composites video tracks with blend modes and wipes, and m
         fn audio(_: ?*anyopaque, path: []const u8, _: u64, duration_us: u64, alloc: std.mem.Allocator) !?AudioFrame {
             const samples: u32 = @intCast(@max(1, (@as(u128, duration_us) * 48000) / 1_000_000));
             const f = try AudioFrame.init(alloc, samples, .f32le, 2, 48000);
-            const floats: []f32 = @alignCast(std.mem.bytesAsSlice(f32, f.data));
             const val: f32 = if (std.mem.eql(u8, path, "tone_a")) 0.4 else 0.9;
-            for (floats) |*s| s.* = val;
+            var bi: usize = 0;
+            while (bi + 4 <= f.data.len) : (bi += 4) {
+                std.mem.writeInt(u32, f.data[bi..][0..4], @bitCast(val), .little);
+            }
             return f;
         }
     };
@@ -1204,6 +1279,21 @@ test "TimelineRenderer composites video tracks with blend modes and wipes, and m
     // Mix audio: 0.4 * 0.5 + 0.9 * 1.0 = 1.1 -> clamped to 1.0
     var audio = (try renderer.renderAudio(0, 10_000)).?;
     defer audio.deinit();
-    const out_floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, audio.data));
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out_floats[0], 0.001);
+    const first_sample: f32 = @bitCast(std.mem.readInt(u32, audio.data[0..4], .little));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), first_sample, 0.001);
+}
+
+test "TimelineProject.load rejects malformed JSON without panic or leaks" {
+    const allocator = std.testing.allocator;
+    const cases = [_][]const u8{
+        "[]",
+        "42",
+        "{\"project_name\":123}",
+        "{\"project_name\":\"x\",\"created_date\":\"bad\"}",
+        "{\"project_name\":\"x\",\"created_date\":1,\"timeline\":{\"frame_rate\":{\"num\":30,\"den\":1},\"width\":-5,\"height\":10,\"duration_us\":0,\"video_tracks\":[],\"audio_tracks\":[],\"subtitle_tracks\":[]}}",
+        "{\"project_name\":\"x\",\"created_date\":1,\"timeline\":{\"frame_rate\":{\"num\":30,\"den\":1},\"width\":10,\"height\":10,\"duration_us\":0,\"video_tracks\":[{\"name\":\"V1\",\"track_type\":\"video\",\"enabled\":true,\"muted\":false,\"opacity\":1.0,\"blend_mode\":\"normal\",\"clips\":[{\"source_path\":\"a\",\"source_in\":-1,\"source_out\":1,\"timeline_in\":0,\"timeline_out\":1,\"speed\":1,\"volume\":1}]}],\"audio_tracks\":[],\"subtitle_tracks\":[]}}",
+    };
+    for (cases) |bad| {
+        try std.testing.expectError(error.InvalidJson, TimelineProject.load(bad, allocator));
+    }
 }

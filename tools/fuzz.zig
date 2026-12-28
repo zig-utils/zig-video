@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.probeMemory(a, slice) catch {};
 
         // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 28) {
+        switch (i % 29) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -413,6 +413,12 @@ pub fn main(init: std.process.Init) !void {
                 var corr = video.CorruptionHandler.init(a);
                 defer corr.deinit();
                 _ = corr.findNextSyncPoint(slice, 0);
+            },
+            28 => {
+                if (video.TimelineProject.load(slice, a)) |proj| {
+                    var p = proj;
+                    p.deinit(a);
+                } else |_| {}
             },
             else => unreachable,
         }
