@@ -34,6 +34,22 @@ typedef enum zig_video_format {
     ZIG_VIDEO_FORMAT_MJPEG = 12,
 } zig_video_format;
 
+typedef enum zig_video_scale_algo {
+    ZIG_VIDEO_SCALE_NEAREST = 0,
+    ZIG_VIDEO_SCALE_BILINEAR = 1,
+    ZIG_VIDEO_SCALE_BICUBIC = 2,
+    ZIG_VIDEO_SCALE_LANCZOS = 3,
+    ZIG_VIDEO_SCALE_AREA = 4,
+} zig_video_scale_algo;
+
+typedef enum zig_video_subtitle_format {
+    ZIG_VIDEO_SUBTITLE_UNKNOWN = 0,
+    ZIG_VIDEO_SUBTITLE_SRT = 1,
+    ZIG_VIDEO_SUBTITLE_VTT = 2,
+    ZIG_VIDEO_SUBTITLE_ASS = 3,
+    ZIG_VIDEO_SUBTITLE_TTML = 4,
+} zig_video_subtitle_format;
+
 typedef struct zig_video_probe_info {
     uint32_t format;
     uint32_t width;
@@ -102,6 +118,24 @@ zig_video_status zig_video_decode_mjpeg_v1(
     const uint8_t *jpeg_bytes,
     size_t len,
     zig_video_image_rgb24 *out_image
+);
+
+zig_video_status zig_video_scale_rgba_v1(
+    const uint8_t *src_rgba,
+    uint32_t src_width,
+    uint32_t src_height,
+    uint32_t dst_width,
+    uint32_t dst_height,
+    uint32_t algorithm,
+    uint8_t *out_rgba,
+    size_t out_len
+);
+
+zig_video_status zig_video_convert_subtitles_v1(
+    const uint8_t *input,
+    size_t input_len,
+    uint32_t target_format,
+    zig_video_bytes *out_bytes
 );
 
 void zig_video_bytes_free_v1(zig_video_bytes *buf);

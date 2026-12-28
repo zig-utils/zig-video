@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { arch, platform } from 'node:os'
 import { join } from 'node:path'
-import { CString, dlopen, FFIType, ptr, read, suffix } from 'bun:ffi'
+import { CString, dlopen, FFIType, ptr, suffix, toArrayBuffer } from 'bun:ffi'
 
 const NAME = 'zig-video'
 const LIB_FILE = suffix === 'dll' ? `${NAME}.dll` : `lib${NAME}.${suffix}`
@@ -23,6 +23,26 @@ export const Format = {
 } as const
 
 export type FormatCode = (typeof Format)[keyof typeof Format]
+
+export const ScaleAlgo = {
+  Nearest: 0,
+  Bilinear: 1,
+  Bicubic: 2,
+  Lanczos: 3,
+  Area: 4,
+} as const
+
+export type ScaleAlgoCode = (typeof ScaleAlgo)[keyof typeof ScaleAlgo]
+
+export const SubtitleFormat = {
+  Unknown: 0,
+  Srt: 1,
+  Vtt: 2,
+  Ass: 3,
+  Ttml: 4,
+} as const
+
+export type SubtitleFormatCode = (typeof SubtitleFormat)[keyof typeof SubtitleFormat]
 
 export interface ProbeInfo {
   format: FormatCode
@@ -80,6 +100,14 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_scale_rgba_v1: {
+    args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  zig_video_convert_subtitles_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
 } as const
@@ -100,6 +128,17 @@ function lastErrorDetail(): string {
   return errPtr ? new CString(errPtr).toString() : ''
 }
 
+function copyNativeBytes(dataPtr: number, len: number): Uint8Array {
+  if (len === 0 || dataPtr === 0) return new Uint8Array(0)
+  return new Uint8Array(toArrayBuffer(dataPtr as any, 0, len)).slice()
+}
+
+function assertPositiveDims(width: number, height: number, fnName: string): void {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new RangeError(`zig-video ${fnName}: width and height must be positive integers`)
+  }
+}
+
 export function version(): number {
   return lib.symbols.zig_video_version_v1()
 }
@@ -110,6 +149,9 @@ export function detectFormat(bytes: Uint8Array): FormatCode {
 }
 
 export function probe(bytes: Uint8Array): ProbeInfo {
+  if (bytes.length === 0) {
+    throw new RangeError('zig-video probe: input buffer must not be empty')
+  }
   // struct zig_video_probe_info (40 bytes):
   //   0..24: 6x u32 (format, width, height, fps_num, fps_den, sample_rate)
   //   24..32: u64 (duration_us)
@@ -143,7 +185,13 @@ export function yuv420pToRgba(
   width: number,
   height: number,
 ): Uint8Array {
-  const out = new Uint8Array(width * height * 4)
+  assertPositiveDims(width, height, 'yuv420pToRgba')
+  const yNeeded = width * height
+  const uvNeeded = Math.ceil(width / 2) * Math.ceil(height / 2)
+  if (y.length < yNeeded || u.length < uvNeeded || v.length < uvNeeded) {
+    throw new RangeError('zig-video yuv420pToRgba: input plane buffer too small for dimensions')
+  }
+  const out = new Uint8Array(yNeeded * 4)
   const status = lib.symbols.zig_video_yuv420p_to_rgba_v1(
     ptr(y),
     ptr(u),
@@ -165,6 +213,10 @@ export function rgbaToYuv420p(
   width: number,
   height: number,
 ): { y: Uint8Array; u: Uint8Array; v: Uint8Array } {
+  assertPositiveDims(width, height, 'rgbaToYuv420p')
+  if (rgba.length < width * height * 4) {
+    throw new RangeError('zig-video rgbaToYuv420p: RGBA input buffer too small for dimensions')
+  }
   const uvSize = Math.ceil(width / 2) * Math.ceil(height / 2)
   const y = new Uint8Array(width * height)
   const u = new Uint8Array(uvSize)
@@ -185,6 +237,10 @@ export function rgbaToYuv420p(
 }
 
 export function encodeMjpeg(rgb24: Uint8Array, width: number, height: number, quality = 85): Uint8Array {
+  assertPositiveDims(width, height, 'encodeMjpeg')
+  if (rgb24.length < width * height * 3) {
+    throw new RangeError('zig-video encodeMjpeg: RGB24 input buffer too small for dimensions')
+  }
   const outBuf = new ArrayBuffer(16)
   const view = new DataView(outBuf)
   const status = lib.symbols.zig_video_encode_mjpeg_v1(ptr(rgb24), width, height, quality, ptr(outBuf))
@@ -195,9 +251,7 @@ export function encodeMjpeg(rgb24: Uint8Array, width: number, height: number, qu
   const dataPtr = Number(view.getBigUint64(0, true))
   const len = Number(view.getBigUint64(8, true))
   try {
-    const out = new Uint8Array(len)
-    for (let i = 0; i < len; i++) out[i] = read.u8(dataPtr as any, i)
-    return out
+    return copyNativeBytes(dataPtr, len)
   }
   finally {
     lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
@@ -205,6 +259,9 @@ export function encodeMjpeg(rgb24: Uint8Array, width: number, height: number, qu
 }
 
 export function decodeMjpeg(jpegBytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  if (jpegBytes.length === 0) {
+    throw new RangeError('zig-video decodeMjpeg: input buffer must not be empty')
+  }
   const outBuf = new ArrayBuffer(24)
   const view = new DataView(outBuf)
   const status = lib.symbols.zig_video_decode_mjpeg_v1(ptr(jpegBytes), jpegBytes.length, ptr(outBuf))
@@ -217,11 +274,65 @@ export function decodeMjpeg(jpegBytes: Uint8Array): { width: number; height: num
   const width = view.getUint32(16, true)
   const height = view.getUint32(20, true)
   try {
-    const pixels = new Uint8Array(byteLen)
-    for (let i = 0; i < byteLen; i++) pixels[i] = read.u8(pixelsPtr as any, i)
-    return { width, height, pixels }
+    return { width, height, pixels: copyNativeBytes(pixelsPtr, byteLen) }
   }
   finally {
     lib.symbols.zig_video_image_free_v1(ptr(outBuf))
+  }
+}
+
+export function scaleRgba(
+  srcRgba: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  dstWidth: number,
+  dstHeight: number,
+  algorithm: ScaleAlgoCode = ScaleAlgo.Bilinear,
+): Uint8Array {
+  assertPositiveDims(srcWidth, srcHeight, 'scaleRgba')
+  assertPositiveDims(dstWidth, dstHeight, 'scaleRgba')
+  if (srcRgba.length < srcWidth * srcHeight * 4) {
+    throw new RangeError('zig-video scaleRgba: source RGBA buffer too small for dimensions')
+  }
+  const out = new Uint8Array(dstWidth * dstHeight * 4)
+  const status = lib.symbols.zig_video_scale_rgba_v1(
+    ptr(srcRgba),
+    srcWidth,
+    srcHeight,
+    dstWidth,
+    dstHeight,
+    algorithm,
+    ptr(out),
+    out.length,
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video scaleRgba failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return out
+}
+
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
+export function convertSubtitles(input: string | Uint8Array, target: SubtitleFormatCode): string {
+  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input
+  if (bytes.length === 0) {
+    throw new RangeError('zig-video convertSubtitles: input must not be empty')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_convert_subtitles_v1(ptr(bytes), bytes.length, target, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video convertSubtitles failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return textDecoder.decode(copyNativeBytes(dataPtr, len))
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
   }
 }

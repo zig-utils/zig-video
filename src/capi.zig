@@ -12,6 +12,22 @@ pub const Status = enum(c_int) {
     buffer_too_small = 6,
 };
 
+pub const ScaleAlgoC = enum(u32) {
+    nearest = 0,
+    bilinear = 1,
+    bicubic = 2,
+    lanczos = 3,
+    area = 4,
+};
+
+pub const SubtitleFormatC = enum(u32) {
+    unknown = 0,
+    srt = 1,
+    vtt = 2,
+    ass = 3,
+    ttml = 4,
+};
+
 pub const ProbeInfoC = extern struct {
     format: u32 = 0,
     width: u32 = 0,
@@ -271,6 +287,85 @@ export fn zig_video_decode_mjpeg_v1(
     return .ok;
 }
 
+export fn zig_video_scale_rgba_v1(
+    src_rgba: ?[*]const u8,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    algorithm: u32,
+    out_rgba: ?[*]u8,
+    out_len: usize,
+) Status {
+    clearLastError();
+    const src = src_rgba orelse return .invalid_argument;
+    const dst = out_rgba orelse return .invalid_argument;
+    const max_dim: u32 = 16384;
+    if (src_width == 0 or src_height == 0 or dst_width == 0 or dst_height == 0) return .invalid_argument;
+    if (src_width > max_dim or src_height > max_dim or dst_width > max_dim or dst_height > max_dim) return .invalid_argument;
+
+    const algo: video.ScaleAlgorithm = switch (algorithm) {
+        0 => .nearest,
+        1 => .bilinear,
+        2 => .bicubic,
+        3 => .lanczos,
+        4 => .area,
+        else => return .invalid_argument,
+    };
+
+    const src_row_bytes = std.math.mul(usize, src_width, 4) catch return .invalid_argument;
+    const dst_row_bytes = std.math.mul(usize, dst_width, 4) catch return .invalid_argument;
+    const out_needed = std.math.mul(usize, dst_row_bytes, dst_height) catch return .invalid_argument;
+    if (out_len < out_needed) return .buffer_too_small;
+
+    const alloc = capiAllocator();
+    var src_frame = video.VideoFrame.init(alloc, src_width, src_height, .rgba32) catch |e| return mapError(e);
+    defer src_frame.deinit();
+
+    const src_stride: usize = src_frame.strides[0];
+    for (0..src_height) |row| {
+        const dst_off = row * src_stride;
+        const src_off = row * src_row_bytes;
+        @memcpy(src_frame.data[dst_off .. dst_off + src_row_bytes], src[src_off .. src_off + src_row_bytes]);
+    }
+
+    const filter = video.ScaleFilter.init(alloc, dst_width, dst_height, algo);
+    var dst_frame = filter.apply(&src_frame) catch |e| return mapError(e);
+    defer dst_frame.deinit();
+
+    const dst_stride: usize = dst_frame.strides[0];
+    for (0..dst_height) |row| {
+        const s_off = row * dst_stride;
+        const d_off = row * dst_row_bytes;
+        @memcpy(dst[d_off .. d_off + dst_row_bytes], dst_frame.data[s_off .. s_off + dst_row_bytes]);
+    }
+    return .ok;
+}
+
+export fn zig_video_convert_subtitles_v1(
+    input: ?[*]const u8,
+    input_len: usize,
+    target_format: u32,
+    out_bytes: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = input orelse return .invalid_argument;
+    const out = out_bytes orelse return .invalid_argument;
+    if (input_len == 0) return .invalid_argument;
+
+    const target: video.SubtitleFormatType = switch (target_format) {
+        1 => .srt,
+        2 => .vtt,
+        3 => .ass,
+        4 => .ttml,
+        else => return .invalid_argument,
+    };
+
+    const converted = video.convertSubtitle(src[0..input_len], target, capiAllocator()) catch |e| return mapError(e);
+    out.* = .{ .data = converted.ptr, .len = converted.len };
+    return .ok;
+}
+
 export fn zig_video_bytes_free_v1(buf: ?*BytesC) void {
     const b = buf orelse return;
     if (b.data) |p| {
@@ -312,4 +407,34 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     try std.testing.expect(@abs(@as(i32, rgba_out[1]) - 100) <= 4);
     try std.testing.expect(@abs(@as(i32, rgba_out[2]) - 50) <= 4);
     try std.testing.expectEqual(@as(u8, 255), rgba_out[3]);
+
+    // Scale 2x2 RGBA -> 4x4 RGBA
+    var scaled: [4 * 4 * 4]u8 = undefined;
+    try std.testing.expectEqual(
+        Status.ok,
+        zig_video_scale_rgba_v1(&rgba_in, 2, 2, 4, 4, @backingInt(ScaleAlgoC.bilinear), &scaled, scaled.len),
+    );
+    try std.testing.expectEqual(@as(u8, 200), scaled[0]);
+    try std.testing.expectEqual(@as(u8, 255), scaled[3]);
+    try std.testing.expectEqual(
+        Status.buffer_too_small,
+        zig_video_scale_rgba_v1(&rgba_in, 2, 2, 4, 4, @backingInt(ScaleAlgoC.nearest), &scaled, 4),
+    );
+    try std.testing.expectEqual(
+        Status.invalid_argument,
+        zig_video_scale_rgba_v1(&rgba_in, 2, 2, 4, 4, 99, &scaled, scaled.len),
+    );
+
+    // Subtitle conversion SRT -> WebVTT
+    const sample_srt = "1\n00:00:01,000 --> 00:00:02,000\nHello C ABI\n";
+    var vtt_bytes: BytesC = .{};
+    try std.testing.expectEqual(
+        Status.ok,
+        zig_video_convert_subtitles_v1(sample_srt.ptr, sample_srt.len, @backingInt(SubtitleFormatC.vtt), &vtt_bytes),
+    );
+    defer zig_video_bytes_free_v1(&vtt_bytes);
+    try std.testing.expect(vtt_bytes.data != null and vtt_bytes.len > 0);
+    const vtt_slice = vtt_bytes.data.?[0..vtt_bytes.len];
+    try std.testing.expect(std.mem.startsWith(u8, vtt_slice, "WEBVTT"));
+    try std.testing.expect(std.mem.indexOf(u8, vtt_slice, "Hello C ABI") != null);
 }

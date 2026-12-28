@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'bun:test'
-import { decodeMjpeg, detectFormat, encodeMjpeg, Format, probe, rgbaToYuv420p, version, yuv420pToRgba } from './index.ts'
+import {
+  convertSubtitles,
+  decodeMjpeg,
+  detectFormat,
+  encodeMjpeg,
+  Format,
+  probe,
+  rgbaToYuv420p,
+  ScaleAlgo,
+  scaleRgba,
+  SubtitleFormat,
+  version,
+  yuv420pToRgba,
+} from './index.ts'
 
 describe('zig-video FFI', () => {
   it('returns version >= 100', () => {
@@ -63,5 +76,40 @@ describe('zig-video FFI', () => {
     expect(Math.abs(decoded.pixels[0]! - 210)).toBeLessThanOrEqual(5)
     expect(Math.abs(decoded.pixels[1]! - 120)).toBeLessThanOrEqual(5)
     expect(Math.abs(decoded.pixels[2]! - 70)).toBeLessThanOrEqual(5)
+  })
+
+  it('scales RGBA frames and rejects undersized buffers', () => {
+    const src = new Uint8Array([
+      100, 150, 200, 255, 100, 150, 200, 255,
+      100, 150, 200, 255, 100, 150, 200, 255,
+    ])
+    const scaled = scaleRgba(src, 2, 2, 4, 4, ScaleAlgo.Bilinear)
+    expect(scaled.length).toBe(4 * 4 * 4)
+    expect(scaled[0]).toBe(100)
+    expect(scaled[1]).toBe(150)
+    expect(scaled[2]).toBe(200)
+    expect(scaled[3]).toBe(255)
+
+    expect(() => scaleRgba(new Uint8Array(4), 2, 2, 4, 4)).toThrow(RangeError)
+    expect(() => rgbaToYuv420p(new Uint8Array(4), 2, 2)).toThrow(RangeError)
+    expect(() => encodeMjpeg(new Uint8Array(3), 4, 4)).toThrow(RangeError)
+    expect(() => probe(new Uint8Array(0))).toThrow(RangeError)
+  })
+
+  it('converts subtitles across SRT, WebVTT, ASS, and TTML', () => {
+    const srt = '1\n00:00:01,000 --> 00:00:03,000\nHello Bun FFI\n'
+    const vtt = convertSubtitles(srt, SubtitleFormat.Vtt)
+    expect(vtt.startsWith('WEBVTT')).toBe(true)
+    expect(vtt.includes('Hello Bun FFI')).toBe(true)
+
+    const ass = convertSubtitles(vtt, SubtitleFormat.Ass)
+    expect(ass.includes('[Events]')).toBe(true)
+    expect(ass.includes('Hello Bun FFI')).toBe(true)
+
+    const ttml = convertSubtitles(ass, SubtitleFormat.Ttml)
+    expect(ttml.includes('Hello Bun FFI')).toBe(true)
+
+    const backToSrt = convertSubtitles(ttml, SubtitleFormat.Srt)
+    expect(backToSrt.includes('Hello Bun FFI')).toBe(true)
   })
 })

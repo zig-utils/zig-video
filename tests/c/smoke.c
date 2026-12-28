@@ -56,5 +56,25 @@ int main(void) {
     int ok = (decoded.width == 8 && decoded.height == 8 && decoded.byte_len == 8 * 8 * 3);
     zig_video_image_free_v1(&decoded);
     zig_video_bytes_free_v1(&jpeg);
-    return ok ? 0 : 10;
+    if (!ok) {
+        return 10;
+    }
+
+    uint8_t scaled_rgba[4 * 4 * 4] = {0};
+    if (zig_video_scale_rgba_v1(rgba_in, 2, 2, 4, 4, ZIG_VIDEO_SCALE_BILINEAR, scaled_rgba, sizeof scaled_rgba) != ZIG_VIDEO_OK) {
+        return 11;
+    }
+    if (scaled_rgba[0] != 180 || scaled_rgba[3] != 255) {
+        return 12;
+    }
+
+    const char *srt = "1\n00:00:01,000 --> 00:00:02,000\nSmoke\n";
+    zig_video_bytes vtt = {0};
+    if (zig_video_convert_subtitles_v1((const uint8_t *)srt, 38, ZIG_VIDEO_SUBTITLE_VTT, &vtt) != ZIG_VIDEO_OK || vtt.len < 6) {
+        zig_video_bytes_free_v1(&vtt);
+        return 13;
+    }
+    int vtt_ok = (vtt.data[0] == 'W' && vtt.data[1] == 'E' && vtt.data[2] == 'B' && vtt.data[3] == 'V');
+    zig_video_bytes_free_v1(&vtt);
+    return vtt_ok ? 0 : 14;
 }
