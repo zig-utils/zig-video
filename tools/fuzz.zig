@@ -126,6 +126,10 @@ pub fn main(init: std.process.Init) !void {
                 defer hls_p.deinit();
                 hls_p.parse(slice) catch {};
                 _ = video.RtpPacket.parse(slice) catch {};
+                if (video.segmentMemory(a, slice, .{ .target_duration_secs = 2.0 })) |pkg| {
+                    var p = pkg;
+                    p.deinit();
+                } else |_| {}
             },
             10 => {
                 _ = video.Mpeg2Parser.parseSequenceHeader(slice) catch {};

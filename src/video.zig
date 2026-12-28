@@ -774,6 +774,15 @@ pub const DashAdaptationSet = dash.AdaptationSet;
 pub const DashRepresentation = dash.Representation;
 pub const isDash = dash.isDash;
 
+pub const segmenter = @import("streaming/segmenter.zig");
+pub const SegmenterOptions = segmenter.SegmenterOptions;
+pub const CmafSegment = segmenter.CmafSegment;
+pub const CmafTrackPackage = segmenter.CmafTrackPackage;
+pub const CmafPackage = segmenter.CmafPackage;
+pub const SegmentSummary = segmenter.SegmentSummary;
+pub const segmentMemory = segmenter.segmentMemory;
+pub const segmentFileToDirWithIo = segmenter.segmentFileToDirWithIo;
+
 pub const rtmp = @import("streaming/rtmp.zig");
 pub const RtmpConnection = rtmp.RtmpConnection;
 pub const RtmpHandshake = rtmp.RtmpHandshake;

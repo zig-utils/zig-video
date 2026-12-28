@@ -167,6 +167,7 @@ pub const Playlist = struct {
     // Media playlist data
     segments: std.ArrayListUnmanaged(Segment),
     current_key: ?EncryptionKey,
+    init_map_uri: ?[]const u8 = null,
     allocator: std.mem.Allocator,
 
     const Self = @This();
@@ -196,6 +197,7 @@ pub const Playlist = struct {
         for (self.segments.items) |*s| s.deinit();
         self.segments.deinit(self.allocator);
         if (self.current_key) |*k| k.deinit();
+        if (self.init_map_uri) |u| self.allocator.free(u);
     }
 
     /// Parse M3U8 playlist content
@@ -268,6 +270,15 @@ pub const Playlist = struct {
                 self.independent_segments = true;
             } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-KEY:")) {
                 try self.parseKey(trimmed[11..]);
+            } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-MAP:")) {
+                var map_iter = AttributeIterator.init(trimmed[11..]);
+                while (map_iter.next()) |attr| {
+                    if (std.mem.eql(u8, attr.key, "URI")) {
+                        const uri_copy = try self.allocator.dupe(u8, attr.value);
+                        if (self.init_map_uri) |old| self.allocator.free(old);
+                        self.init_map_uri = uri_copy;
+                    }
+                }
             } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-BYTERANGE:")) {
                 pending_byte_range = parseByteRange(trimmed[17..]);
             } else if (std.mem.startsWith(u8, trimmed, "#EXT-X-PROGRAM-DATE-TIME:")) {

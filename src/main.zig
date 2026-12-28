@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> <output.flac|wav>\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> <output.flac|wav>\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -134,6 +134,35 @@ pub fn main(init: std.process.Init) !void {
         }
         try video.remuxFileWithIo(gpa, io, args[2], args[3], null, .{});
         try out.print("remuxed {s} -> {s}\n", .{ args[2], args[3] });
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "segment")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video segment: usage: zig-video segment <input> <output_dir> [--duration <sec>]\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        var target_dur: f64 = 4.0;
+        var idx: usize = 4;
+        while (idx + 1 < args.len) : (idx += 1) {
+            if (std.mem.eql(u8, args[idx], "--duration") or std.mem.eql(u8, args[idx], "-d")) {
+                target_dur = try std.fmt.parseFloat(f64, args[idx + 1]);
+                idx += 1;
+            }
+        }
+        const summary = try video.segmentFileToDirWithIo(gpa, io, args[2], args[3], .{
+            .target_duration_secs = target_dur,
+        });
+        try out.print("segmented {s} -> {s} (video_segs={d}, audio_segs={d}, duration={d:.2}s, {d} bytes)\n", .{
+            args[2],
+            args[3],
+            summary.video_segments,
+            summary.audio_segments,
+            summary.total_duration_secs,
+            summary.total_bytes,
+        });
         try out.flush();
         return;
     }
