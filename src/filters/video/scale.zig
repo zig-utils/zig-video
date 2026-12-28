@@ -180,31 +180,80 @@ pub const ScaleFilter = struct {
                 const max_src_x = input.width - 1;
                 const max_src_y = input.height - 1;
 
-                for (0..self.height) |dst_y| {
-                    const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
-                    const src_y0: usize = @min(@as(usize, @intFromFloat(@floor(src_yf))), max_src_y);
-                    const src_y1: usize = @min(src_y0 + 1, max_src_y);
-                    const y_frac = src_yf - @floor(src_yf);
+                // Precompute horizontal source indices and fractions once for all rows
+                const XSample = struct { x0: usize, x1: usize, frac: f32 };
+                const x_table = try self.allocator.alloc(XSample, self.width);
+                defer self.allocator.free(x_table);
+                for (0..self.width) |dst_x| {
+                    const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
+                    const x0: usize = @min(@as(usize, @intFromFloat(@floor(src_xf))), max_src_x);
+                    x_table[dst_x] = .{
+                        .x0 = x0,
+                        .x1 = @min(x0 + 1, max_src_x),
+                        .frac = src_xf - @floor(src_xf),
+                    };
+                }
 
-                    for (0..self.width) |dst_x| {
-                        const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
-                        const src_x0: usize = @min(@as(usize, @intFromFloat(@floor(src_xf))), max_src_x);
-                        const src_x1: usize = @min(src_x0 + 1, max_src_x);
-                        const x_frac = src_xf - @floor(src_xf);
+                // SIMD 4-channel fast path for packed 32-bit RGBA/BGRA/ARGB/ABGR formats
+                const max_src_row_need = (@as(usize, max_src_x) + 1) * bytes_per_pixel;
+                const max_dst_row_need = @as(usize, self.width) * bytes_per_pixel;
+                const src_bounds_ok = max_src_y * src_stride + max_src_row_need <= src_plane.len;
+                const dst_bounds_ok = (@as(usize, self.height) - 1) * dst_stride + max_dst_row_need <= dst_plane.len;
 
-                        for (0..bytes_per_pixel) |i| {
-                            const p00 = getPixel(src_plane, src_x0, src_y0, src_stride, bytes_per_pixel, i);
-                            const p10 = getPixel(src_plane, src_x1, src_y0, src_stride, bytes_per_pixel, i);
-                            const p01 = getPixel(src_plane, src_x0, src_y1, src_stride, bytes_per_pixel, i);
-                            const p11 = getPixel(src_plane, src_x1, src_y1, src_stride, bytes_per_pixel, i);
+                if (bytes_per_pixel == 4 and src_bounds_ok and dst_bounds_ok) {
+                    const Vec4f = @Vector(4, f32);
+                    const zero4: Vec4f = @splat(0.0);
+                    const max4: Vec4f = @splat(255.0);
 
-                            const top = lerp(p00, p10, x_frac);
-                            const bottom = lerp(p01, p11, x_frac);
-                            const result = lerp(top, bottom, y_frac);
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y0: usize = @min(@as(usize, @intFromFloat(@floor(src_yf))), max_src_y);
+                        const src_y1: usize = @min(src_y0 + 1, max_src_y);
+                        const yf_v: Vec4f = @splat(src_yf - @floor(src_yf));
 
-                            const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + i;
-                            if (dst_offset < dst_plane.len) {
-                                dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                        const row0 = src_plane[src_y0 * src_stride ..];
+                        const row1 = src_plane[src_y1 * src_stride ..];
+                        const dst_row = dst_plane[dst_y * dst_stride ..];
+
+                        for (x_table, 0..) |xs, dst_x| {
+                            const o0 = xs.x0 * 4;
+                            const o1 = xs.x1 * 4;
+                            const p00: Vec4f = @floatFromInt(@as(@Vector(4, u8), row0[o0..][0..4].*));
+                            const p10: Vec4f = @floatFromInt(@as(@Vector(4, u8), row0[o1..][0..4].*));
+                            const p01: Vec4f = @floatFromInt(@as(@Vector(4, u8), row1[o0..][0..4].*));
+                            const p11: Vec4f = @floatFromInt(@as(@Vector(4, u8), row1[o1..][0..4].*));
+
+                            const xf_v: Vec4f = @splat(xs.frac);
+                            const top = p00 + (p10 - p00) * xf_v;
+                            const bot = p01 + (p11 - p01) * xf_v;
+                            const res = @round(top + (bot - top) * yf_v);
+                            const clamped = @max(zero4, @min(max4, res));
+                            const out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(clamped));
+                            dst_row[dst_x * 4 ..][0..4].* = out_px;
+                        }
+                    }
+                } else {
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y0: usize = @min(@as(usize, @intFromFloat(@floor(src_yf))), max_src_y);
+                        const src_y1: usize = @min(src_y0 + 1, max_src_y);
+                        const y_frac = src_yf - @floor(src_yf);
+
+                        for (x_table, 0..) |xs, dst_x| {
+                            for (0..bytes_per_pixel) |i| {
+                                const p00 = getPixel(src_plane, xs.x0, src_y0, src_stride, bytes_per_pixel, i);
+                                const p10 = getPixel(src_plane, xs.x1, src_y0, src_stride, bytes_per_pixel, i);
+                                const p01 = getPixel(src_plane, xs.x0, src_y1, src_stride, bytes_per_pixel, i);
+                                const p11 = getPixel(src_plane, xs.x1, src_y1, src_stride, bytes_per_pixel, i);
+
+                                const top = lerp(p00, p10, xs.frac);
+                                const bottom = lerp(p01, p11, xs.frac);
+                                const result = lerp(top, bottom, y_frac);
+
+                                const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + i;
+                                if (dst_offset < dst_plane.len) {
+                                    dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                }
                             }
                         }
                     }

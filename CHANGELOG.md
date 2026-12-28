@@ -6,6 +6,9 @@
 - Implemented end-to-end pure-Zig container remuxing (`remuxMemory` / `remuxFileWithIo`) across MP4, MPEG-TS, FLV, WebM/MKV, and AVI with automatic AVCC/HVCC <-> Annex-B NAL and raw AAC <-> ADTS adaptation.
 - Wired real JPEG/PPM image-sequence I/O (`ImageSequenceSource`/`ImageSequenceSink`) and real MJPEG/GIF transcoding with optional scaling in `ConversionPipeline`.
 - Expanded CLI (`remux`, `transcode`, `subconvert`), C99 ABI + Bun FFI (`remux`, `encodeGif`, `decodeGifFrame`), and benchmarks (WebM demux, MPEG-TS PES demux, MP4->TS remux).
+- Added fragmented MP4 (fMP4/CMAF) demuxing (`mvex`/`trex`/`moof`/`traf`/`tfhd`/`tfdt`/`trun` v0/v1) to `Mp4Reader` and `remuxMemory`.
+- Implemented RFC 9639 pure-Zig FLAC audio frame decoding (`CONSTANT`, `VERBATIM`, `FIXED`, `LPC`, Rice/Rice2 partitions, wasted bits, stereo channel decorrelation, CRC-8/CRC-16) in `FlacReader`.
+- Vectorized MJPEG 8x8 DCT/IDCT (`@Vector(8, f32)` + DC-only fast path), YUV420p->RGB24 decoding (`@Vector(8, i32)`), and RGBA bilinear scaling (`@Vector(4, f32)` + precomputed X-table).
 
 ## 0.1.0
 

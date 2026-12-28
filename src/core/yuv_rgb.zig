@@ -124,19 +124,90 @@ pub fn decode420(src: I420, conversion: Conversion, out: []u8, stride: u32) !voi
     try src.validate();
     try validatePlane(out.len, stride, @as(u64, src.width) * 3, src.height);
     for (src.planes) |plane| try disjoint(plane, out);
-    // One 4:2:0 chroma pair belongs to four luma samples. Compute its fixed-point
-    // channel contributions once, preserving the existing rounding/clipping.
-    for (0..src.height / 2) |cy| for (0..src.width / 2) |cx| {
-        const cb = @as(i64, src.planes[1][cy * src.strides[1] + cx * src.chroma_step]) - 128;
-        const cr = @as(i64, src.planes[2][cy * src.strides[2] + cx * src.chroma_step]) - 128;
-        const chroma = [3]i64{ conversion.rv * cr, conversion.gu * cb + conversion.gv * cr, conversion.bu * cb };
-        inline for (0..2) |dy| inline for (0..2) |dx| {
-            const y = cy * 2 + dy;
-            const x = cx * 2 + dx;
-            const l = conversion.cy * (@as(i64, src.planes[0][y * src.strides[0] + x]) - conversion.y_offset);
-            inline for (0..3) |channel| out[y * stride + x * 3 + channel] = byte((l + chroma[channel] + scale / 2) >> 16);
-        };
-    };
+
+    // 8-pixel-wide fixed-point SIMD kernel (bit-exact with i64 scalar conversion).
+    const Vec8i = @Vector(8, i32);
+    const Vec8u8 = @Vector(8, u8);
+    const v_y_off: Vec8i = @splat(@intCast(conversion.y_offset));
+    const v_cy: Vec8i = @splat(@intCast(conversion.cy));
+    const v_rv: Vec8i = @splat(@intCast(conversion.rv));
+    const v_gu: Vec8i = @splat(@intCast(conversion.gu));
+    const v_gv: Vec8i = @splat(@intCast(conversion.gv));
+    const v_bu: Vec8i = @splat(@intCast(conversion.bu));
+    const v_half: Vec8i = @splat(scale / 2);
+    const v_zero: Vec8i = @splat(0);
+    const v_max: Vec8i = @splat(255);
+    const v_shift: @Vector(8, u5) = @splat(16);
+    const v_128: Vec8i = @splat(128);
+
+    const chroma_w = src.width / 2;
+    const chroma_h = src.height / 2;
+
+    for (0..chroma_h) |cy| {
+        const y0_row = src.planes[0][(cy * 2) * src.strides[0] ..];
+        const y1_row = src.planes[0][(cy * 2 + 1) * src.strides[0] ..];
+        const u_row = src.planes[1][cy * src.strides[1] ..];
+        const v_row = src.planes[2][cy * src.strides[2] ..];
+        const out0_row = out[(cy * 2) * stride ..];
+        const out1_row = out[(cy * 2 + 1) * stride ..];
+
+        var cx: usize = 0;
+        while (cx + 4 <= chroma_w) : (cx += 4) {
+            const x = cx * 2;
+            const u_arr = [8]i32{
+                u_row[(cx + 0) * src.chroma_step],
+                u_row[(cx + 0) * src.chroma_step],
+                u_row[(cx + 1) * src.chroma_step],
+                u_row[(cx + 1) * src.chroma_step],
+                u_row[(cx + 2) * src.chroma_step],
+                u_row[(cx + 2) * src.chroma_step],
+                u_row[(cx + 3) * src.chroma_step],
+                u_row[(cx + 3) * src.chroma_step],
+            };
+            const v_arr = [8]i32{
+                v_row[(cx + 0) * src.chroma_step],
+                v_row[(cx + 0) * src.chroma_step],
+                v_row[(cx + 1) * src.chroma_step],
+                v_row[(cx + 1) * src.chroma_step],
+                v_row[(cx + 2) * src.chroma_step],
+                v_row[(cx + 2) * src.chroma_step],
+                v_row[(cx + 3) * src.chroma_step],
+                v_row[(cx + 3) * src.chroma_step],
+            };
+            const cb: Vec8i = @as(Vec8i, u_arr) - v_128;
+            const cr: Vec8i = @as(Vec8i, v_arr) - v_128;
+            const cr_r = v_rv * cr + v_half;
+            const cg_g = v_gu * cb + v_gv * cr + v_half;
+            const cb_b = v_bu * cb + v_half;
+
+            inline for (.{ .{ y0_row, out0_row }, .{ y1_row, out1_row } }) |pair| {
+                const y_bytes: Vec8u8 = pair[0][x..][0..8].*;
+                const luma = v_cy * (@as(Vec8i, @intCast(y_bytes)) - v_y_off);
+                const r_v: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_max, (luma + cr_r) >> v_shift))));
+                const g_v: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_max, (luma + cg_g) >> v_shift))));
+                const b_v: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_max, (luma + cb_b) >> v_shift))));
+                const dst = pair[1][x * 3 ..][0..24];
+                inline for (0..8) |k| {
+                    dst[k * 3] = r_v[k];
+                    dst[k * 3 + 1] = g_v[k];
+                    dst[k * 3 + 2] = b_v[k];
+                }
+            }
+        }
+
+        // Scalar tail for remaining chroma columns
+        while (cx < chroma_w) : (cx += 1) {
+            const cb = @as(i64, u_row[cx * src.chroma_step]) - 128;
+            const cr = @as(i64, v_row[cx * src.chroma_step]) - 128;
+            const chroma = [3]i64{ conversion.rv * cr, conversion.gu * cb + conversion.gv * cr, conversion.bu * cb };
+            inline for (0..2) |dy| inline for (0..2) |dx| {
+                const y = cy * 2 + dy;
+                const x = cx * 2 + dx;
+                const l = conversion.cy * (@as(i64, src.planes[0][y * src.strides[0] + x]) - conversion.y_offset);
+                inline for (0..3) |channel| out[y * stride + x * 3 + channel] = byte((l + chroma[channel] + scale / 2) >> 16);
+            };
+        }
+    }
 }
 pub fn encode420(rgb: []const u8, width: u32, height: u32, stride: u32, planes: [3][]u8, strides: [3]u32, conversion: Conversion) !void {
     return encodeStrided420(rgb, width, height, stride, planes, strides, 1, conversion);
@@ -332,4 +403,28 @@ test "semi-planar invalid tails step geometry overlap and output preserve every 
     for (out) |value| try t.expectEqual(@as(u8, 73), value);
     for (y) |value| try t.expectEqual(@as(u8, 81), value);
     for (uv) |value| try t.expectEqual(@as(u8, 90), value);
+}
+
+test "SIMD decode420 8-pixel kernel and scalar tail match per-pixel toRgb bit-exact" {
+    const w: u32 = 18; // 2x8 SIMD iterations + 2-pixel scalar tail
+    const h: u32 = 4;
+    var y: [w * h]u8 = undefined;
+    var u: [(w / 2) * (h / 2)]u8 = undefined;
+    var v: [(w / 2) * (h / 2)]u8 = undefined;
+    for (0..y.len) |i| y[i] = @truncate(i * 19 + 7);
+    for (0..u.len) |i| {
+        u[i] = @truncate(i * 37 + 16);
+        v[i] = @truncate(240 -% @as(u8, @truncate(i * 29)));
+    }
+    const src = I420{ .width = w, .height = h, .planes = .{ &y, &u, &v }, .strides = .{ w, w / 2, w / 2 } };
+    var out: [w * h * 3]u8 = undefined;
+
+    for ([_]Matrix{ .bt601, .bt709, .bt2020 }) |matrix| for ([_]Range{ .full, .limited }) |range| {
+        const c = Conversion.init(matrix, range);
+        try decode420(src, c, &out, w * 3);
+        for (0..h) |row| for (0..w) |col| {
+            const exp = c.toRgb(y[row * w + col], u[(row / 2) * (w / 2) + (col / 2)], v[(row / 2) * (w / 2) + (col / 2)]);
+            try std.testing.expectEqualSlices(u8, &exp, out[(row * w + col) * 3 ..][0..3]);
+        };
+    };
 }

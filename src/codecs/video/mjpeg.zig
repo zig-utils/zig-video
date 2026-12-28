@@ -120,69 +120,94 @@ const STD_AC_CHROMA_VALS: [162]u8 = .{
     0xF9, 0xFA,
 };
 
-/// Precomputed 8x8 DCT cosine matrix: cos((2*x + 1) * u * pi / 16) * alpha(u).
-const DCT_COS: [8][8]f32 = blk: {
+const Vec8f = @Vector(8, f32);
+
+/// Precomputed 8x8 DCT cosine matrix: DCT_COS_V[u][x] = cos((2*x + 1) * u * pi / 16) * alpha(u).
+const DCT_COS_V: [8]Vec8f = blk: {
     @setEvalBranchQuota(10_000);
-    var m: [8][8]f32 = undefined;
+    var m: [8]Vec8f = undefined;
     const inv_sqrt2: f32 = 0.7071067811865475;
     for (0..8) |u| {
         const alpha: f32 = if (u == 0) inv_sqrt2 else 1.0;
+        var row: [8]f32 = undefined;
         for (0..8) |x| {
             const angle = @as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0;
-            m[u][x] = alpha * @as(f32, @floatCast(@cos(angle)));
+            row[x] = alpha * @as(f32, @floatCast(@cos(angle)));
         }
+        m[u] = row;
+    }
+    break :blk m;
+};
+
+/// Transposed DCT cosine matrix: DCT_COS_T[x][u] = DCT_COS_V[u][x].
+const DCT_COS_T: [8]Vec8f = blk: {
+    var m: [8]Vec8f = undefined;
+    for (0..8) |x| {
+        var row: [8]f32 = undefined;
+        for (0..8) |u| {
+            row[u] = DCT_COS_V[u][x];
+        }
+        m[x] = row;
     }
     break :blk m;
 };
 
 fn fdct8x8(in: *const [64]f32, out: *[64]f32) void {
-    var tmp: [64]f32 = undefined;
-    // 1D DCT along rows
-    for (0..8) |y| {
+    const half: Vec8f = @splat(0.5);
+    var tmp: [8]Vec8f = undefined;
+
+    // 1D DCT along rows using 8-wide SIMD (accumulates all 8 u frequencies per row in parallel)
+    inline for (0..8) |y| {
         const row = y * 8;
-        for (0..8) |u| {
-            var sum: f32 = 0.0;
-            for (0..8) |x| {
-                sum += in[row + x] * DCT_COS[u][x];
-            }
-            tmp[row + u] = sum * 0.5;
+        var acc: Vec8f = @splat(0.0);
+        inline for (0..8) |x| {
+            acc += @as(Vec8f, @splat(in[row + x])) * DCT_COS_T[x];
         }
+        tmp[y] = acc * half;
     }
-    // 1D DCT along columns
-    for (0..8) |u| {
-        for (0..8) |v| {
-            var sum: f32 = 0.0;
-            for (0..8) |y| {
-                sum += tmp[y * 8 + u] * DCT_COS[v][y];
-            }
-            out[v * 8 + u] = sum * 0.5;
+
+    // 1D DCT along columns: each tmp[y] already holds all 8 u lanes, so no transpose is needed
+    inline for (0..8) |v| {
+        var acc: Vec8f = @splat(0.0);
+        inline for (0..8) |y| {
+            acc += tmp[y] * @as(Vec8f, @splat(DCT_COS_V[v][y]));
         }
+        const res: [8]f32 = acc * half;
+        @memcpy(out[v * 8 ..][0..8], &res);
     }
 }
 
 fn idct8x8(in: *const [64]f32, out: *[64]u8) void {
-    var tmp: [64]f32 = undefined;
-    // 1D IDCT along rows
-    for (0..8) |v| {
+    const half: Vec8f = @splat(0.5);
+    const bias: Vec8f = @splat(128.0);
+    const lo: Vec8f = @splat(0.0);
+    const hi: Vec8f = @splat(255.0);
+    var tmp: [8]Vec8f = undefined;
+
+    // 1D IDCT along rows using 8-wide SIMD (accumulates all 8 x spatial columns in parallel)
+    inline for (0..8) |v| {
         const row = v * 8;
-        for (0..8) |x| {
-            var sum: f32 = 0.0;
-            for (0..8) |u| {
-                sum += in[row + u] * DCT_COS[u][x];
+        var acc: Vec8f = @splat(0.0);
+        inline for (0..8) |u| {
+            const c = in[row + u];
+            if (c != 0.0) {
+                acc += @as(Vec8f, @splat(c)) * DCT_COS_V[u];
             }
-            tmp[row + x] = sum * 0.5;
         }
+        tmp[v] = acc * half;
     }
-    // 1D IDCT along columns + level shift (+128) & clamp
-    for (0..8) |x| {
-        for (0..8) |y| {
-            var sum: f32 = 0.0;
-            for (0..8) |v| {
-                sum += tmp[v * 8 + x] * DCT_COS[v][y];
-            }
-            const val = @round(sum * 0.5 + 128.0);
-            out[y * 8 + x] = @intFromFloat(std.math.clamp(val, 0.0, 255.0));
+
+    // 1D IDCT along columns + level shift (+128), round, clamp, and 8-byte SIMD store
+    inline for (0..8) |y| {
+        var acc: Vec8f = @splat(0.0);
+        inline for (0..8) |v| {
+            acc += tmp[v] * @as(Vec8f, @splat(DCT_COS_V[v][y]));
         }
+        const shifted = @round(acc * half + bias);
+        const clamped = @max(lo, @min(hi, shifted));
+        const px_v: @Vector(8, u8) = @intFromFloat(clamped);
+        const px: [8]u8 = px_v;
+        @memcpy(out[y * 8 ..][0..8], &px);
     }
 }
 
@@ -678,6 +703,7 @@ pub const MjpegDecoder = struct {
 
                             // AC coefficients
                             var k: usize = 1;
+                            var has_ac = false;
                             while (k < 64) {
                                 const rs = try br.decodeHuffman(ac_tbl);
                                 if (rs == 0x00) break; // EOB
@@ -694,13 +720,20 @@ pub const MjpegDecoder = struct {
                                 if (k >= 64) return error.InvalidHuffmanCode;
                                 const ac_bits = try br.readBits(size);
                                 const ac_val = JpegBitReader.extendSign(ac_bits, size);
+                                if (ac_val != 0) has_ac = true;
                                 const nat = ZIGZAG_TO_NATURAL[k];
                                 coeffs[nat] = @as(f32, @floatFromInt(ac_val)) * @as(f32, @floatFromInt(qt[k]));
                                 k += 1;
                             }
 
                             var block_px: [64]u8 = undefined;
-                            idct8x8(&coeffs, &block_px);
+                            if (!has_ac) {
+                                // DC-only block fast path: constant value = round(DC / 8 + 128)
+                                const dc_px: u8 = @intFromFloat(std.math.clamp(@round(coeffs[0] * 0.125 + 128.0), 0.0, 255.0));
+                                @memset(&block_px, dc_px);
+                            } else {
+                                idct8x8(&coeffs, &block_px);
+                            }
 
                             const comp_stride = h_samp * 8;
                             for (0..8) |by| {
