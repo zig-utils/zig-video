@@ -42,11 +42,12 @@ pub const Transform = struct {
     }
 
     pub fn inverse(self: *const Transform) Transform {
+        const scale = if (std.math.isFinite(self.ds) and @abs(self.ds) > 1e-6) self.ds else 1.0;
         return .{
-            .dx = -self.dx / self.ds,
-            .dy = -self.dy / self.ds,
+            .dx = -self.dx / scale,
+            .dy = -self.dy / scale,
             .da = -self.da,
-            .ds = 1.0 / self.ds,
+            .ds = 1.0 / scale,
         };
     }
 
@@ -105,11 +106,16 @@ pub const FeatureDetector = struct {
         var features: std.ArrayList(FeaturePoint) = .empty;
         errdefer features.deinit(self.allocator);
 
+        const pixels = std.math.mul(usize, self.width, self.height) catch return error.InvalidFrame;
+        if (self.width < 3 or self.height < 3 or frame.len < pixels) {
+            return features.toOwnedSlice(self.allocator);
+        }
+
         // Calculate gradients
-        const grad_x = try self.calculateGradientX(frame);
+        const grad_x = try self.calculateGradientX(frame[0..pixels]);
         defer self.allocator.free(grad_x);
 
-        const grad_y = try self.calculateGradientY(frame);
+        const grad_y = try self.calculateGradientY(frame[0..pixels]);
         defer self.allocator.free(grad_y);
 
         // Calculate corner response
@@ -119,16 +125,22 @@ pub const FeatureDetector = struct {
         // Find maximum response value
         var max_response: f32 = 0;
         for (response) |r| {
-            if (r > max_response) max_response = r;
+            if (std.math.isFinite(r) and r > max_response) max_response = r;
+        }
+        if (max_response <= 0) {
+            return features.toOwnedSlice(self.allocator);
         }
 
-        const threshold = max_response * self.quality_level;
+        const quality = if (std.math.isFinite(self.quality_level) and self.quality_level >= 0) self.quality_level else 0.01;
+        const threshold = max_response * quality;
 
         // Non-maximum suppression and feature extraction
-        for (0..self.height) |y| {
-            for (0..self.width) |x| {
-                const idx = y * self.width + x;
-                if (response[idx] < threshold) continue;
+        const w_usize: usize = self.width;
+        const h_usize: usize = self.height;
+        for (0..h_usize) |y| {
+            for (0..w_usize) |x| {
+                const idx = y * w_usize + x;
+                if (response[idx] < threshold or response[idx] <= 0) continue;
 
                 // Check if this is a local maximum
                 if (!self.isLocalMaximum(response, @intCast(x), @intCast(y))) continue;
@@ -160,11 +172,15 @@ pub const FeatureDetector = struct {
     }
 
     fn calculateGradientX(self: *const FeatureDetector, frame: []const u8) ![]f32 {
-        var grad = try self.allocator.alloc(f32, frame.len);
+        const grad = try self.allocator.alloc(f32, frame.len);
+        @memset(grad, 0);
+        if (self.width < 3 or self.height < 3) return grad;
 
-        for (1..self.height - 1) |y| {
-            for (1..self.width - 1) |x| {
-                const idx = y * self.width + x;
+        const w_usize: usize = self.width;
+        const h_usize: usize = self.height;
+        for (1..h_usize - 1) |y| {
+            for (1..w_usize - 1) |x| {
+                const idx = y * w_usize + x;
                 const left = @as(f32, @floatFromInt(frame[idx - 1]));
                 const right = @as(f32, @floatFromInt(frame[idx + 1]));
                 grad[idx] = (right - left) / 2.0;
@@ -175,13 +191,17 @@ pub const FeatureDetector = struct {
     }
 
     fn calculateGradientY(self: *const FeatureDetector, frame: []const u8) ![]f32 {
-        var grad = try self.allocator.alloc(f32, frame.len);
+        const grad = try self.allocator.alloc(f32, frame.len);
+        @memset(grad, 0);
+        if (self.width < 3 or self.height < 3) return grad;
 
-        for (1..self.height - 1) |y| {
-            for (1..self.width - 1) |x| {
-                const idx = y * self.width + x;
-                const top = @as(f32, @floatFromInt(frame[idx - self.width]));
-                const bottom = @as(f32, @floatFromInt(frame[idx + self.width]));
+        const w_usize: usize = self.width;
+        const h_usize: usize = self.height;
+        for (1..h_usize - 1) |y| {
+            for (1..w_usize - 1) |x| {
+                const idx = y * w_usize + x;
+                const top = @as(f32, @floatFromInt(frame[idx - w_usize]));
+                const bottom = @as(f32, @floatFromInt(frame[idx + w_usize]));
                 grad[idx] = (bottom - top) / 2.0;
             }
         }
@@ -190,15 +210,19 @@ pub const FeatureDetector = struct {
     }
 
     fn calculateCornerResponse(self: *const FeatureDetector, grad_x: []const f32, grad_y: []const f32) ![]f32 {
-        var response = try self.allocator.alloc(f32, grad_x.len);
+        const response = try self.allocator.alloc(f32, grad_x.len);
         @memset(response, 0);
 
-        const window_size = 3;
+        const window_size: usize = 3;
+        const w_usize: usize = self.width;
+        const h_usize: usize = self.height;
+        if (w_usize <= window_size * 2 or h_usize <= window_size * 2) return response;
+
         const k: f32 = 0.04; // Harris corner parameter
 
-        for (window_size..self.height - window_size) |y| {
-            for (window_size..self.width - window_size) |x| {
-                const idx = y * self.width + x;
+        for (window_size..h_usize - window_size) |y| {
+            for (window_size..w_usize - window_size) |x| {
+                const idx = y * w_usize + x;
 
                 // Calculate structure tensor in window
                 var sum_ix2: f32 = 0;
@@ -207,7 +231,7 @@ pub const FeatureDetector = struct {
 
                 for (0..window_size * 2 + 1) |wy| {
                     for (0..window_size * 2 + 1) |wx| {
-                        const widx = (y - window_size + wy) * self.width + (x - window_size + wx);
+                        const widx = (y - window_size + wy) * w_usize + (x - window_size + wx);
                         const gx = grad_x[widx];
                         const gy = grad_y[widx];
 
@@ -228,20 +252,25 @@ pub const FeatureDetector = struct {
     }
 
     fn isLocalMaximum(self: *const FeatureDetector, response: []const f32, x: u32, y: u32) bool {
-        const idx = y * self.width + x;
+        const w_usize: usize = self.width;
+        const h_usize: usize = self.height;
+        const idx = @as(usize, y) * w_usize + x;
+        if (idx >= response.len) return false;
         const value = response[idx];
 
+        const xi: i64 = x;
+        const yi: i64 = y;
         for (0..3) |dy| {
             for (0..3) |dx| {
                 if (dx == 1 and dy == 1) continue;
 
-                const nx = x + @as(u32, @intCast(dx)) - 1;
-                const ny = y + @as(u32, @intCast(dy)) - 1;
+                const nx = xi + @as(i64, @intCast(dx)) - 1;
+                const ny = yi + @as(i64, @intCast(dy)) - 1;
 
-                if (nx >= self.width or ny >= self.height) continue;
+                if (nx < 0 or ny < 0 or nx >= @as(i64, @intCast(w_usize)) or ny >= @as(i64, @intCast(h_usize))) continue;
 
-                const nidx = ny * self.width + nx;
-                if (response[nidx] > value) return false;
+                const nidx: usize = @as(usize, @intCast(ny)) * w_usize + @as(usize, @intCast(nx));
+                if (nidx < response.len and response[nidx] > value) return false;
             }
         }
 
@@ -289,13 +318,29 @@ pub const FeatureTracker = struct {
         curr_frame: []const u8,
         feature: FeaturePoint,
     ) !MotionVector {
+        const pixels = std.math.mul(usize, self.width, self.height) catch return .{ .dx = 0, .dy = 0, .confidence = 0 };
+        if (self.width < 3 or self.height < 3 or prev_frame.len < pixels or curr_frame.len < pixels) {
+            return .{ .dx = 0, .dy = 0, .confidence = 0 };
+        }
+        if (!std.math.isFinite(feature.x) or !std.math.isFinite(feature.y)) {
+            return .{ .dx = 0, .dy = 0, .confidence = 0 };
+        }
+
         var dx: f32 = 0;
         var dy: f32 = 0;
 
-        const half_win = @as(i32, @intCast(self.window_size)) / 2;
+        const w_i64: i64 = self.width;
+        const h_i64: i64 = self.height;
+        const fx: i64 = @intFromFloat(std.math.clamp(feature.x, 0.0, @as(f32, @floatFromInt(self.width))));
+        const fy: i64 = @intFromFloat(std.math.clamp(feature.y, 0.0, @as(f32, @floatFromInt(self.height))));
+        const half_win: i64 = @as(i64, self.window_size / 2);
 
         // Lucas-Kanade optical flow
         for (0..self.max_iterations) |_| {
+            if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) break;
+            const dx_i: i64 = @intFromFloat(std.math.clamp(dx, -@as(f32, @floatFromInt(self.width)), @as(f32, @floatFromInt(self.width))));
+            const dy_i: i64 = @intFromFloat(std.math.clamp(dy, -@as(f32, @floatFromInt(self.height)), @as(f32, @floatFromInt(self.height))));
+
             var sum_ix2: f32 = 0;
             var sum_iy2: f32 = 0;
             var sum_ixy: f32 = 0;
@@ -304,18 +349,18 @@ pub const FeatureTracker = struct {
 
             for (0..self.window_size) |wy| {
                 for (0..self.window_size) |wx| {
-                    const px = @as(i32, @intFromFloat(feature.x)) + @as(i32, @intCast(wx)) - half_win;
-                    const py = @as(i32, @intFromFloat(feature.y)) + @as(i32, @intCast(wy)) - half_win;
+                    const px = fx + @as(i64, @intCast(wx)) - half_win;
+                    const py = fy + @as(i64, @intCast(wy)) - half_win;
 
-                    if (px < 1 or py < 1 or px >= self.width - 1 or py >= self.height - 1) continue;
+                    if (px < 1 or py < 1 or px >= w_i64 - 1 or py >= h_i64 - 1) continue;
 
-                    const qx = px + @as(i32, @intFromFloat(dx));
-                    const qy = py + @as(i32, @intFromFloat(dy));
+                    const qx = px + dx_i;
+                    const qy = py + dy_i;
 
-                    if (qx < 1 or qy < 1 or qx >= self.width - 1 or qy >= self.height - 1) continue;
+                    if (qx < 1 or qy < 1 or qx >= w_i64 - 1 or qy >= h_i64 - 1) continue;
 
-                    const pidx: usize = @intCast(py * @as(i32, @intCast(self.width)) + px);
-                    const qidx: usize = @intCast(qy * @as(i32, @intCast(self.width)) + qx);
+                    const pidx: usize = @intCast(py * w_i64 + px);
+                    const qidx: usize = @intCast(qy * w_i64 + qx);
 
                     // Spatial gradient from previous frame
                     const ix = (@as(f32, @floatFromInt(prev_frame[pidx + 1])) -
@@ -337,10 +382,11 @@ pub const FeatureTracker = struct {
 
             // Solve optical flow equation
             const det = sum_ix2 * sum_iy2 - sum_ixy * sum_ixy;
-            if (@abs(det) < 1e-5) break;
+            if (!std.math.isFinite(det) or @abs(det) < 1e-5) break;
 
             const delta_dx = (sum_iy2 * sum_ix_it - sum_ixy * sum_iy_it) / det;
             const delta_dy = (sum_ix2 * sum_iy_it - sum_ixy * sum_ix_it) / det;
+            if (!std.math.isFinite(delta_dx) or !std.math.isFinite(delta_dy)) break;
 
             dx -= delta_dx;
             dy -= delta_dy;
@@ -348,7 +394,10 @@ pub const FeatureTracker = struct {
             if (@abs(delta_dx) < self.epsilon and @abs(delta_dy) < self.epsilon) break;
         }
 
-        return .{ .dx = dx, .dy = dy };
+        return .{
+            .dx = if (std.math.isFinite(dx)) dx else 0,
+            .dy = if (std.math.isFinite(dy)) dy else 0,
+        };
     }
 };
 
@@ -540,15 +589,18 @@ pub const VideoStabilizer = struct {
     }
 
     pub fn processFrame(self: *VideoStabilizer, frame: []const u8) !Transform {
-        const pixels = self.width * self.height;
-        if (frame.len < pixels) return error.InvalidFrame;
+        const pixels = std.math.mul(usize, self.width, self.height) catch return error.InvalidFrame;
+        if (pixels == 0 or frame.len < pixels) return error.InvalidFrame;
 
         const luma = frame[0..pixels];
 
         if (self.previous_frame == null) {
             // First frame
-            self.previous_frame = try self.allocator.dupe(u8, luma);
-            self.previous_features = try self.detector.detectFeatures(luma);
+            const prev_copy = try self.allocator.dupe(u8, luma);
+            errdefer self.allocator.free(prev_copy);
+            const feats = try self.detector.detectFeatures(luma);
+            self.previous_frame = prev_copy;
+            self.previous_features = feats;
             return Transform.identity();
         }
 
@@ -576,25 +628,34 @@ pub const VideoStabilizer = struct {
         const smoothed = try self.smoother.addTransform(self.cumulative_transform);
 
         // Calculate stabilization transform (difference between actual and smoothed)
+        const denom_ds = if (std.math.isFinite(self.cumulative_transform.ds) and @abs(self.cumulative_transform.ds) > 1e-6)
+            self.cumulative_transform.ds
+        else
+            1.0;
         const stabilization = Transform{
             .dx = smoothed.dx - self.cumulative_transform.dx,
             .dy = smoothed.dy - self.cumulative_transform.dy,
             .da = smoothed.da - self.cumulative_transform.da,
-            .ds = smoothed.ds / self.cumulative_transform.ds,
+            .ds = smoothed.ds / denom_ds,
         };
 
         // Clamp shifts
+        const max_shift = if (std.math.isFinite(self.options.max_shift) and self.options.max_shift >= 0)
+            self.options.max_shift
+        else
+            100.0;
         const clamped = Transform{
-            .dx = std.math.clamp(stabilization.dx, -self.options.max_shift, self.options.max_shift),
-            .dy = std.math.clamp(stabilization.dy, -self.options.max_shift, self.options.max_shift),
+            .dx = std.math.clamp(stabilization.dx, -max_shift, max_shift),
+            .dy = std.math.clamp(stabilization.dy, -max_shift, max_shift),
             .da = stabilization.da,
             .ds = stabilization.ds,
         };
 
-        // Update previous frame and features
+        // Compute new features before freeing old ones so OOM never leaves a dangling pointer.
+        const next_features = try self.detector.detectFeatures(luma);
         @memcpy(self.previous_frame.?, luma);
         self.allocator.free(self.previous_features.?);
-        self.previous_features = try self.detector.detectFeatures(luma);
+        self.previous_features = next_features;
 
         return clamped;
     }
@@ -650,4 +711,26 @@ test "Transform smoother moving average" {
     const result = try smoother.addTransform(.{ .dx = 30, .dy = 0 });
 
     try testing.expectApproxEqAbs(@as(f32, 20.0), result.dx, 0.01);
+}
+
+test "VideoStabilizer handles flat frames, tiny frames, and zero scale without panic" {
+    const testing = std.testing;
+
+    // Flat (zero-response) frame previously panicked in isLocalMaximum(0, 0).
+    var stab = VideoStabilizer.init(testing.allocator, 16, 16, .{});
+    defer stab.deinit();
+    const blank: [16 * 16]u8 = @splat(128);
+    _ = try stab.processFrame(&blank);
+    const t2 = try stab.processFrame(&blank);
+    try testing.expect(std.math.isFinite(t2.dx));
+
+    // Tiny 4x4 frame (< 7x7 Harris window) must not underflow.
+    var tiny = VideoStabilizer.init(testing.allocator, 4, 4, .{});
+    defer tiny.deinit();
+    const small: [16]u8 = @splat(64);
+    _ = try tiny.processFrame(&small);
+
+    // Zero scale inverse must remain finite.
+    const inv = (Transform{ .dx = 1, .dy = 2, .ds = 0 }).inverse();
+    try testing.expect(std.math.isFinite(inv.ds));
 }

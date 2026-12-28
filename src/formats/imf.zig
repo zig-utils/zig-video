@@ -452,23 +452,25 @@ pub const ImfUtils = struct {
     pub fn timecodeToEditUnits(timecode: []const u8, edit_rate: Imf.EditRate) !u64 {
         // Parse timecode (HH:MM:SS:FF)
         var parts = std.mem.splitScalar(u8, timecode, ':');
-        const hours = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
-        const minutes = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
-        const seconds = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
-        const frames = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidTimecode, 10);
+        const hours = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTimecode, 10);
+        const minutes = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTimecode, 10);
+        const seconds = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTimecode, 10);
+        const frames = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTimecode, 10);
 
-        const fps = @round(edit_rate.toFloat());
-        const fps_int: u64 = @intFromFloat(@max(1.0, fps));
-        const total_seconds = hours * 3600 + minutes * 60 + seconds;
-        const total_frames = @as(u64, total_seconds) * fps_int + frames;
-
-        return total_frames;
+        const raw_fps = if (edit_rate.denominator == 0) 24.0 else @round(edit_rate.toFloat());
+        const fps_int: u64 = if (std.math.isFinite(raw_fps)) @intFromFloat(std.math.clamp(raw_fps, 1.0, 1000.0)) else 24;
+        const h_s = std.math.mul(u64, hours, 3600) catch return error.Overflow;
+        const m_s = std.math.mul(u64, minutes, 60) catch return error.Overflow;
+        const s1 = std.math.add(u64, h_s, m_s) catch return error.Overflow;
+        const total_seconds = std.math.add(u64, s1, seconds) catch return error.Overflow;
+        const frame_base = std.math.mul(u64, total_seconds, fps_int) catch return error.Overflow;
+        return std.math.add(u64, frame_base, frames) catch return error.Overflow;
     }
 
     /// Convert edit units to timecode
     pub fn editUnitsToTimecode(edit_units: u64, edit_rate: Imf.EditRate, allocator: std.mem.Allocator) ![]u8 {
-        const fps = @round(edit_rate.toFloat());
-        const fps_int: u64 = @intFromFloat(@max(1.0, fps));
+        const raw_fps = if (edit_rate.denominator == 0) 24.0 else @round(edit_rate.toFloat());
+        const fps_int: u64 = if (std.math.isFinite(raw_fps)) @intFromFloat(std.math.clamp(raw_fps, 1.0, 1000.0)) else 24;
 
         const frames = edit_units % fps_int;
         const total_seconds = edit_units / fps_int;

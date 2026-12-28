@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.probeMemory(a, slice) catch {};
 
         // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 26) {
+        switch (i % 27) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -375,6 +375,35 @@ pub fn main(init: std.process.Init) !void {
                     var url = u;
                     url.deinit(a);
                 } else |_| {}
+            },
+            26 => {
+                _ = video.rtp_packetizer.hevcProfile(slice) catch {};
+                const rtp_cfg = video.rtp_packetizer.Config{
+                    .codec = .h264,
+                    .format = .annex_b,
+                    .mtu = 128,
+                    .sequence = 1,
+                    .timestamp = 90000,
+                    .ssrc = 1,
+                };
+                if (video.RtpPacketizer.init(rtp_cfg, slice, .{ .max_packets = 64 })) |pktz| {
+                    var p = pktz;
+                    var pkt_buf: [128]u8 = undefined;
+                    while ((p.next(&pkt_buf) catch 0) > 0) {}
+                } else |_| {}
+                _ = video.imf.ImfUuid.parse(slice) catch {};
+                _ = video.ImfUtils.timecodeToEditUnits(slice, .{ .numerator = 24, .denominator = 1 }) catch {};
+                const kdm = video.dcp.DcpEncryption.Kdm{
+                    .id = "k",
+                    .annotation = null,
+                    .issue_date = slice,
+                    .cpl_id = "c",
+                    .content_title = "t",
+                    .keys = &.{},
+                    .not_valid_before = slice,
+                    .not_valid_after = slice,
+                };
+                _ = kdm.isValid(1700000000);
             },
             else => unreachable,
         }

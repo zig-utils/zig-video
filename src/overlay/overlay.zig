@@ -115,12 +115,15 @@ pub const TextOverlay = struct {
     /// Render text to a simple bitmap (simplified - would use real font rendering)
     pub fn render(self: *const TextOverlay, allocator: Allocator) !SimpleBitmap {
         // Simplified text rendering - each character is 8x16 pixels
-        const char_width = 8;
-        const char_height = 16;
-        const width = @as(u32, @intCast(self.text.len)) * char_width;
+        const char_width: usize = 8;
+        const char_height: u32 = 16;
+        const width_usize = std.math.mul(usize, self.text.len, char_width) catch return error.TextTooLong;
+        if (width_usize > std.math.maxInt(u32)) return error.TextTooLong;
+        const width: u32 = @intCast(width_usize);
         const height = char_height;
 
         var bitmap = SimpleBitmap.init(allocator, width, height);
+        errdefer bitmap.deinit();
         try bitmap.allocate();
 
         // Fill background if specified
@@ -209,13 +212,26 @@ pub const TimecodeOverlay = struct {
         frame_number: u64,
         allocator: Allocator,
     ) ![]const u8 {
+        const fps: f64 = if (std.math.isFinite(self.frame_rate) and self.frame_rate > 0.0)
+            @as(f64, self.frame_rate)
+        else
+            1.0;
+
         return switch (self.format) {
             .smpte => {
-                const total_seconds = @as(f32, @floatFromInt(frame_number)) / self.frame_rate;
-                const hours = @as(u32, @intFromFloat(total_seconds / 3600));
-                const minutes = @as(u32, @intFromFloat(@mod(total_seconds / 60, 60)));
-                const seconds = @as(u32, @intFromFloat(@mod(total_seconds, 60)));
-                const frames = @as(u32, @intFromFloat(@mod(@as(f32, @floatFromInt(frame_number)), self.frame_rate)));
+                const total_seconds_f = @as(f64, @floatFromInt(frame_number)) / fps;
+                const total_seconds: u64 = if (std.math.isFinite(total_seconds_f) and total_seconds_f > 0.0)
+                    @intFromFloat(@min(total_seconds_f, 1.8e19))
+                else
+                    0;
+                const hours = total_seconds / 3600;
+                const minutes = (total_seconds / 60) % 60;
+                const seconds = total_seconds % 60;
+                const frames_f = @mod(@as(f64, @floatFromInt(frame_number)), fps);
+                const frames: u32 = if (std.math.isFinite(frames_f) and frames_f >= 0.0)
+                    @intFromFloat(@min(frames_f, @as(f64, std.math.maxInt(u32))))
+                else
+                    0;
 
                 return try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}:{d:0>2}", .{
                     hours,
@@ -225,11 +241,15 @@ pub const TimecodeOverlay = struct {
                 });
             },
             .milliseconds => {
-                const total_ms = (@as(f32, @floatFromInt(frame_number)) / self.frame_rate) * 1000.0;
-                const hours = @as(u32, @intFromFloat(total_ms / 3600000));
-                const minutes = @as(u32, @intFromFloat(@mod(total_ms / 60000, 60)));
-                const seconds = @as(u32, @intFromFloat(@mod(total_ms / 1000, 60)));
-                const milliseconds = @as(u32, @intFromFloat(@mod(total_ms, 1000)));
+                const total_ms_f = (@as(f64, @floatFromInt(frame_number)) / fps) * 1000.0;
+                const total_ms: u64 = if (std.math.isFinite(total_ms_f) and total_ms_f > 0.0)
+                    @intFromFloat(@min(total_ms_f, 1.8e19))
+                else
+                    0;
+                const hours = total_ms / 3_600_000;
+                const minutes = (total_ms / 60_000) % 60;
+                const seconds = (total_ms / 1_000) % 60;
+                const milliseconds = total_ms % 1_000;
 
                 return try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{
                     hours,
@@ -285,36 +305,44 @@ pub const SimpleBitmap = struct {
     }
 
     pub fn allocate(self: *SimpleBitmap) !void {
-        const size = self.width * self.height * 4;
-        self.data = try self.allocator.alloc(u8, size);
-        @memset(self.data.?, 0);
+        const px = std.math.mul(usize, self.width, self.height) catch return error.InvalidDimensions;
+        const size = std.math.mul(usize, px, 4) catch return error.InvalidDimensions;
+        const buf = try self.allocator.alloc(u8, size);
+        @memset(buf, 0);
+        if (self.data) |old| self.allocator.free(old);
+        self.data = buf;
     }
 
     pub fn deinit(self: *SimpleBitmap) void {
         if (self.data) |data| {
             self.allocator.free(data);
+            self.data = null;
         }
     }
 
     pub fn setPixel(self: *SimpleBitmap, x: u32, y: u32, color: Color) void {
-        if (self.data == null or x >= self.width or y >= self.height) return;
+        const buf = self.data orelse return;
+        if (x >= self.width or y >= self.height) return;
 
-        const idx = (y * self.width + x) * 4;
-        self.data.?[idx] = color.r;
-        self.data.?[idx + 1] = color.g;
-        self.data.?[idx + 2] = color.b;
-        self.data.?[idx + 3] = color.a;
+        const idx = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * 4;
+        if (idx + 3 >= buf.len) return;
+        buf[idx] = color.r;
+        buf[idx + 1] = color.g;
+        buf[idx + 2] = color.b;
+        buf[idx + 3] = color.a;
     }
 
     pub fn getPixel(self: *const SimpleBitmap, x: u32, y: u32) ?Color {
-        if (self.data == null or x >= self.width or y >= self.height) return null;
+        const buf = self.data orelse return null;
+        if (x >= self.width or y >= self.height) return null;
 
-        const idx = (y * self.width + x) * 4;
+        const idx = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * 4;
+        if (idx + 3 >= buf.len) return null;
         return Color{
-            .r = self.data.?[idx],
-            .g = self.data.?[idx + 1],
-            .b = self.data.?[idx + 2],
-            .a = self.data.?[idx + 3],
+            .r = buf[idx],
+            .g = buf[idx + 1],
+            .b = buf[idx + 2],
+            .a = buf[idx + 3],
         };
     }
 
@@ -369,21 +397,28 @@ pub const OverlayCompositor = struct {
         position: OverlayPosition,
         blend_mode: BlendMode,
     ) !void {
+        const w: usize = self.width;
+        const h: usize = self.height;
+        const y_size = std.math.mul(usize, w, h) catch return error.InvalidDimensions;
+        const uv_width = w / 2;
+        const uv_height = h / 2;
+        const uv_size = std.math.mul(usize, uv_width, uv_height) catch return error.InvalidDimensions;
+        const total_needed = std.math.add(usize, y_size, std.math.mul(usize, uv_size, 2) catch return error.InvalidDimensions) catch return error.InvalidDimensions;
+        if (frame.len < total_needed) return error.BufferTooSmall;
+
         const start_x = self.calculateX(position, overlay_bitmap.width);
         const start_y = self.calculateY(position, overlay_bitmap.height);
 
         // Composite onto Y plane
-        const y_plane = frame[0 .. self.width * self.height];
+        const y_plane = frame[0..y_size];
         try self.compositeLuma(y_plane, overlay_bitmap, start_x, start_y, blend_mode);
 
         // Composite onto U/V planes (subsampled 4:2:0)
-        const uv_width = self.width / 2;
-        const uv_height = self.height / 2;
-        const u_offset = self.width * self.height;
-        const v_offset = u_offset + uv_width * uv_height;
+        const u_offset = y_size;
+        const v_offset = u_offset + uv_size;
 
-        const u_plane = frame[u_offset .. u_offset + uv_width * uv_height];
-        const v_plane = frame[v_offset .. v_offset + uv_width * uv_height];
+        const u_plane = frame[u_offset .. u_offset + uv_size];
+        const v_plane = frame[v_offset .. v_offset + uv_size];
 
         try self.compositeChroma(u_plane, v_plane, overlay_bitmap, start_x, start_y, blend_mode);
     }
@@ -392,23 +427,26 @@ pub const OverlayCompositor = struct {
         self: *const OverlayCompositor,
         y_plane: []u8,
         overlay: *const SimpleBitmap,
-        start_x: i32,
-        start_y: i32,
+        start_x: i64,
+        start_y: i64,
         blend_mode: BlendMode,
     ) !void {
+        const w_i64: i64 = self.width;
+        const h_i64: i64 = self.height;
         for (0..overlay.height) |oy| {
-            const y = start_y + @as(i32, @intCast(oy));
-            if (y < 0 or y >= self.height) continue;
+            const y = start_y + @as(i64, @intCast(oy));
+            if (y < 0 or y >= h_i64) continue;
 
             for (0..overlay.width) |ox| {
-                const x = start_x + @as(i32, @intCast(ox));
-                if (x < 0 or x >= self.width) continue;
+                const x = start_x + @as(i64, @intCast(ox));
+                if (x < 0 or x >= w_i64) continue;
 
                 const pixel = overlay.getPixel(@intCast(ox), @intCast(oy)) orelse continue;
                 const yuv = pixel.toYUV();
                 const alpha = @as(f32, @floatFromInt(pixel.a)) / 255.0;
 
-                const idx: usize = @intCast(y * @as(i32, @intCast(self.width)) + x);
+                const idx: usize = @intCast(y * w_i64 + x);
+                if (idx >= y_plane.len) continue;
                 const bg_y = y_plane[idx];
 
                 y_plane[idx] = self.blendValue(bg_y, yuv.y, alpha, blend_mode);
@@ -421,29 +459,35 @@ pub const OverlayCompositor = struct {
         u_plane: []u8,
         v_plane: []u8,
         overlay: *const SimpleBitmap,
-        start_x: i32,
-        start_y: i32,
+        start_x: i64,
+        start_y: i64,
         blend_mode: BlendMode,
     ) !void {
-        const uv_width = self.width / 2;
+        const w_i64: i64 = self.width;
+        const h_i64: i64 = self.height;
+        const uv_width: i64 = @intCast(self.width / 2);
+        const uv_height: i64 = @intCast(self.height / 2);
+        if (uv_width == 0 or uv_height == 0) return;
 
         for (0..overlay.height) |oy| {
-            const y = start_y + @as(i32, @intCast(oy));
-            if (y < 0 or y >= self.height) continue;
+            const y = start_y + @as(i64, @intCast(oy));
+            if (y < 0 or y >= h_i64) continue;
 
             for (0..overlay.width) |ox| {
-                const x = start_x + @as(i32, @intCast(ox));
-                if (x < 0 or x >= self.width) continue;
+                const x = start_x + @as(i64, @intCast(ox));
+                if (x < 0 or x >= w_i64) continue;
 
-                // Subsample to 4:2:0
+                // Subsample to 4:2:0 and guard odd-dimension boundaries
                 const uv_x = @divTrunc(x, 2);
                 const uv_y = @divTrunc(y, 2);
+                if (uv_x < 0 or uv_y < 0 or uv_x >= uv_width or uv_y >= uv_height) continue;
 
                 const pixel = overlay.getPixel(@intCast(ox), @intCast(oy)) orelse continue;
                 const yuv = pixel.toYUV();
                 const alpha = @as(f32, @floatFromInt(pixel.a)) / 255.0;
 
-                const idx: usize = @intCast(uv_y * @as(i32, @intCast(uv_width)) + uv_x);
+                const idx: usize = @intCast(uv_y * uv_width + uv_x);
+                if (idx >= u_plane.len or idx >= v_plane.len) continue;
                 const bg_u = u_plane[idx];
                 const bg_v = v_plane[idx];
 
@@ -456,45 +500,53 @@ pub const OverlayCompositor = struct {
     fn blendValue(self: *const OverlayCompositor, bg: u8, fg: u8, alpha: f32, mode: BlendMode) u8 {
         _ = self;
 
+        const a = if (std.math.isFinite(alpha)) std.math.clamp(alpha, 0.0, 1.0) else 0.0;
         const bg_f = @as(f32, @floatFromInt(bg));
         const fg_f = @as(f32, @floatFromInt(fg));
 
         const result = switch (mode) {
-            .alpha => bg_f * (1.0 - alpha) + fg_f * alpha,
-            .add => std.math.clamp(bg_f + fg_f * alpha, 0, 255),
-            .multiply => (bg_f * fg_f * alpha) / 255.0,
-            .screen => 255.0 - ((255.0 - bg_f) * (255.0 - fg_f * alpha) / 255.0),
+            .alpha => bg_f * (1.0 - a) + fg_f * a,
+            .add => std.math.clamp(bg_f + fg_f * a, 0, 255),
+            .multiply => (bg_f * fg_f * a) / 255.0,
+            .screen => 255.0 - ((255.0 - bg_f) * (255.0 - fg_f * a) / 255.0),
             .overlay => if (bg_f < 128)
-                (2.0 * bg_f * fg_f * alpha) / 255.0
+                (2.0 * bg_f * fg_f * a) / 255.0
             else
-                255.0 - (2.0 * (255.0 - bg_f) * (255.0 - fg_f * alpha) / 255.0),
+                255.0 - (2.0 * (255.0 - bg_f) * (255.0 - fg_f * a) / 255.0),
         };
 
+        if (!std.math.isFinite(result)) return bg;
         return @intFromFloat(std.math.clamp(result, 0, 255));
     }
 
-    fn calculateX(self: *const OverlayCompositor, position: OverlayPosition, overlay_width: u32) i32 {
-        const base_x = if (position.x < 0)
-            @as(i32, @intCast(self.width)) + position.x - @as(i32, @intCast(overlay_width))
+    fn calculateX(self: *const OverlayCompositor, position: OverlayPosition, overlay_width: u32) i64 {
+        const w_i64: i64 = self.width;
+        const ow_i64: i64 = overlay_width;
+        const px: i64 = position.x;
+        const base_x = if (px < 0)
+            w_i64 + px - ow_i64
         else
-            position.x;
+            px;
 
         return switch (position.anchor) {
-            .top_center, .center, .bottom_center => base_x - @as(i32, @intCast(overlay_width / 2)),
-            .top_right, .center_right, .bottom_right => base_x - @as(i32, @intCast(overlay_width)),
+            .top_center, .center, .bottom_center => base_x - @divTrunc(ow_i64, 2),
+            .top_right, .center_right, .bottom_right => base_x - ow_i64,
             else => base_x,
         };
     }
 
-    fn calculateY(self: *const OverlayCompositor, position: OverlayPosition, overlay_height: u32) i32 {
-        const base_y = if (position.y < 0)
-            @as(i32, @intCast(self.height)) + position.y - @as(i32, @intCast(overlay_height))
+    fn calculateY(self: *const OverlayCompositor, position: OverlayPosition, overlay_height: u32) i64 {
+        const h_i64: i64 = self.height;
+        const oh_i64: i64 = overlay_height;
+        const py: i64 = position.y;
+        const base_y = if (py < 0)
+            h_i64 + py - oh_i64
         else
-            position.y;
+            py;
 
         return switch (position.anchor) {
-            .center_left, .center, .center_right => base_y - @as(i32, @intCast(overlay_height / 2)),
-            .bottom_left, .bottom_center, .bottom_right => base_y - @as(i32, @intCast(overlay_height)),
+            .center_left, .center, .center_right => base_y - @divTrunc(oh_i64, 2),
+            .bottom_left, .bottom_center, .bottom_right => base_y - oh_i64,
             else => base_y,
         };
     }
@@ -542,4 +594,26 @@ test "Timecode formatting" {
     defer testing.allocator.free(tc_str);
 
     try testing.expect(std.mem.eql(u8, tc_str, "00:00:00:00"));
+}
+
+test "Overlay guards invalid frame rates, short YUV buffers, and odd frame dims" {
+    const testing = std.testing;
+
+    const bad_tc = TimecodeOverlay.init(0.0, .{ .x = 0, .y = 0 });
+    const s = try bad_tc.formatTimecode(100, testing.allocator);
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("00:01:40:00", s);
+
+    var bm = SimpleBitmap.init(testing.allocator, 5, 5);
+    try bm.allocate();
+    defer bm.deinit();
+    bm.fill(Color.white());
+
+    const comp = OverlayCompositor.init(testing.allocator, 5, 5);
+    var tiny_buf: [10]u8 = @splat(0);
+    try testing.expectError(error.BufferTooSmall, comp.compositeOntoYUV(&tiny_buf, &bm, .{ .x = 0, .y = 0 }, .alpha));
+
+    // Odd 5x5 YUV420 buffer (Y=25, U=4, V=4) must not OOB in compositeChroma.
+    var odd_buf: [25 + 4 + 4]u8 = @splat(128);
+    try comp.compositeOntoYUV(&odd_buf, &bm, .{ .x = 0, .y = 0 }, .alpha);
 }
