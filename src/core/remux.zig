@@ -1987,6 +1987,40 @@ test "remuxMemory round-trips MP4 -> MPEG-TS -> MP4, MP4 -> FLV -> TS, WebM -> W
     defer allocator.free(avi_out);
     try std.testing.expect(avi.isAvi(avi_out));
 
+    // 6. Fragmented MP4 (fMP4/CMAF) -> MPEG-TS
+    var fmux = mp4_muxer.FragmentedMp4Muxer.init(allocator, 90_000);
+    defer fmux.deinit();
+    const fvid = try fmux.addVideoTrack(.{
+        .width = 640,
+        .height = 360,
+        .codec = .h264,
+        .timescale = 90_000,
+        .codec_config = &avcc,
+    });
+    const f_init = try fmux.writeInitSegment();
+    defer allocator.free(f_init);
+    const f_seg = try fmux.writeFragment(fvid, &.{
+        .{ .data = &idr_lp, .duration = 3000, .pts = 0, .dts = 0, .is_keyframe = true, .composition_offset = 0 },
+        .{ .data = &p_lp, .duration = 3000, .pts = 3000, .dts = 3000, .is_keyframe = false, .composition_offset = 0 },
+    });
+    defer allocator.free(f_seg);
+    var fmp4_in: std.ArrayList(u8) = .empty;
+    defer fmp4_in.deinit(allocator);
+    try fmp4_in.appendSlice(allocator, f_init);
+    try fmp4_in.appendSlice(allocator, f_seg);
+
+    const ts_from_fmp4 = try remuxMemory(allocator, fmp4_in.items, .ts, .{});
+    defer allocator.free(ts_from_fmp4);
+    try std.testing.expect(mpegts.isMpegTs(ts_from_fmp4));
+    var fts_r = try mpegts.TsReader.init(ts_from_fmp4, allocator);
+    defer fts_r.deinit();
+    var fts_pes = try fts_r.readPesPackets(allocator);
+    defer {
+        for (fts_pes.items) |*p| p.deinit(allocator);
+        fts_pes.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fts_pes.items.len);
+
     // Empty / unsupported inputs fail cleanly
     try std.testing.expectError(error.InvalidFormat, remuxMemory(allocator, "", .mp4, .{}));
     try std.testing.expectError(error.UnsupportedFormat, remuxMemory(allocator, "junk", .mp4, .{}));

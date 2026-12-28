@@ -27,7 +27,12 @@ pub fn main(init: std.process.Init) !void {
                 var src = buf_src.source();
                 var reader = video.Mp4Reader.init(a, &src);
                 defer reader.deinit();
-                reader.parse() catch {};
+                if (reader.parse()) |_| {
+                    var sample_buf: [256]u8 = undefined;
+                    for (0..@min(reader.getTrackCount(), 4)) |ti| {
+                        _ = reader.readSample(ti, 0, &sample_buf) catch {};
+                    }
+                } else |_| {}
             },
             1 => {
                 if (video.WebmReader.init(a, slice)) |r| {
