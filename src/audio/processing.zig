@@ -24,8 +24,11 @@ pub const Ducker = struct {
     release_coef: f32,
 
     pub fn init(sample_rate: u32, options: DuckerOptions) Ducker {
-        const attack_samples = (options.attack_ms / 1000.0) * @as(f32, @floatFromInt(sample_rate));
-        const release_samples = (options.release_ms / 1000.0) * @as(f32, @floatFromInt(sample_rate));
+        const sr: f32 = if (sample_rate > 0) @floatFromInt(sample_rate) else 48000.0;
+        const attack_ms = if (std.math.isFinite(options.attack_ms) and options.attack_ms > 0.0) options.attack_ms else 1.0;
+        const release_ms = if (std.math.isFinite(options.release_ms) and options.release_ms > 0.0) options.release_ms else 1.0;
+        const attack_samples = @max(1.0, (attack_ms / 1000.0) * sr);
+        const release_samples = @max(1.0, (release_ms / 1000.0) * sr);
 
         return .{
             .options = options,
@@ -36,9 +39,11 @@ pub const Ducker = struct {
     }
 
     pub fn process(self: *Ducker, input: []const f32, output: []f32) void {
+        const len = @min(input.len, output.len);
         const threshold_linear = dbToLinear(self.options.threshold_db);
+        const ratio = if (std.math.isFinite(self.options.ratio) and self.options.ratio > 0.0) self.options.ratio else 1.0;
 
-        for (input, output) |in_sample, *out_sample| {
+        for (input[0..len], output[0..len]) |in_sample, *out_sample| {
             const input_level = @abs(in_sample);
 
             // Envelope follower
@@ -52,7 +57,7 @@ pub const Ducker = struct {
             var gain: f32 = 1.0;
             if (self.envelope > threshold_linear) {
                 const over_db = linearToDb(self.envelope) - self.options.threshold_db;
-                const reduction_db = over_db * (1.0 - 1.0 / self.options.ratio);
+                const reduction_db = over_db * (1.0 - 1.0 / ratio);
                 gain = dbToLinear(-reduction_db);
             }
 
@@ -105,6 +110,14 @@ pub const EqBand = struct {
     }
 
     pub fn calculateCoefficients(self: *EqBand, sample_rate: u32) void {
+        if (sample_rate == 0 or !std.math.isFinite(self.frequency) or self.frequency <= 0.0 or !std.math.isFinite(self.q) or self.q <= 0.0) {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
         const w0 = 2.0 * std.math.pi * self.frequency / @as(f32, @floatFromInt(sample_rate));
         const cos_w0 = @cos(w0);
         const sin_w0 = @sin(w0);
@@ -333,13 +346,17 @@ pub fn normalizeAudio(
     output: []f32,
     options: NormalizationOptions,
 ) void {
-    if (input.len != output.len) return;
+    if (input.len != output.len or input.len == 0) return;
 
     const current_level = switch (options.type) {
         .peak => calculatePeakLevel(input),
         .rms => calculateRmsLevel(input),
         .lufs => calculateSimplifiedLufs(input),
     };
+    if (!std.math.isFinite(current_level) or current_level <= 0.0) {
+        @memcpy(output, input);
+        return;
+    }
 
     const target_linear = dbToLinear(options.target_db);
     const gain = target_linear / current_level;
@@ -366,6 +383,7 @@ fn calculatePeakLevel(samples: []const f32) f32 {
 }
 
 fn calculateRmsLevel(samples: []const f32) f32 {
+    if (samples.len == 0) return 0.0;
     var sum: f64 = 0;
     for (samples) |sample| {
         sum += @as(f64, sample) * @as(f64, sample);
@@ -390,10 +408,12 @@ pub const PitchShifter = struct {
     allocator: Allocator,
 
     pub fn init(allocator: Allocator, sample_rate: u32, shift_semitones: f32) !PitchShifter {
+        const buf = try allocator.alloc(f32, 8192);
+        @memset(buf, 0);
         return .{
             .shift_semitones = shift_semitones,
             .sample_rate = sample_rate,
-            .buffer = try allocator.alloc(f32, 8192),
+            .buffer = buf,
             .allocator = allocator,
         };
     }
@@ -403,25 +423,30 @@ pub const PitchShifter = struct {
     }
 
     pub fn process(self: *PitchShifter, input: []const f32, output: []f32) void {
-        // Pitch shift ratio from semitones
-        const ratio = std.math.pow(f32, 2.0, self.shift_semitones / 12.0);
+        const len = @min(input.len, output.len);
+        if (len == 0) return;
 
-        for (input, output) |in_sample, *out_sample| {
+        // Pitch shift ratio from semitones (clamped to avoid overflow/NaN)
+        const semi = if (std.math.isFinite(self.shift_semitones)) std.math.clamp(self.shift_semitones, -48.0, 48.0) else 0.0;
+        const ratio = std.math.pow(f32, 2.0, semi / 12.0);
+        const len_f = @as(f32, @floatFromInt(len));
+        if (!std.math.isFinite(self.read_pos) or self.read_pos < 0.0 or self.read_pos >= len_f) {
+            self.read_pos = 0.0;
+        }
+
+        for (input[0..len], output[0..len]) |in_sample, *out_sample| {
             // Simple resampling (real implementation would use PSOLA or phase vocoder)
-            const int_pos: usize = @intFromFloat(self.read_pos);
+            const int_pos: usize = @min(@as(usize, @intFromFloat(self.read_pos)), len - 1);
             const frac = self.read_pos - @as(f32, @floatFromInt(int_pos));
 
-            if (int_pos + 1 < input.len) {
+            if (int_pos + 1 < len) {
                 // Linear interpolation
                 out_sample.* = input[int_pos] * (1.0 - frac) + input[int_pos + 1] * frac;
             } else {
                 out_sample.* = in_sample;
             }
 
-            self.read_pos += ratio;
-            if (self.read_pos >= @as(f32, @floatFromInt(input.len))) {
-                self.read_pos -= @as(f32, @floatFromInt(input.len));
-            }
+            self.read_pos = @mod(self.read_pos + ratio, len_f);
         }
     }
 };
@@ -438,9 +463,11 @@ pub const TempoAdjuster = struct {
     allocator: Allocator,
 
     pub fn init(allocator: Allocator, tempo_ratio: f32) !TempoAdjuster {
+        const buf = try allocator.alloc(f32, 8192);
+        @memset(buf, 0);
         return .{
             .tempo_ratio = tempo_ratio,
-            .buffer = try allocator.alloc(f32, 8192),
+            .buffer = buf,
             .allocator = allocator,
         };
     }
@@ -452,12 +479,17 @@ pub const TempoAdjuster = struct {
     pub fn process(self: *TempoAdjuster, input: []const f32, output: []f32) ![]const f32 {
         // Simplified time-stretching using overlap-add
         // Real implementation would use PSOLA or phase vocoder
-
-        const output_length = @as(usize, @intFromFloat(@as(f32, @floatFromInt(input.len)) / self.tempo_ratio));
+        if (!std.math.isFinite(self.tempo_ratio) or self.tempo_ratio <= 0.0) return error.InvalidTempoRatio;
+        const raw_out = @as(f64, @floatFromInt(input.len)) / @as(f64, self.tempo_ratio);
+        if (!std.math.isFinite(raw_out) or raw_out < 0.0 or raw_out > @as(f64, @floatFromInt(output.len))) {
+            return error.BufferTooSmall;
+        }
+        const output_length: usize = @intFromFloat(raw_out);
         if (output.len < output_length) return error.BufferTooSmall;
 
-        const analysis_hop = self.hop_size;
-        const synthesis_hop = @as(usize, @intFromFloat(@as(f32, @floatFromInt(self.hop_size)) / self.tempo_ratio));
+        const analysis_hop = @max(@as(usize, 1), self.hop_size);
+        const raw_syn = @as(f64, @floatFromInt(analysis_hop)) / @as(f64, self.tempo_ratio);
+        const synthesis_hop: usize = @max(@as(usize, 1), @as(usize, @intFromFloat(@min(raw_syn, @as(f64, @floatFromInt(output_length + 1))))));
 
         var write_pos: usize = 0;
         var read_pos: usize = 0;
@@ -547,4 +579,25 @@ test "Graphic EQ initialization" {
     for (eq.bands) |band| {
         try testing.expect(band.frequency > 0);
     }
+}
+
+test "Audio processing guards silent normalize, zero EQ/tempo params, and pitch NaN" {
+    const testing = std.testing;
+
+    const silence = [_]f32{ 0, 0, 0, 0 };
+    var out: [4]f32 = @splat(1.0);
+    normalizeAudio(&silence, &out, .{ .type = .peak, .target_db = 0.0 });
+    for (out) |s| try testing.expectEqual(@as(f32, 0.0), s);
+
+    var band = EqBand.init(.peak, 1000, 6.0, 0.0);
+    band.calculateCoefficients(0);
+    try testing.expectEqual(@as(f32, 1.0), band.b0);
+
+    var ps = try PitchShifter.init(testing.allocator, 48000, std.math.nan(f32));
+    defer ps.deinit();
+    ps.process(&silence, &out);
+
+    var ta = try TempoAdjuster.init(testing.allocator, 0.0);
+    defer ta.deinit();
+    try testing.expectError(error.InvalidTempoRatio, ta.process(&silence, &out));
 }

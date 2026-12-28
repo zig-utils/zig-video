@@ -114,6 +114,7 @@ pub const DeinterlaceFilter = struct {
     // ========================================================================
 
     fn bobDeinterlace(self: *const Self, input: *const VideoFrame, top_field: bool) !VideoFrame {
+        if (input.width == 0 or input.height == 0) return VideoError.InvalidDimensions;
         var output = try VideoFrame.init(
             self.allocator,
             input.width,
@@ -123,6 +124,7 @@ pub const DeinterlaceFilter = struct {
         errdefer output.deinit();
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
+        const line_bytes = @as(usize, input.width) * bytes_per_pixel;
 
         if (input.getPlane(0)) |src| {
             if (output.getPlane(0)) |dst| {
@@ -136,7 +138,6 @@ pub const DeinterlaceFilter = struct {
                         // Copy from source field line
                         const src_offset = y * src_stride;
                         const dst_offset = y * dst_stride;
-                        const line_bytes = input.width * bytes_per_pixel;
 
                         if (src_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_offset..][0..line_bytes], src[src_offset..][0..line_bytes]);
@@ -150,7 +151,7 @@ pub const DeinterlaceFilter = struct {
                         const below_offset = below_y * src_stride;
                         const dst_offset = y * dst_stride;
 
-                        for (0..input.width * bytes_per_pixel) |x| {
+                        for (0..line_bytes) |x| {
                             if (above_offset + x < src.len and below_offset + x < src.len and dst_offset + x < dst.len) {
                                 const above: u16 = src[above_offset + x];
                                 const below: u16 = src[below_offset + x];
@@ -168,8 +169,9 @@ pub const DeinterlaceFilter = struct {
             for (1..3) |plane_idx| {
                 if (input.getPlane(@intCast(plane_idx))) |src_plane| {
                     if (output.getPlane(@intCast(plane_idx))) |dst_plane| {
-                        const chroma_height = input.height / chroma_subsamp.y;
-                        const chroma_width = input.width / chroma_subsamp.x;
+                        const chroma_height = @as(usize, input.height) / chroma_subsamp.y;
+                        const chroma_width = @as(usize, input.width) / chroma_subsamp.x;
+                        if (chroma_height == 0 or chroma_width == 0) continue;
                         const src_stride = @as(usize, input.strides[plane_idx]);
                         const dst_stride = @as(usize, output.strides[plane_idx]);
 
@@ -214,6 +216,7 @@ pub const DeinterlaceFilter = struct {
     // ========================================================================
 
     fn blendDeinterlace(self: *const Self, input: *const VideoFrame) !VideoFrame {
+        if (input.width == 0 or input.height == 0) return VideoError.InvalidDimensions;
         var output = try VideoFrame.init(
             self.allocator,
             input.width,
@@ -223,6 +226,7 @@ pub const DeinterlaceFilter = struct {
         errdefer output.deinit();
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
+        const line_bytes = @as(usize, input.width) * bytes_per_pixel;
 
         if (input.getPlane(0)) |src| {
             if (output.getPlane(0)) |dst| {
@@ -233,7 +237,7 @@ pub const DeinterlaceFilter = struct {
                     const above_y = if (y > 0) y - 1 else y;
                     const below_y = if (y < input.height - 1) y + 1 else y;
 
-                    for (0..input.width * bytes_per_pixel) |x| {
+                    for (0..line_bytes) |x| {
                         const curr_offset = y * src_stride + x;
                         const above_offset = above_y * src_stride + x;
                         const below_offset = below_y * src_stride + x;
@@ -273,6 +277,7 @@ pub const DeinterlaceFilter = struct {
     // ========================================================================
 
     fn linearDeinterlace(self: *const Self, input: *const VideoFrame) !VideoFrame {
+        if (input.width == 0 or input.height == 0) return VideoError.InvalidDimensions;
         var output = try VideoFrame.init(
             self.allocator,
             input.width,
@@ -282,6 +287,7 @@ pub const DeinterlaceFilter = struct {
         errdefer output.deinit();
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
+        const line_bytes = @as(usize, input.width) * bytes_per_pixel;
         const top_field = self.field_order != .bottom_first;
 
         if (input.getPlane(0)) |src| {
@@ -296,7 +302,6 @@ pub const DeinterlaceFilter = struct {
                         // Keep original field lines
                         const src_offset = y * src_stride;
                         const dst_offset = y * dst_stride;
-                        const line_bytes = input.width * bytes_per_pixel;
 
                         if (src_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_offset..][0..line_bytes], src[src_offset..][0..line_bytes]);
@@ -310,7 +315,7 @@ pub const DeinterlaceFilter = struct {
                         const near_above_y = if (y > 0) y - 1 else y;
                         const near_below_y = if (y < input.height - 1) y + 1 else y;
 
-                        for (0..input.width * bytes_per_pixel) |x| {
+                        for (0..line_bytes) |x| {
                             const above_offset = above_y * src_stride + x;
                             const below_offset = below_y * src_stride + x;
                             const near_above_offset = near_above_y * src_stride + x;
@@ -355,6 +360,7 @@ pub const DeinterlaceFilter = struct {
     // ========================================================================
 
     fn yadifDeinterlace(self: *const Self, input: *const VideoFrame) !VideoFrame {
+        if (input.width == 0 or input.height == 0) return VideoError.InvalidDimensions;
         var output = try VideoFrame.init(
             self.allocator,
             input.width,
@@ -364,14 +370,15 @@ pub const DeinterlaceFilter = struct {
         errdefer output.deinit();
 
         const bytes_per_pixel = getBytesPerPixel(input.format);
+        const line_bytes = @as(usize, input.width) * bytes_per_pixel;
         const top_field = self.field_order != .bottom_first;
 
         if (input.getPlane(0)) |src| {
             if (output.getPlane(0)) |dst| {
                 const src_stride = @as(usize, input.strides[0]);
                 const dst_stride = @as(usize, output.strides[0]);
-                const width = input.width;
-                const height = input.height;
+                const width: usize = input.width;
+                const height: usize = input.height;
 
                 for (0..height) |y| {
                     const is_field_line = if (top_field) (y % 2 == 0) else (y % 2 == 1);
@@ -380,7 +387,6 @@ pub const DeinterlaceFilter = struct {
                         // Keep original field lines
                         const src_offset = y * src_stride;
                         const dst_offset = y * dst_stride;
-                        const line_bytes = width * bytes_per_pixel;
 
                         if (src_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_offset..][0..line_bytes], src[src_offset..][0..line_bytes]);
@@ -478,6 +484,7 @@ pub const FieldSeparator = struct {
 
     /// Extract a single field (half height)
     pub fn extractField(self: *const Self, input: *const VideoFrame, top_field: bool) !VideoFrame {
+        if (input.width == 0 or input.height < 2) return VideoError.InvalidDimensions;
         const new_height = input.height / 2;
 
         var output = try VideoFrame.init(
@@ -679,4 +686,21 @@ test "DeinterlaceMethod enum" {
 
 test "FieldOrder enum" {
     try std.testing.expectEqual(@as(usize, 3), @typeInfo(FieldOrder).@"enum".field_names.len);
+}
+
+test "DeinterlaceFilter handles 1-line frames and FieldSeparator rejects height < 2" {
+    const allocator = std.testing.allocator;
+    var single_row = try VideoFrame.init(allocator, 4, 1, .rgba32);
+    defer single_row.deinit();
+    @memset(single_row.data, 128);
+
+    inline for ([_]DeinterlaceMethod{ .weave, .bob, .blend, .linear, .yadif }) |m| {
+        const filter = DeinterlaceFilter.init(allocator, m);
+        var out = try filter.apply(&single_row);
+        defer out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), out.height);
+    }
+
+    const sep = FieldSeparator.init(allocator);
+    try std.testing.expectError(VideoError.InvalidDimensions, sep.extractField(&single_row, true));
 }

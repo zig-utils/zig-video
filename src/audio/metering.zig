@@ -138,7 +138,10 @@ pub const LoudnessMeter = struct {
     tp_history: [4]f64,
 
     pub fn init(allocator: Allocator, sample_rate: u32, channels: u8) !LoudnessMeter {
+        if (sample_rate == 0 or channels == 0) return error.InvalidAudioConfig;
+
         const filters = try allocator.alloc(KWeightingFilter, channels);
+        errdefer allocator.free(filters);
         @memset(filters, KWeightingFilter{});
 
         // Channel weights per ITU-R BS.1770
@@ -157,7 +160,7 @@ pub const LoudnessMeter = struct {
             }
         }
 
-        const block_size = sample_rate / 10; // 100ms blocks
+        const block_size = @max(@as(usize, 1), @as(usize, sample_rate) / 10); // 100ms blocks
 
         return LoudnessMeter{
             .sample_rate = sample_rate,
@@ -275,17 +278,23 @@ pub const LoudnessMeter = struct {
         // Integrated loudness with gating
         const integrated = self.calculateIntegratedLoudness();
 
-        // Momentary loudness
-        const momentary = if (self.momentary_window.items.len > 0)
-            -0.691 + 10.0 * std.math.log10(self.momentary_sum / @as(f64, @floatFromInt(self.momentary_window.items.len)))
-        else
-            -70.0;
+        // Momentary loudness (recompute from window to avoid drift into <= 0)
+        const momentary = blk: {
+            if (self.momentary_window.items.len == 0) break :blk -70.0;
+            var s: f64 = 0;
+            for (self.momentary_window.items) |b| s += b;
+            const mean = s / @as(f64, @floatFromInt(self.momentary_window.items.len));
+            break :blk if (mean > 0.0 and std.math.isFinite(mean)) -0.691 + 10.0 * std.math.log10(mean) else -70.0;
+        };
 
         // Short-term loudness
-        const short_term = if (self.short_term_window.items.len > 0)
-            -0.691 + 10.0 * std.math.log10(self.short_term_sum / @as(f64, @floatFromInt(self.short_term_window.items.len)))
-        else
-            -70.0;
+        const short_term = blk: {
+            if (self.short_term_window.items.len == 0) break :blk -70.0;
+            var s: f64 = 0;
+            for (self.short_term_window.items) |b| s += b;
+            const mean = s / @as(f64, @floatFromInt(self.short_term_window.items.len));
+            break :blk if (mean > 0.0 and std.math.isFinite(mean)) -0.691 + 10.0 * std.math.log10(mean) else -70.0;
+        };
 
         // Loudness range
         const lra = self.calculateLoudnessRange();
@@ -319,6 +328,7 @@ pub const LoudnessMeter = struct {
         var count: usize = 0;
 
         for (self.blocks.items) |block| {
+            if (block <= 0.0 or !std.math.isFinite(block)) continue;
             const block_lufs = -0.691 + 10.0 * std.math.log10(block);
             if (block_lufs > -70.0) {
                 sum += block;
@@ -326,7 +336,7 @@ pub const LoudnessMeter = struct {
             }
         }
 
-        if (count == 0) return -70.0;
+        if (count == 0 or sum <= 0.0) return -70.0;
 
         // Relative threshold = mean - 10 LUFS
         const mean = sum / @as(f64, @floatFromInt(count));
@@ -337,6 +347,7 @@ pub const LoudnessMeter = struct {
         count = 0;
 
         for (self.blocks.items) |block| {
+            if (block <= 0.0 or !std.math.isFinite(block)) continue;
             const block_lufs = -0.691 + 10.0 * std.math.log10(block);
             if (block_lufs > threshold_lufs) {
                 sum += block;
@@ -344,7 +355,7 @@ pub const LoudnessMeter = struct {
             }
         }
 
-        if (count == 0) return -70.0;
+        if (count == 0 or sum <= 0.0) return -70.0;
 
         return -0.691 + 10.0 * std.math.log10(sum / @as(f64, @floatFromInt(count)));
     }
@@ -357,6 +368,7 @@ pub const LoudnessMeter = struct {
         defer lufs_values.deinit(self.allocator);
 
         for (self.blocks.items) |block| {
+            if (block <= 0.0 or !std.math.isFinite(block)) continue;
             const block_lufs = -0.691 + 10.0 * std.math.log10(block);
             if (block_lufs > -70.0) {
                 lufs_values.append(self.allocator, block_lufs) catch continue;
@@ -369,7 +381,7 @@ pub const LoudnessMeter = struct {
 
         // LRA = 95th percentile - 10th percentile
         const low_idx = lufs_values.items.len / 10;
-        const high_idx = lufs_values.items.len * 95 / 100;
+        const high_idx = @min(lufs_values.items.len * 95 / 100, lufs_values.items.len - 1);
 
         return lufs_values.items[high_idx] - lufs_values.items[low_idx];
     }
@@ -403,6 +415,7 @@ pub fn lufsToGain(lufs: f64) f64 {
 
 /// Convert linear gain to LUFS
 pub fn gainToLufs(gain: f64) f64 {
+    if (!std.math.isFinite(gain) or gain <= 0.0) return -120.0;
     return 20.0 * std.math.log10(gain);
 }
 
@@ -447,6 +460,23 @@ test "LUFS conversion" {
     // Roundtrip
     const back = gainToLufs(gain);
     try testing.expectApproxEqAbs(@as(f64, -6.0), back, 0.001);
+}
+
+test "LoudnessMeter guards zero channels/sample_rate and silent audio" {
+    const testing = std.testing;
+
+    try testing.expectError(error.InvalidAudioConfig, LoudnessMeter.init(testing.allocator, 0, 2));
+    try testing.expectError(error.InvalidAudioConfig, LoudnessMeter.init(testing.allocator, 48000, 0));
+
+    var meter = try LoudnessMeter.init(testing.allocator, 48000, 1);
+    defer meter.deinit();
+    const silence: [4800]f64 = @splat(0.0);
+    try meter.process(&silence);
+    const res = meter.getResults();
+    try testing.expect(std.math.isFinite(res.integrated_lufs));
+    try testing.expect(std.math.isFinite(res.momentary_lufs));
+    try testing.expect(std.math.isFinite(res.short_term_lufs));
+    try testing.expectEqual(@as(f64, -120.0), gainToLufs(0.0));
 }
 
 test "Gain adjustment calculation" {
