@@ -150,23 +150,91 @@ export fn zig_video_yuv420p_to_rgba_v1(
     if (out_len < needed) return .buffer_too_small;
 
     const uv_w = (w + 1) / 2;
-    for (0..h) |row| {
-        const uv_row = row >> 1;
-        for (0..w) |col| {
-            const y_val: i32 = yp[row * w + col];
-            const uv_idx = uv_row * uv_w + (col >> 1);
+    const Vec8i = @Vector(8, i32);
+    const Vec8u8 = @Vector(8, u8);
+    const v_16: Vec8i = @splat(16);
+    const v_128: Vec8i = @splat(128);
+    const v_298: Vec8i = @splat(298);
+    const v_409: Vec8i = @splat(409);
+    const v_100: Vec8i = @splat(100);
+    const v_208: Vec8i = @splat(208);
+    const v_516: Vec8i = @splat(516);
+    const v_zero: Vec8i = @splat(0);
+    const v_255: Vec8i = @splat(255);
+    const v_shift8: @Vector(8, u5) = @splat(8);
+
+    const even_h = h & ~@as(usize, 1);
+    const simd_w = w & ~@as(usize, 7);
+
+    var row: usize = 0;
+    while (row < even_h) : (row += 2) {
+        const uv_row = (row >> 1) * uv_w;
+        const y0_row = yp[row * w ..];
+        const y1_row = yp[(row + 1) * w ..];
+        const d0_row = dst[row * w * 4 ..];
+        const d1_row = dst[(row + 1) * w * 4 ..];
+
+        var col: usize = 0;
+        while (col < simd_w) : (col += 8) {
+            const c_off = uv_row + (col >> 1);
+            const u_arr = [8]i32{
+                up[c_off + 0], up[c_off + 0], up[c_off + 1], up[c_off + 1],
+                up[c_off + 2], up[c_off + 2], up[c_off + 3], up[c_off + 3],
+            };
+            const v_arr = [8]i32{
+                vp[c_off + 0], vp[c_off + 0], vp[c_off + 1], vp[c_off + 1],
+                vp[c_off + 2], vp[c_off + 2], vp[c_off + 3], vp[c_off + 3],
+            };
+            const u_v: Vec8i = @as(Vec8i, u_arr) - v_128;
+            const v_v: Vec8i = @as(Vec8i, v_arr) - v_128;
+            const r_chr = v_409 * v_v + v_128;
+            const g_chr = v_128 - v_100 * u_v - v_208 * v_v;
+            const b_chr = v_516 * u_v + v_128;
+
+            inline for (.{ .{ y0_row, d0_row }, .{ y1_row, d1_row } }) |pair| {
+                const y_bytes: Vec8u8 = pair[0][col..][0..8].*;
+                const c_v = v_298 * (@as(Vec8i, @intCast(y_bytes)) - v_16);
+                const r_b: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_255, (c_v + r_chr) >> v_shift8))));
+                const g_b: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_255, (c_v + g_chr) >> v_shift8))));
+                const b_b: [8]u8 = @as(Vec8u8, @intCast(@max(v_zero, @min(v_255, (c_v + b_chr) >> v_shift8))));
+                const out_blk = pair[1][col * 4 ..][0..32];
+                inline for (0..8) |k| {
+                    out_blk[k * 4] = r_b[k];
+                    out_blk[k * 4 + 1] = g_b[k];
+                    out_blk[k * 4 + 2] = b_b[k];
+                    out_blk[k * 4 + 3] = 255;
+                }
+            }
+        }
+
+        // Scalar tail for remaining columns on this row pair
+        while (col < w) : (col += 1) {
+            const uv_idx = uv_row + (col >> 1);
             const u_val: i32 = @as(i32, up[uv_idx]) - 128;
             const v_val: i32 = @as(i32, vp[uv_idx]) - 128;
+            inline for (.{ row, row + 1 }) |r_idx| {
+                const c = @as(i32, yp[r_idx * w + col]) - 16;
+                const dst_idx = (r_idx * w + col) * 4;
+                dst[dst_idx] = @intCast(std.math.clamp((298 * c + 409 * v_val + 128) >> 8, 0, 255));
+                dst[dst_idx + 1] = @intCast(std.math.clamp((298 * c - 100 * u_val - 208 * v_val + 128) >> 8, 0, 255));
+                dst[dst_idx + 2] = @intCast(std.math.clamp((298 * c + 516 * u_val + 128) >> 8, 0, 255));
+                dst[dst_idx + 3] = 255;
+            }
+        }
+    }
 
-            const c = y_val - 16;
-            const r = std.math.clamp((298 * c + 409 * v_val + 128) >> 8, 0, 255);
-            const g = std.math.clamp((298 * c - 100 * u_val - 208 * v_val + 128) >> 8, 0, 255);
-            const b = std.math.clamp((298 * c + 516 * u_val + 128) >> 8, 0, 255);
-
+    // Scalar tail for final odd row (if height is odd)
+    if (row < h) {
+        const uv_row = (row >> 1) * uv_w;
+        for (0..w) |col| {
+            const c = @as(i32, yp[row * w + col]) - 16;
+            const uv_idx = uv_row + (col >> 1);
+            const u_val: i32 = @as(i32, up[uv_idx]) - 128;
+            const v_val: i32 = @as(i32, vp[uv_idx]) - 128;
             const dst_idx = (row * w + col) * 4;
-            dst[dst_idx] = @intCast(r);
-            dst[dst_idx + 1] = @intCast(g);
-            dst[dst_idx + 2] = @intCast(b);
+            dst[dst_idx] = @intCast(std.math.clamp((298 * c + 409 * v_val + 128) >> 8, 0, 255));
+            dst[dst_idx + 1] = @intCast(std.math.clamp((298 * c - 100 * u_val - 208 * v_val + 128) >> 8, 0, 255));
+            dst[dst_idx + 2] = @intCast(std.math.clamp((298 * c + 516 * u_val + 128) >> 8, 0, 255));
             dst[dst_idx + 3] = 255;
         }
     }
@@ -193,46 +261,140 @@ export fn zig_video_rgba_to_yuv420p_v1(
     _ = std.math.mul(usize, std.math.mul(usize, w, h) catch return .invalid_argument, 4) catch return .invalid_argument;
     const uv_w = (w + 1) / 2;
 
-    for (0..h) |row| {
-        for (0..w) |col| {
-            const idx = (row * w + col) * 4;
-            const r: i32 = src[idx];
-            const g: i32 = src[idx + 1];
-            const b: i32 = src[idx + 2];
-            const y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            yp[row * w + col] = @intCast(std.math.clamp(y_val, 0, 255));
-        }
-    }
+    const Vec8i = @Vector(8, i32);
+    const Vec8u8 = @Vector(8, u8);
+    const Vec4i = @Vector(4, i32);
+    const Vec4u8 = @Vector(4, u8);
 
+    const v8_66: Vec8i = @splat(66);
+    const v8_129: Vec8i = @splat(129);
+    const v8_25: Vec8i = @splat(25);
+    const v8_128: Vec8i = @splat(128);
+    const v8_16: Vec8i = @splat(16);
+    const v8_zero: Vec8i = @splat(0);
+    const v8_255: Vec8i = @splat(255);
+    const v8_shift8: @Vector(8, u5) = @splat(8);
+
+    const v4_2: Vec4i = @splat(2);
+    const v4_shift2: @Vector(4, u5) = @splat(2);
+    const v4_shift8: @Vector(4, u5) = @splat(8);
+    const v4_n38: Vec4i = @splat(-38);
+    const v4_n74: Vec4i = @splat(-74);
+    const v4_112: Vec4i = @splat(112);
+    const v4_n94: Vec4i = @splat(-94);
+    const v4_n18: Vec4i = @splat(-18);
+    const v4_128: Vec4i = @splat(128);
+    const v4_zero: Vec4i = @splat(0);
+    const v4_255: Vec4i = @splat(255);
+    const even_mask = [4]i32{ 0, 2, 4, 6 };
+    const odd_mask = [4]i32{ 1, 3, 5, 7 };
+    const r_mask = [8]i32{ 0, 4, 8, 12, 16, 20, 24, 28 };
+    const g_mask = [8]i32{ 1, 5, 9, 13, 17, 21, 25, 29 };
+    const b_mask = [8]i32{ 2, 6, 10, 14, 18, 22, 26, 30 };
+
+    const even_h = h & ~@as(usize, 1);
+    const simd_w = w & ~@as(usize, 7);
+
+    // Fused 2-row x 8-pixel SIMD pass for Y + U + V
     var row: usize = 0;
-    while (row < h) : (row += 2) {
-        const row2 = @min(row + 1, h - 1);
+    while (row < even_h) : (row += 2) {
+        const s0_row = src[row * w * 4 ..];
+        const s1_row = src[(row + 1) * w * 4 ..];
+        const y0_row = yp[row * w ..];
+        const y1_row = yp[(row + 1) * w ..];
+        const uv_row = (row >> 1) * uv_w;
+
         var col: usize = 0;
+        while (col < simd_w) : (col += 8) {
+            const s0: @Vector(32, u8) = s0_row[col * 4 ..][0..32].*;
+            const s1: @Vector(32, u8) = s1_row[col * 4 ..][0..32].*;
+            const r0: Vec8i = @intCast(@shuffle(u8, s0, undefined, r_mask));
+            const g0: Vec8i = @intCast(@shuffle(u8, s0, undefined, g_mask));
+            const b0: Vec8i = @intCast(@shuffle(u8, s0, undefined, b_mask));
+            const r1: Vec8i = @intCast(@shuffle(u8, s1, undefined, r_mask));
+            const g1: Vec8i = @intCast(@shuffle(u8, s1, undefined, g_mask));
+            const b1: Vec8i = @intCast(@shuffle(u8, s1, undefined, b_mask));
+
+            const y0_v = @max(v8_zero, @min(v8_255, ((v8_66 * r0 + v8_129 * g0 + v8_25 * b0 + v8_128) >> v8_shift8) + v8_16));
+            const y1_v = @max(v8_zero, @min(v8_255, ((v8_66 * r1 + v8_129 * g1 + v8_25 * b1 + v8_128) >> v8_shift8) + v8_16));
+            y0_row[col..][0..8].* = @as([8]u8, @as(Vec8u8, @intCast(y0_v)));
+            y1_row[col..][0..8].* = @as([8]u8, @as(Vec8u8, @intCast(y1_v)));
+
+            const rv = r0 + r1;
+            const gv = g0 + g1;
+            const bv = b0 + b1;
+            const r_avg: Vec4i = (@shuffle(i32, rv, undefined, even_mask) + @shuffle(i32, rv, undefined, odd_mask) + v4_2) >> v4_shift2;
+            const g_avg: Vec4i = (@shuffle(i32, gv, undefined, even_mask) + @shuffle(i32, gv, undefined, odd_mask) + v4_2) >> v4_shift2;
+            const b_avg: Vec4i = (@shuffle(i32, bv, undefined, even_mask) + @shuffle(i32, bv, undefined, odd_mask) + v4_2) >> v4_shift2;
+
+            const u_v = @max(v4_zero, @min(v4_255, ((v4_n38 * r_avg + v4_n74 * g_avg + v4_112 * b_avg + v4_128) >> v4_shift8) + v4_128));
+            const v_v = @max(v4_zero, @min(v4_255, ((v4_112 * r_avg + v4_n94 * g_avg + v4_n18 * b_avg + v4_128) >> v4_shift8) + v4_128));
+            const uv_off = uv_row + (col >> 1);
+            up[uv_off..][0..4].* = @as([4]u8, @as(Vec4u8, @intCast(u_v)));
+            vp[uv_off..][0..4].* = @as([4]u8, @as(Vec4u8, @intCast(v_v)));
+        }
+
+        // Scalar tail for remaining columns on this row pair
         while (col < w) : (col += 2) {
             const col2 = @min(col + 1, w - 1);
-            const coords = [4][2]usize{
-                .{ row, col },
-                .{ row, col2 },
-                .{ row2, col },
-                .{ row2, col2 },
-            };
             var r_sum: i32 = 0;
             var g_sum: i32 = 0;
             var b_sum: i32 = 0;
-            for (coords) |pt| {
-                const idx = (pt[0] * w + pt[1]) * 4;
-                r_sum += src[idx];
-                g_sum += src[idx + 1];
-                b_sum += src[idx + 2];
+            inline for (.{ row, row + 1 }) |r_idx| {
+                const idx1 = (r_idx * w + col) * 4;
+                const r1: i32 = src[idx1];
+                const g1: i32 = src[idx1 + 1];
+                const b1: i32 = src[idx1 + 2];
+                yp[r_idx * w + col] = @intCast(std.math.clamp(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16, 0, 255));
+                r_sum += r1;
+                g_sum += g1;
+                b_sum += b1;
+
+                const idx2 = (r_idx * w + col2) * 4;
+                const r2: i32 = src[idx2];
+                const g2: i32 = src[idx2 + 1];
+                const b2: i32 = src[idx2 + 2];
+                if (col2 != col) {
+                    yp[r_idx * w + col2] = @intCast(std.math.clamp(((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16, 0, 255));
+                }
+                r_sum += r2;
+                g_sum += g2;
+                b_sum += b2;
             }
-            const r = @divTrunc(r_sum + 2, 4);
-            const g = @divTrunc(g_sum + 2, 4);
-            const b = @divTrunc(b_sum + 2, 4);
-            const u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            const v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            const uv_idx = (row >> 1) * uv_w + (col >> 1);
-            up[uv_idx] = @intCast(std.math.clamp(u_val, 0, 255));
-            vp[uv_idx] = @intCast(std.math.clamp(v_val, 0, 255));
+            const r = (r_sum + 2) >> 2;
+            const g = (g_sum + 2) >> 2;
+            const b = (b_sum + 2) >> 2;
+            const uv_idx = uv_row + (col >> 1);
+            up[uv_idx] = @intCast(std.math.clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128, 0, 255));
+            vp[uv_idx] = @intCast(std.math.clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128, 0, 255));
+        }
+    }
+
+    // Scalar tail for final odd row (if height is odd)
+    if (row < h) {
+        const uv_row = (row >> 1) * uv_w;
+        var col: usize = 0;
+        while (col < w) : (col += 2) {
+            const col2 = @min(col + 1, w - 1);
+            const idx1 = (row * w + col) * 4;
+            const r1: i32 = src[idx1];
+            const g1: i32 = src[idx1 + 1];
+            const b1: i32 = src[idx1 + 2];
+            yp[row * w + col] = @intCast(std.math.clamp(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16, 0, 255));
+
+            const idx2 = (row * w + col2) * 4;
+            const r2: i32 = src[idx2];
+            const g2: i32 = src[idx2 + 1];
+            const b2: i32 = src[idx2 + 2];
+            if (col2 != col) {
+                yp[row * w + col2] = @intCast(std.math.clamp(((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16, 0, 255));
+            }
+            const r = ((r1 + r2) * 2 + 2) >> 2;
+            const g = ((g1 + g2) * 2 + 2) >> 2;
+            const b = ((b1 + b2) * 2 + 2) >> 2;
+            const uv_idx = uv_row + (col >> 1);
+            up[uv_idx] = @intCast(std.math.clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128, 0, 255));
+            vp[uv_idx] = @intCast(std.math.clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128, 0, 255));
         }
     }
     return .ok;
@@ -566,4 +728,76 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     defer zig_video_bytes_free_v1(&remux_out);
     try std.testing.expect(remux_out.data != null and remux_out.len > 0);
     try std.testing.expectEqual(@as(u32, 3), zig_video_detect_format_v1(remux_out.data, remux_out.len));
+}
+
+test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {
+    const w: usize = 19; // 2x8 SIMD + 3-pixel scalar tail
+    const h: usize = 5; // 2x2 SIMD pairs + 1 odd row tail
+    const uv_w = (w + 1) / 2;
+    const uv_h = (h + 1) / 2;
+
+    var rgba_in: [w * h * 4]u8 = undefined;
+    for (0..w * h) |i| {
+        rgba_in[i * 4] = @truncate(i * 29 + 11);
+        rgba_in[i * 4 + 1] = @truncate(i * 53 + 37);
+        rgba_in[i * 4 + 2] = @truncate(239 -% @as(u8, @truncate(i * 41)));
+        rgba_in[i * 4 + 3] = 200;
+    }
+
+    var y_out: [w * h]u8 = undefined;
+    var u_out: [uv_w * uv_h]u8 = undefined;
+    var v_out: [uv_w * uv_h]u8 = undefined;
+    try std.testing.expectEqual(Status.ok, zig_video_rgba_to_yuv420p_v1(&rgba_in, w, h, &y_out, &u_out, &v_out));
+
+    // Verify Y bit-exact
+    for (0..h) |row| {
+        for (0..w) |col| {
+            const idx = (row * w + col) * 4;
+            const exp_y: u8 = @intCast(std.math.clamp(((66 * @as(i32, rgba_in[idx]) + 129 * @as(i32, rgba_in[idx + 1]) + 25 * @as(i32, rgba_in[idx + 2]) + 128) >> 8) + 16, 0, 255));
+            try std.testing.expectEqual(exp_y, y_out[row * w + col]);
+        }
+    }
+    // Verify U, V bit-exact
+    var row: usize = 0;
+    while (row < h) : (row += 2) {
+        const row2 = @min(row + 1, h - 1);
+        var col: usize = 0;
+        while (col < w) : (col += 2) {
+            const col2 = @min(col + 1, w - 1);
+            var r_sum: i32 = 0;
+            var g_sum: i32 = 0;
+            var b_sum: i32 = 0;
+            for ([4][2]usize{ .{ row, col }, .{ row, col2 }, .{ row2, col }, .{ row2, col2 } }) |pt| {
+                const idx = (pt[0] * w + pt[1]) * 4;
+                r_sum += rgba_in[idx];
+                g_sum += rgba_in[idx + 1];
+                b_sum += rgba_in[idx + 2];
+            }
+            const r = @divTrunc(r_sum + 2, 4);
+            const g = @divTrunc(g_sum + 2, 4);
+            const b = @divTrunc(b_sum + 2, 4);
+            const exp_u: u8 = @intCast(std.math.clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128, 0, 255));
+            const exp_v: u8 = @intCast(std.math.clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128, 0, 255));
+            const uv_idx = (row >> 1) * uv_w + (col >> 1);
+            try std.testing.expectEqual(exp_u, u_out[uv_idx]);
+            try std.testing.expectEqual(exp_v, v_out[uv_idx]);
+        }
+    }
+
+    // Verify decode YUV420p -> RGBA bit-exact
+    var rgba_out: [w * h * 4]u8 = undefined;
+    try std.testing.expectEqual(Status.ok, zig_video_yuv420p_to_rgba_v1(&y_out, &u_out, &v_out, w, h, &rgba_out, rgba_out.len));
+    for (0..h) |r_i| {
+        for (0..w) |c_i| {
+            const c = @as(i32, y_out[r_i * w + c_i]) - 16;
+            const uv_idx = (r_i >> 1) * uv_w + (c_i >> 1);
+            const u_v: i32 = @as(i32, u_out[uv_idx]) - 128;
+            const v_v: i32 = @as(i32, v_out[uv_idx]) - 128;
+            const d = (r_i * w + c_i) * 4;
+            try std.testing.expectEqual(@as(u8, @intCast(std.math.clamp((298 * c + 409 * v_v + 128) >> 8, 0, 255))), rgba_out[d]);
+            try std.testing.expectEqual(@as(u8, @intCast(std.math.clamp((298 * c - 100 * u_v - 208 * v_v + 128) >> 8, 0, 255))), rgba_out[d + 1]);
+            try std.testing.expectEqual(@as(u8, @intCast(std.math.clamp((298 * c + 516 * u_v + 128) >> 8, 0, 255))), rgba_out[d + 2]);
+            try std.testing.expectEqual(@as(u8, 255), rgba_out[d + 3]);
+        }
+    }
 }

@@ -225,18 +225,106 @@ fn encodeStrided420(rgb: []const u8, width: u32, height: u32, stride: u32, plane
         try disjoint(rgb, plane);
         if (step == 1) for (planes[0..i]) |prior| try disjoint(prior, plane);
     }
-    for (0..height / 2) |cy| for (0..width / 2) |cx| {
-        var sum: [3]i64 = @splat(0);
-        for (0..2) |dy| for (0..2) |dx| {
-            const x = cx * 2 + dx;
-            const y = cy * 2 + dy;
-            const p = rgb[y * stride + x * 3 ..][0..3];
-            planes[0][y * strides[0] + x] = conversion.component(0, .{ p[0], p[1], p[2] }, 1);
-            for (0..3) |i| sum[i] += p[i];
-        };
-        planes[1][cy * strides[1] + cx * step] = conversion.component(1, sum, 4);
-        planes[2][cy * strides[2] + cx * step] = conversion.component(2, sum, 4);
-    };
+
+    // 8-pixel-wide x 2-row fixed-point SIMD kernel (bit-exact with Conversion.component).
+    const Vec8i = @Vector(8, i32);
+    const Vec8u8 = @Vector(8, u8);
+    const Vec4i = @Vector(4, i32);
+    const Vec4u8 = @Vector(4, u8);
+
+    const v8_yr: Vec8i = @splat(@intCast(conversion.forward[0][0]));
+    const v8_yg: Vec8i = @splat(@intCast(conversion.forward[0][1]));
+    const v8_yb: Vec8i = @splat(@intCast(conversion.forward[0][2]));
+    const v8_y_off: Vec8i = @splat(@intCast(conversion.y_offset));
+    const v8_half16: Vec8i = @splat(scale / 2);
+    const v8_shift16: @Vector(8, u5) = @splat(16);
+    const v8_zero: Vec8i = @splat(0);
+    const v8_max: Vec8i = @splat(255);
+
+    const v4_ur: Vec4i = @splat(@intCast(conversion.forward[1][0]));
+    const v4_ug: Vec4i = @splat(@intCast(conversion.forward[1][1]));
+    const v4_ub: Vec4i = @splat(@intCast(conversion.forward[1][2]));
+    const v4_vr: Vec4i = @splat(@intCast(conversion.forward[2][0]));
+    const v4_vg: Vec4i = @splat(@intCast(conversion.forward[2][1]));
+    const v4_vb: Vec4i = @splat(@intCast(conversion.forward[2][2]));
+    const v4_half18: Vec4i = @splat(scale * 2);
+    const v4_shift18: @Vector(4, u5) = @splat(18);
+    const v4_128: Vec4i = @splat(128);
+    const v4_zero: Vec4i = @splat(0);
+    const v4_max: Vec4i = @splat(255);
+
+    const even_mask = [4]i32{ 0, 2, 4, 6 };
+    const odd_mask = [4]i32{ 1, 3, 5, 7 };
+    const r_mask = [8]i32{ 0, 3, 6, 9, 12, 15, 18, 21 };
+    const g_mask = [8]i32{ 1, 4, 7, 10, 13, 16, 19, 22 };
+    const b_mask = [8]i32{ 2, 5, 8, 11, 14, 17, 20, 23 };
+
+    const chroma_w = width / 2;
+    const chroma_h = height / 2;
+
+    for (0..chroma_h) |cy| {
+        const rgb0 = rgb[(cy * 2) * stride ..];
+        const rgb1 = rgb[(cy * 2 + 1) * stride ..];
+        const y0_out = planes[0][(cy * 2) * strides[0] ..];
+        const y1_out = planes[0][(cy * 2 + 1) * strides[0] ..];
+        const u_out = planes[1][cy * strides[1] ..];
+        const v_out = planes[2][cy * strides[2] ..];
+
+        var cx: usize = 0;
+        while (cx + 4 <= chroma_w) : (cx += 4) {
+            const x = cx * 2;
+            const s0: @Vector(24, u8) = rgb0[x * 3 ..][0..24].*;
+            const s1: @Vector(24, u8) = rgb1[x * 3 ..][0..24].*;
+
+            const r0: Vec8i = @intCast(@shuffle(u8, s0, undefined, r_mask));
+            const g0: Vec8i = @intCast(@shuffle(u8, s0, undefined, g_mask));
+            const b0: Vec8i = @intCast(@shuffle(u8, s0, undefined, b_mask));
+            const r1: Vec8i = @intCast(@shuffle(u8, s1, undefined, r_mask));
+            const g1: Vec8i = @intCast(@shuffle(u8, s1, undefined, g_mask));
+            const b1: Vec8i = @intCast(@shuffle(u8, s1, undefined, b_mask));
+
+            const y0_v = @max(v8_zero, @min(v8_max, ((v8_yr * r0 + v8_yg * g0 + v8_yb * b0 + v8_half16) >> v8_shift16) + v8_y_off));
+            const y1_v = @max(v8_zero, @min(v8_max, ((v8_yr * r1 + v8_yg * g1 + v8_yb * b1 + v8_half16) >> v8_shift16) + v8_y_off));
+            y0_out[x..][0..8].* = @as([8]u8, @as(Vec8u8, @intCast(y0_v)));
+            y1_out[x..][0..8].* = @as([8]u8, @as(Vec8u8, @intCast(y1_v)));
+
+            const r_vsum = r0 + r1;
+            const g_vsum = g0 + g1;
+            const b_vsum = b0 + b1;
+            const r_sum: Vec4i = @shuffle(i32, r_vsum, undefined, even_mask) + @shuffle(i32, r_vsum, undefined, odd_mask);
+            const g_sum: Vec4i = @shuffle(i32, g_vsum, undefined, even_mask) + @shuffle(i32, g_vsum, undefined, odd_mask);
+            const b_sum: Vec4i = @shuffle(i32, b_vsum, undefined, even_mask) + @shuffle(i32, b_vsum, undefined, odd_mask);
+
+            const u_v = @max(v4_zero, @min(v4_max, ((v4_ur * r_sum + v4_ug * g_sum + v4_ub * b_sum + v4_half18) >> v4_shift18) + v4_128));
+            const v_v = @max(v4_zero, @min(v4_max, ((v4_vr * r_sum + v4_vg * g_sum + v4_vb * b_sum + v4_half18) >> v4_shift18) + v4_128));
+            const u_bytes: [4]u8 = @as(Vec4u8, @intCast(u_v));
+            const v_bytes: [4]u8 = @as(Vec4u8, @intCast(v_v));
+
+            if (step == 1) {
+                u_out[cx..][0..4].* = u_bytes;
+                v_out[cx..][0..4].* = v_bytes;
+            } else {
+                inline for (0..4) |k| {
+                    u_out[(cx + k) * step] = u_bytes[k];
+                    v_out[(cx + k) * step] = v_bytes[k];
+                }
+            }
+        }
+
+        // Scalar tail for remaining chroma columns
+        while (cx < chroma_w) : (cx += 1) {
+            var sum: [3]i64 = @splat(0);
+            inline for (0..2) |dy| inline for (0..2) |dx| {
+                const x = cx * 2 + dx;
+                const y = cy * 2 + dy;
+                const p = rgb[y * stride + x * 3 ..][0..3];
+                planes[0][y * strides[0] + x] = conversion.component(0, .{ p[0], p[1], p[2] }, 1);
+                for (0..3) |i| sum[i] += p[i];
+            };
+            u_out[cx * step] = conversion.component(1, sum, 4);
+            v_out[cx * step] = conversion.component(2, sum, 4);
+        }
+    }
 }
 test "independent full and studio range primaries and neutral endpoints" {
     const t = std.testing;
@@ -425,6 +513,50 @@ test "SIMD decode420 8-pixel kernel and scalar tail match per-pixel toRgb bit-ex
         for (0..h) |row| for (0..w) |col| {
             const exp = c.toRgb(y[row * w + col], u[(row / 2) * (w / 2) + (col / 2)], v[(row / 2) * (w / 2) + (col / 2)]);
             try std.testing.expectEqualSlices(u8, &exp, out[(row * w + col) * 3 ..][0..3]);
+        };
+    };
+}
+
+test "SIMD encode420 and encodeSemi420 8-pixel kernel and scalar tail match scalar bit-exact" {
+    const w: u32 = 18; // 2x8 SIMD iterations + 2-pixel scalar tail
+    const h: u32 = 4;
+    var rgb: [w * h * 3]u8 = undefined;
+    for (0..w * h) |i| {
+        rgb[i * 3] = @truncate(i * 31 + 5);
+        rgb[i * 3 + 1] = @truncate(i * 67 + 19);
+        rgb[i * 3 + 2] = @truncate(251 -% @as(u8, @truncate(i * 43)));
+    }
+
+    var y_out: [w * h]u8 = undefined;
+    var u_out: [(w / 2) * (h / 2)]u8 = undefined;
+    var v_out: [(w / 2) * (h / 2)]u8 = undefined;
+    var sy_out: [w * h]u8 = undefined;
+    var uv_out: [w * (h / 2)]u8 = undefined;
+
+    for ([_]Matrix{ .bt601, .bt709, .bt2020 }) |matrix| for ([_]Range{ .full, .limited }) |range| {
+        const c = Conversion.init(matrix, range);
+        try encode420(&rgb, w, h, w * 3, .{ &y_out, &u_out, &v_out }, .{ w, w / 2, w / 2 }, c);
+        try encodeSemi420(&rgb, w, h, w * 3, .{ &sy_out, &uv_out }, .{ w, w }, false, c);
+
+        try std.testing.expectEqualSlices(u8, &y_out, &sy_out);
+        for (0..h / 2) |cy| for (0..w / 2) |cx| {
+            var sum: [3]i64 = @splat(0);
+            for (0..2) |dy| for (0..2) |dx| {
+                const x = cx * 2 + dx;
+                const y_idx = cy * 2 + dy;
+                const p = rgb[(y_idx * w + x) * 3 ..][0..3];
+                const exp_y = c.component(0, .{ p[0], p[1], p[2] }, 1);
+                try std.testing.expectEqual(exp_y, y_out[y_idx * w + x]);
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+            };
+            const exp_u = c.component(1, sum, 4);
+            const exp_v = c.component(2, sum, 4);
+            try std.testing.expectEqual(exp_u, u_out[cy * (w / 2) + cx]);
+            try std.testing.expectEqual(exp_v, v_out[cy * (w / 2) + cx]);
+            try std.testing.expectEqual(exp_u, uv_out[cy * w + cx * 2]);
+            try std.testing.expectEqual(exp_v, uv_out[cy * w + cx * 2 + 1]);
         };
     };
 }
