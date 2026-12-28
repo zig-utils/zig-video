@@ -421,7 +421,7 @@ pub const GifReader = struct {
                 const src_idx = fy * fw + fx;
                 if (src_idx >= f.indices.len) continue;
                 const color_idx = f.indices[src_idx];
-                if (f.has_transparency and color_idx == f.transparent_index) continue;
+                if (f.transparent_color and color_idx == f.transparent_color_index) continue;
                 if (color_idx >= palette_entries) continue;
 
                 const dst_off = (dy * screen_w + dx) * 3;

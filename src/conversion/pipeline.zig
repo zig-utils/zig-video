@@ -119,14 +119,12 @@ pub const ConversionPipeline = struct {
         if (self.input_file) |file| {
             const n = file.readPositional(self.io, &.{&header_buf}, 0) catch 0;
             if (n > 0) {
-                if (probe_mod.probeBytes(self.allocator, header_buf[0..n])) |res| {
-                    var probed = res;
-                    defer probed.deinit(self.allocator);
+                if (probe_mod.probeMemory(self.allocator, header_buf[0..n])) |probed| {
                     if (probed.width > 0) info.width = probed.width;
                     if (probed.height > 0) info.height = probed.height;
                     if (probed.duration_us > 0) info.duration_us = probed.duration_us;
                     if (probed.sample_rate > 0) info.sample_rate = probed.sample_rate;
-                    if (probed.channels > 0) info.channels = probed.channels;
+                    if (probed.audio_channels > 0) info.channels = @intCast(@min(probed.audio_channels, std.math.maxInt(u8)));
                 } else |_| {}
             }
         }
@@ -270,9 +268,9 @@ pub const ConversionPipeline = struct {
                     if (self.options.cancellation_token) |token| {
                         if (token.isCancelled()) return error.Cancelled;
                     }
-                    if (idx == 0 and gf.delay_time > 0) {
-                        frame_delay_cs = gf.delay_time;
-                        fps_num = @max(@as(u32, 1), @as(u32, 100) / @as(u32, gf.delay_time));
+                    if (idx == 0 and gf.delay_centiseconds > 0) {
+                        frame_delay_cs = gf.delay_centiseconds;
+                        fps_num = @max(@as(u32, 1), @as(u32, 100) / @as(u32, gf.delay_centiseconds));
                     }
                     try reader.renderFrameRgb24(idx, canvas);
                     var vf = try frame.VideoFrame.init(self.allocator, w, h, .rgb24);
