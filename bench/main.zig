@@ -5,11 +5,30 @@ const video = @import("video");
 const WIDTH = 640;
 const HEIGHT = 360;
 
+const MJPEG_W = 320;
+const MJPEG_H = 240;
+
+const SCALE_SRC_W = 320;
+const SCALE_SRC_H = 180;
+const SCALE_DST_W = 160;
+const SCALE_DST_H = 90;
+
 var y_plane: [WIDTH * HEIGHT]u8 = undefined;
 var u_plane: [(WIDTH / 2) * (HEIGHT / 2)]u8 = undefined;
 var v_plane: [(WIDTH / 2) * (HEIGHT / 2)]u8 = undefined;
 var rgb_out: [WIDTH * HEIGHT * 3]u8 = undefined;
+var mjpeg_rgb: [MJPEG_W * MJPEG_H * 3]u8 = undefined;
+var mjpeg_encoded: []u8 = &.{};
+var scale_src_frame: video.VideoFrame = undefined;
+var bench_alloc: std.mem.Allocator = undefined;
 var sink: u64 = 0;
+
+// Minimal valid MP4 ftyp header for fast container probe benchmark.
+const sample_mp4 = [_]u8{
+    0x00, 0x00, 0x00, 0x14, 'f',  't',  'y',  'p',
+    'i',  's',  'o',  'm',  0x00, 0x00, 0x02, 0x00,
+    'i',  's',  'o',  'm',
+};
 
 fn benchYuv420ToRgb() void {
     const conv = video.yuv_rgb.Conversion.init(.bt709, .limited);
@@ -30,18 +49,96 @@ fn benchYuv420ToRgb() void {
     sink +%= rgb_out[0];
 }
 
+fn benchRgbToYuv420() void {
+    const conv = video.yuv_rgb.Conversion.init(.bt709, .limited);
+    var y_row: usize = 0;
+    while (y_row < HEIGHT) : (y_row += 1) {
+        var x: usize = 0;
+        while (x < WIDTH) : (x += 1) {
+            const idx = (y_row * WIDTH + x) * 3;
+            y_plane[y_row * WIDTH + x] = conv.luma(rgb_out[idx], rgb_out[idx + 1], rgb_out[idx + 2]);
+        }
+    }
+    var row: usize = 0;
+    while (row < HEIGHT) : (row += 2) {
+        var col: usize = 0;
+        while (col < WIDTH) : (col += 2) {
+            const idx0 = (row * WIDTH + col) * 3;
+            const idx1 = (row * WIDTH + col + 1) * 3;
+            const uv = conv.chromaPair(
+                .{ rgb_out[idx0], rgb_out[idx0 + 1], rgb_out[idx0 + 2] },
+                .{ rgb_out[idx1], rgb_out[idx1 + 1], rgb_out[idx1 + 2] },
+            );
+            const uv_idx = (row >> 1) * (WIDTH / 2) + (col >> 1);
+            u_plane[uv_idx] = uv[0];
+            v_plane[uv_idx] = uv[1];
+        }
+    }
+    sink +%= y_plane[0] +% u_plane[0];
+}
+
+fn benchScaleBilinear() void {
+    const filter = video.ScaleFilter.init(bench_alloc, SCALE_DST_W, SCALE_DST_H, .bilinear);
+    var dst = filter.apply(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
+fn benchMjpegEncode() void {
+    const enc = video.MjpegEncoder.init(bench_alloc, .{ .quality = 85, .chroma_subsampling = .yuv420 });
+    const bytes = enc.encodeRgb24(&mjpeg_rgb, MJPEG_W, MJPEG_H) catch return;
+    defer bench_alloc.free(bytes);
+    sink +%= bytes.len;
+}
+
+fn benchMjpegDecode() void {
+    var dec = video.MjpegDecoder.init(bench_alloc);
+    const pixels = dec.decodeFrame(mjpeg_encoded) catch return;
+    defer bench_alloc.free(pixels);
+    sink +%= pixels[0];
+}
+
+fn benchProbeMp4() void {
+    const fmt = video.probe.detectFormat(&sample_mp4);
+    sink +%= @backingInt(fmt);
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
     if (std.fs.path.dirname(out_path)) |dir| try std.Io.Dir.cwd().createDirPath(init.io, dir);
 
+    bench_alloc = init.gpa;
     @memset(&y_plane, 128);
     @memset(&u_plane, 110);
     @memset(&v_plane, 150);
+    for (0..WIDTH * HEIGHT) |i| {
+        rgb_out[i * 3] = @truncate(i);
+        rgb_out[i * 3 + 1] = @truncate(i >> 2);
+        rgb_out[i * 3 + 2] = @truncate(i >> 4);
+    }
+    for (0..MJPEG_W * MJPEG_H) |i| {
+        mjpeg_rgb[i * 3] = @truncate(i);
+        mjpeg_rgb[i * 3 + 1] = @truncate(i >> 1);
+        mjpeg_rgb[i * 3 + 2] = 128;
+    }
+
+    const enc = video.MjpegEncoder.init(bench_alloc, .{ .quality = 85, .chroma_subsampling = .yuv420 });
+    mjpeg_encoded = try enc.encodeRgb24(&mjpeg_rgb, MJPEG_W, MJPEG_H);
+    defer bench_alloc.free(mjpeg_encoded);
+
+    scale_src_frame = try video.VideoFrame.init(bench_alloc, SCALE_SRC_W, SCALE_SRC_H, .rgba32);
+    defer scale_src_frame.deinit();
+    @memset(scale_src_frame.data, 160);
 
     var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
     defer suite.deinit();
     try suite.add("yuv420p->rgb24 640x360 BT.709", benchYuv420ToRgb);
+    try suite.add("rgb24->yuv420p 640x360 BT.709", benchRgbToYuv420);
+    try suite.add("scale bilinear 320x180->160x90 RGBA", benchScaleBilinear);
+    try suite.add("mjpeg encode 320x240 q85", benchMjpegEncode);
+    try suite.add("mjpeg decode 320x240", benchMjpegDecode);
+    try suite.add("probe mp4 header", benchProbeMp4);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

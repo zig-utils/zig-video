@@ -275,7 +275,7 @@ pub const Playlist = struct {
                 if (pending_program_date_time) |old| self.allocator.free(old);
                 pending_program_date_time = new_pdt;
             } else if (trimmed[0] != '#') {
-                // Segment URI — deep-copy active encryption key so each Segment
+                // Segment URI: deep-copy active encryption key so each Segment
                 // owns its allocations independently of self.current_key and siblings.
                 const seg_uri = try self.allocator.dupe(u8, trimmed);
                 errdefer self.allocator.free(seg_uri);
