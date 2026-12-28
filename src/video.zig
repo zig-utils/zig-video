@@ -208,6 +208,7 @@ pub const WebmTrackInfo = webm.TrackInfo;
 pub const WebmSegmentInfo = webm.SegmentInfo;
 pub const WebmCuePoint = webm.CuePoint;
 pub const WebmCodecId = webm.CodecId;
+pub const WebmPacket = webm.WebmPacket;
 pub const isWebm = webm.isWebm;
 pub const isMatroska = webm.isMatroska;
 
@@ -223,6 +224,7 @@ pub const isOgg = ogg.isOgg;
 pub const mpegts = @import("containers/mpegts.zig");
 pub const MpegTsReader = mpegts.TsReader;
 pub const MpegTsMuxer = mpegts.TsMuxer;
+pub const MpegTsPesPacket = mpegts.PesPacket;
 pub const MpegTsPacketHeader = mpegts.TsPacketHeader;
 pub const MpegTsStreamType = mpegts.StreamType;
 pub const MpegTsPatEntry = mpegts.PatEntry;
@@ -263,6 +265,7 @@ pub const avi = @import("containers/avi.zig");
 pub const Avi = avi.Avi;
 pub const AviReader = avi.AviReader;
 pub const AviWriter = avi.AviWriter;
+pub const AviPacket = avi.AviPacket;
 pub const isAvi = avi.isAvi;
 
 pub const mjpeg_stream = @import("containers/mjpeg_stream.zig");

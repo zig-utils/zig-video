@@ -239,6 +239,24 @@ pub const Pmt = struct {
 };
 
 // ============================================================================
+// PES Packet (Demuxed Elementary Stream Access Unit)
+// ============================================================================
+
+pub const PesPacket = struct {
+    pid: u16,
+    stream_id: u8,
+    stream_type: StreamType,
+    pts: ?u64 = null,
+    dts: ?u64 = null,
+    random_access: bool = false,
+    data: []u8,
+
+    pub fn deinit(self: *PesPacket, allocator: Allocator) void {
+        allocator.free(self.data);
+    }
+};
+
+// ============================================================================
 // MPEG-TS Reader
 // ============================================================================
 
@@ -472,11 +490,184 @@ pub const TsReader = struct {
         self.offset = saved;
 
         if (first_pcr != null and last_pcr != null) {
-            const pcr_diff = last_pcr.? - first_pcr.?;
+            const pcr_diff = last_pcr.? -| first_pcr.?;
             return pcr_diff / 27000; // PCR is 27MHz, convert to ms
         }
 
         return null;
+    }
+
+    const MAX_PES_BYTES: usize = 16 * 1024 * 1024;
+
+    const PendingPes = struct {
+        buf: std.ArrayList(u8) = .empty,
+        random_access: bool = false,
+
+        fn deinit(self: *PendingPes, allocator: Allocator) void {
+            self.buf.deinit(allocator);
+        }
+    };
+
+    /// Demux and reassemble all elementary stream PES packets across the transport stream.
+    /// Caller owns each returned `PesPacket` (`deinit` each item and the list).
+    pub fn readPesPackets(self: *TsReader, allocator: Allocator) !std.ArrayList(PesPacket) {
+        if (self.pat == null) {
+            self.parseTables() catch {};
+        }
+
+        var pid_types = std.AutoHashMap(u16, StreamType).init(allocator);
+        defer pid_types.deinit();
+        var pmt_pids = std.AutoHashMap(u16, void).init(allocator);
+        defer pmt_pids.deinit();
+
+        if (self.pat) |pat| {
+            for (pat.programs.items) |prog| {
+                if (prog.program_number != 0) {
+                    try pmt_pids.put(prog.pid, {});
+                }
+            }
+        }
+        var pmt_it = self.pmts.valueIterator();
+        while (pmt_it.next()) |pmt| {
+            for (pmt.streams.items) |es| {
+                try pid_types.put(es.pid, es.stream_type);
+            }
+        }
+
+        var pending = std.AutoHashMap(u16, PendingPes).init(allocator);
+        defer {
+            var it = pending.valueIterator();
+            while (it.next()) |p| p.deinit(allocator);
+            pending.deinit();
+        }
+
+        var out: std.ArrayList(PesPacket) = .empty;
+        errdefer {
+            for (out.items) |*pkt| pkt.deinit(allocator);
+            out.deinit(allocator);
+        }
+
+        const saved = self.offset;
+        defer self.offset = saved;
+        self.offset = 0;
+        self.findSync() catch return out;
+
+        while (self.nextPacket()) |pkt| {
+            const header = TsPacketHeader.parse(pkt[0..4]);
+            if (header.transport_error or !header.hasPayload()) continue;
+            if (header.pid == PID.PAT or header.pid == PID.CAT or header.pid == PID.TSDT or header.pid == PID.NULL) continue;
+            if (pmt_pids.contains(header.pid)) continue;
+
+            var payload_start: usize = 4;
+            var random_access = false;
+            if (header.hasAdaptationField()) {
+                const af_len = pkt[4];
+                if (af_len > 0 and 5 < TS_PACKET_SIZE) {
+                    random_access = (pkt[5] & 0x40) != 0;
+                }
+                payload_start = 5 + @as(usize, af_len);
+            }
+            if (payload_start >= TS_PACKET_SIZE) continue;
+            const payload = pkt[payload_start..TS_PACKET_SIZE];
+
+            if (header.payload_unit_start) {
+                if (pending.getPtr(header.pid)) |existing| {
+                    if (existing.buf.items.len > 0) {
+                        const st = pid_types.get(header.pid) orelse .unknown;
+                        if (try parsePesBuffer(allocator, header.pid, st, existing.buf.items, existing.random_access)) |parsed| {
+                            try out.append(allocator, parsed);
+                        }
+                        existing.buf.clearRetainingCapacity();
+                    }
+                    existing.random_access = random_access;
+                    try existing.buf.appendSlice(allocator, payload);
+                } else {
+                    var entry = PendingPes{ .random_access = random_access };
+                    errdefer entry.deinit(allocator);
+                    try entry.buf.appendSlice(allocator, payload);
+                    try pending.put(header.pid, entry);
+                }
+            } else if (pending.getPtr(header.pid)) |existing| {
+                if (existing.buf.items.len > 0 and existing.buf.items.len + payload.len <= MAX_PES_BYTES) {
+                    try existing.buf.appendSlice(allocator, payload);
+                }
+            }
+        }
+
+        // Flush remaining active PES buffers in deterministic PID order
+        var pids: std.ArrayList(u16) = .empty;
+        defer pids.deinit(allocator);
+        var key_it = pending.keyIterator();
+        while (key_it.next()) |k| try pids.append(allocator, k.*);
+        std.mem.sort(u16, pids.items, {}, std.sort.asc(u16));
+
+        for (pids.items) |pid| {
+            if (pending.getPtr(pid)) |existing| {
+                if (existing.buf.items.len > 0) {
+                    const st = pid_types.get(pid) orelse .unknown;
+                    if (try parsePesBuffer(allocator, pid, st, existing.buf.items, existing.random_access)) |parsed| {
+                        try out.append(allocator, parsed);
+                    }
+                }
+            }
+        }
+
+        return out;
+    }
+
+    fn decodePesTimestamp(bytes: *const [5]u8) u64 {
+        const p32_30: u64 = (bytes[0] >> 1) & 0x07;
+        const p29_22: u64 = bytes[1];
+        const p21_15: u64 = (bytes[2] >> 1) & 0x7F;
+        const p14_7: u64 = bytes[3];
+        const p6_0: u64 = (bytes[4] >> 1) & 0x7F;
+        return (p32_30 << 30) | (p29_22 << 22) | (p21_15 << 15) | (p14_7 << 7) | p6_0;
+    }
+
+    fn parsePesBuffer(
+        allocator: Allocator,
+        pid: u16,
+        stream_type: StreamType,
+        raw: []const u8,
+        random_access: bool,
+    ) !?PesPacket {
+        if (raw.len < 9) return null;
+        if (raw[0] != 0x00 or raw[1] != 0x00 or raw[2] != 0x01) return null;
+
+        const stream_id = raw[3];
+        const pes_len: usize = std.mem.readInt(u16, raw[4..6], .big);
+        if ((raw[6] & 0xC0) != 0x80) return null;
+
+        const pts_dts_flags = (raw[7] >> 6) & 0x03;
+        const hdr_data_len: usize = raw[8];
+        const payload_start = 9 + hdr_data_len;
+        if (payload_start > raw.len) return null;
+
+        var pts: ?u64 = null;
+        var dts: ?u64 = null;
+        if (pts_dts_flags == 2 and hdr_data_len >= 5) {
+            pts = decodePesTimestamp(raw[9..14]);
+        } else if (pts_dts_flags == 3 and hdr_data_len >= 10) {
+            pts = decodePesTimestamp(raw[9..14]);
+            dts = decodePesTimestamp(raw[14..19]);
+        }
+
+        const pes_end: usize = if (pes_len > 0)
+            @min(raw.len, 6 + pes_len)
+        else
+            raw.len;
+        if (pes_end < payload_start) return null;
+
+        const payload = try allocator.dupe(u8, raw[payload_start..pes_end]);
+        return PesPacket{
+            .pid = pid,
+            .stream_id = stream_id,
+            .stream_type = stream_type,
+            .pts = pts,
+            .dts = dts,
+            .random_access = random_access,
+            .data = payload,
+        };
     }
 };
 
@@ -723,6 +914,41 @@ test "TsMuxer round-trips PAT, PMT, and PES streams with TsReader" {
     try std.testing.expectEqual(@as(usize, 2), pmt.streams.items.len);
     try std.testing.expectEqual(StreamType.h264, pmt.streams.items[0].stream_type);
     try std.testing.expectEqual(StreamType.aac, pmt.streams.items[1].stream_type);
+
+    // Also test multi-packet PES reassembly (> 188 bytes) and exact PTS decoding
+    var large_nal: [600]u8 = undefined;
+    large_nal[0] = 0x00;
+    large_nal[1] = 0x00;
+    large_nal[2] = 0x00;
+    large_nal[3] = 0x01;
+    large_nal[4] = 0x65;
+    for (5..large_nal.len) |idx| large_nal[idx] = @truncate(idx * 7 + 3);
+    try muxer.writePes(vid_pid, 180_000, &large_nal);
+
+    var reader2 = try TsReader.init(muxer.getData(), allocator);
+    defer reader2.deinit();
+    var pes_list = try reader2.readPesPackets(allocator);
+    defer {
+        for (pes_list.items) |*p| p.deinit(allocator);
+        pes_list.deinit(allocator);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), pes_list.items.len);
+    // First video PES flushed when second video PES starts
+    try std.testing.expectEqual(vid_pid, pes_list.items[0].pid);
+    try std.testing.expectEqual(StreamType.h264, pes_list.items[0].stream_type);
+    try std.testing.expectEqual(@as(?u64, 90_000), pes_list.items[0].pts);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88 }, pes_list.items[0].data);
+
+    // Remaining video + audio PES flushed at EOF in PID order
+    try std.testing.expectEqual(vid_pid, pes_list.items[1].pid);
+    try std.testing.expectEqual(@as(?u64, 180_000), pes_list.items[1].pts);
+    try std.testing.expectEqualSlices(u8, &large_nal, pes_list.items[1].data);
+
+    try std.testing.expectEqual(aud_pid, pes_list.items[2].pid);
+    try std.testing.expectEqual(StreamType.aac, pes_list.items[2].stream_type);
+    try std.testing.expectEqual(@as(?u64, 90_000), pes_list.items[2].pts);
+    try std.testing.expectEqualSlices(u8, &.{ 0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC }, pes_list.items[2].data);
 }
 
 test "TS packet header parsing" {

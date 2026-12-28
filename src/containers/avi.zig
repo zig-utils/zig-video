@@ -111,6 +111,20 @@ pub const Avi = struct {
     };
 };
 
+pub const AviPacket = struct {
+    stream_index: u8,
+    kind: Kind,
+    chunk_id: [4]u8,
+    is_keyframe: bool,
+    data: []const u8,
+
+    pub const Kind = enum {
+        video,
+        audio,
+        other,
+    };
+};
+
 /// AVI file reader
 pub const AviReader = struct {
     allocator: std.mem.Allocator,
@@ -119,6 +133,7 @@ pub const AviReader = struct {
     video_streams: std.ArrayList(VideoStream),
     audio_streams: std.ArrayList(AudioStream),
     movi_offset: usize,
+    movi_end: usize,
     index_entries: std.ArrayList(Avi.IndexEntry),
 
     pub const VideoStream = struct {
@@ -141,6 +156,7 @@ pub const AviReader = struct {
             .video_streams = .empty,
             .audio_streams = .empty,
             .movi_offset = 0,
+            .movi_end = 0,
             .index_entries = .empty,
         };
         errdefer reader.deinit();
@@ -185,7 +201,10 @@ pub const AviReader = struct {
 
                         switch (list_type) {
                             .hdrl => try self.parseHdrl(list_data),
-                            .movi => self.movi_offset = offset + 4,
+                            .movi => {
+                                self.movi_offset = offset + 4;
+                                self.movi_end = offset + chunk_size;
+                            },
                             .strl => try self.parseStrl(list_data),
                             else => {},
                         }
@@ -338,6 +357,109 @@ pub const AviReader = struct {
             return self.audio_streams.items[index];
         }
         return null;
+    }
+
+    fn classifyChunkId(id: [4]u8) struct { stream_index: u8, kind: AviPacket.Kind } {
+        const d0: u8 = std.fmt.charToDigit(id[0], 16) catch 0;
+        const d1: u8 = std.fmt.charToDigit(id[1], 16) catch 0;
+        const stream_idx: u8 = d0 * 16 + d1;
+        const kind: AviPacket.Kind = if ((id[2] == 'd' and (id[3] == 'c' or id[3] == 'b')) or
+            (id[2] == 'D' and (id[3] == 'C' or id[3] == 'B')))
+            .video
+        else if ((id[2] == 'w' and id[3] == 'b') or (id[2] == 'W' and id[3] == 'B'))
+            .audio
+        else
+            .other;
+        return .{ .stream_index = stream_idx, .kind = kind };
+    }
+
+    /// Demux video and audio chunks from `idx1` + `movi` (or by scanning `movi` directly).
+    /// Returned packet payloads borrow slices directly from `self.data`.
+    pub fn readPackets(self: *const AviReader, allocator: std.mem.Allocator) !std.ArrayList(AviPacket) {
+        var packets: std.ArrayList(AviPacket) = .empty;
+        errdefer packets.deinit(allocator);
+
+        if (self.index_entries.items.len > 0 and self.movi_offset >= 4) {
+            const movi_list_fourcc = self.movi_offset - 4;
+            for (self.index_entries.items) |entry| {
+                const classified = classifyChunkId(entry.chunk_id);
+                if (classified.kind == .other) continue;
+
+                // Standard idx1 offsets are relative to the 'movi' FourCC; some files use absolute file offsets.
+                var header_off: ?usize = null;
+                if (std.math.add(usize, movi_list_fourcc, entry.offset)) |rel_off| {
+                    if (rel_off <= self.data.len and self.data.len - rel_off >= 8 and
+                        std.mem.eql(u8, self.data[rel_off..][0..4], &entry.chunk_id))
+                    {
+                        header_off = rel_off;
+                    }
+                } else |_| {}
+
+                if (header_off == null and entry.offset <= self.data.len and self.data.len - entry.offset >= 8 and
+                    std.mem.eql(u8, self.data[entry.offset..][0..4], &entry.chunk_id))
+                {
+                    header_off = entry.offset;
+                }
+
+                const off = header_off orelse continue;
+                const payload_start = off + 8;
+                const size: usize = entry.size;
+                if (payload_start > self.data.len or size > self.data.len - payload_start) continue;
+
+                try packets.append(allocator, .{
+                    .stream_index = classified.stream_index,
+                    .kind = classified.kind,
+                    .chunk_id = entry.chunk_id,
+                    .is_keyframe = (entry.flags & 0x10) != 0,
+                    .data = self.data[payload_start .. payload_start + size],
+                });
+            }
+            if (packets.items.len > 0) return packets;
+        }
+
+        // Fallback: sequentially scan chunks inside the 'movi' LIST
+        if (self.movi_offset > 0 and self.movi_offset < self.movi_end and self.movi_end <= self.data.len) {
+            try self.scanMoviRange(self.movi_offset, self.movi_end, allocator, &packets, 0);
+        }
+
+        return packets;
+    }
+
+    fn scanMoviRange(
+        self: *const AviReader,
+        start: usize,
+        end: usize,
+        allocator: std.mem.Allocator,
+        packets: *std.ArrayList(AviPacket),
+        depth: u8,
+    ) !void {
+        var pos = start;
+        while (pos <= end and end - pos >= 8) {
+            const id = self.data[pos..][0..4].*;
+            const sz: usize = std.mem.readInt(u32, self.data[pos + 4 ..][0..4], .little);
+            pos += 8;
+            if (sz > end - pos) break;
+
+            if (std.mem.eql(u8, &id, "LIST") and sz >= 4 and depth < 2) {
+                if (std.mem.eql(u8, self.data[pos..][0..4], "rec ")) {
+                    try self.scanMoviRange(pos + 4, pos + sz, allocator, packets, depth + 1);
+                }
+            } else {
+                const classified = classifyChunkId(id);
+                if (classified.kind != .other) {
+                    try packets.append(allocator, .{
+                        .stream_index = classified.stream_index,
+                        .kind = classified.kind,
+                        .chunk_id = id,
+                        .is_keyframe = true,
+                        .data = self.data[pos .. pos + sz],
+                    });
+                }
+            }
+
+            pos += sz;
+            if ((sz & 1) != 0 and pos < end) pos += 1;
+        }
     }
 };
 
@@ -717,4 +839,23 @@ test "AviWriter round-trips video and audio streams with AviReader" {
     try std.testing.expectEqualStrings("MJPG", &reader.video_streams.items[0].format.compression);
     try std.testing.expectEqual(@as(u32, 44_100), reader.audio_streams.items[0].format.samples_per_sec);
     try std.testing.expectEqual(@as(usize, 3), reader.index_entries.items.len);
+
+    // Demux packets via idx1 + movi
+    var pkts = try reader.readPackets(allocator);
+    defer pkts.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), pkts.items.len);
+    try std.testing.expectEqual(AviPacket.Kind.video, pkts.items[0].kind);
+    try std.testing.expect(pkts.items[0].is_keyframe);
+    try std.testing.expectEqualSlices(u8, &.{ 0xFF, 0xD8, 0xFF, 0xD9 }, pkts.items[0].data);
+    try std.testing.expectEqual(AviPacket.Kind.audio, pkts.items[1].kind);
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x02, 0x00 }, pkts.items[1].data);
+    try std.testing.expectEqual(AviPacket.Kind.video, pkts.items[2].kind);
+    try std.testing.expectEqualSlices(u8, &.{ 0xFF, 0xD8, 0x00, 0xFF, 0xD9 }, pkts.items[2].data);
+
+    // Also verify sequential movi fallback when idx1 is cleared
+    reader.index_entries.clearRetainingCapacity();
+    var fallback_pkts = try reader.readPackets(allocator);
+    defer fallback_pkts.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), fallback_pkts.items.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0xFF, 0xD8, 0x00, 0xFF, 0xD9 }, fallback_pkts.items[2].data);
 }

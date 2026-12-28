@@ -32,7 +32,11 @@ pub fn main(init: std.process.Init) !void {
             1 => {
                 if (video.WebmReader.init(a, slice)) |r| {
                     var reader = r;
-                    reader.deinit();
+                    defer reader.deinit();
+                    if (reader.readPackets(a)) |pkts| {
+                        var list = pkts;
+                        list.deinit(a);
+                    } else |_| {}
                 } else |_| {}
             },
             2 => {
@@ -47,12 +51,21 @@ pub fn main(init: std.process.Init) !void {
                     var reader = r;
                     defer reader.deinit();
                     reader.parseTables() catch {};
+                    if (reader.readPesPackets(a)) |pkts| {
+                        var list = pkts;
+                        for (list.items) |*p| p.deinit(a);
+                        list.deinit(a);
+                    } else |_| {}
                 } else |_| {}
             },
             4 => {
                 if (video.AviReader.init(a, slice)) |r| {
                     var reader = r;
-                    reader.deinit();
+                    defer reader.deinit();
+                    if (reader.readPackets(a)) |pkts| {
+                        var list = pkts;
+                        list.deinit(a);
+                    } else |_| {}
                 } else |_| {}
             },
             5 => {

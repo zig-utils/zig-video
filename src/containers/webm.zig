@@ -175,6 +175,8 @@ pub const CodecId = struct {
     pub const V_VP8 = "V_VP8";
     pub const V_VP9 = "V_VP9";
     pub const V_AV1 = "V_AV1";
+    pub const V_MPEG4_ISO_AVC = "V_MPEG4/ISO/AVC";
+    pub const V_MPEGH_ISO_HEVC = "V_MPEGH/ISO/HEVC";
 
     // Audio codecs
     pub const A_VORBIS = "A_VORBIS";
@@ -304,6 +306,24 @@ pub const CuePoint = struct {
     block_number: ?u64,
 };
 
+pub const WebmPacket = struct {
+    track_number: u64,
+    timestamp_ns: i64,
+    duration_ns: ?u64 = null,
+    is_keyframe: bool = false,
+    invisible: bool = false,
+    discardable: bool = false,
+    data: []const u8,
+
+    pub fn timestampMs(self: *const WebmPacket) i64 {
+        return @divTrunc(self.timestamp_ns, 1_000_000);
+    }
+
+    pub fn timestampUs(self: *const WebmPacket) i64 {
+        return @divTrunc(self.timestamp_ns, 1_000);
+    }
+};
+
 // ============================================================================
 // WebM Reader
 // ============================================================================
@@ -312,6 +332,7 @@ pub const WebmReader = struct {
     data: []const u8,
     pos: usize,
     segment_offset: u64,
+    segment_end: usize,
     segment_info: SegmentInfo,
     tracks: std.ArrayList(TrackInfo),
     cue_points: std.ArrayList(CuePoint),
@@ -324,6 +345,7 @@ pub const WebmReader = struct {
             .data = data,
             .pos = 0,
             .segment_offset = 0,
+            .segment_end = 0,
             .segment_info = SegmentInfo.init(allocator),
             .tracks = .empty,
             .cue_points = .empty,
@@ -373,6 +395,7 @@ pub const WebmReader = struct {
 
         // Parse segment contents
         const segment_end = try self.elementEndBounded(segment_element, self.data.len);
+        self.segment_end = segment_end;
 
         while (self.pos < segment_end) {
             const element = self.readElement() catch break;
@@ -885,6 +908,280 @@ pub const WebmReader = struct {
     pub fn getTimecodeScale(self: *const Self) u64 {
         return self.segment_info.timecode_scale;
     }
+
+    /// Demux all SimpleBlock and BlockGroup media frames across all Clusters.
+    /// Returned packet payloads borrow slices directly from `self.data`.
+    pub fn readPackets(self: *const Self, allocator: std.mem.Allocator) !std.ArrayList(WebmPacket) {
+        var packets: std.ArrayList(WebmPacket) = .empty;
+        errdefer packets.deinit(allocator);
+
+        if (self.segment_offset >= self.segment_end or self.segment_end > self.data.len) {
+            return packets;
+        }
+
+        var cursor = Self{
+            .data = self.data,
+            .pos = @intCast(self.segment_offset),
+            .segment_offset = self.segment_offset,
+            .segment_end = self.segment_end,
+            .segment_info = SegmentInfo.init(allocator),
+            .tracks = .empty,
+            .cue_points = .empty,
+            .allocator = allocator,
+        };
+        cursor.segment_info.timecode_scale = self.segment_info.timecode_scale;
+
+        while (cursor.pos < self.segment_end) {
+            const elem = cursor.readElement() catch break;
+            const elem_end = cursor.elementEndBounded(elem, self.segment_end) catch break;
+
+            if (elem.id == @backingInt(ElementId.cluster)) {
+                try cursor.parseClusterPackets(elem_end, allocator, &packets);
+            }
+            cursor.pos = elem_end;
+        }
+
+        return packets;
+    }
+
+    fn parseClusterPackets(
+        self: *Self,
+        cluster_end: usize,
+        allocator: std.mem.Allocator,
+        packets: *std.ArrayList(WebmPacket),
+    ) !void {
+        var cluster_timecode: u64 = 0;
+
+        while (self.pos < cluster_end) {
+            const elem = self.readElement() catch break;
+            const elem_end = self.elementEndBounded(elem, cluster_end) catch break;
+
+            switch (@as(ElementId, @fromBackingInt(@intCast(elem.id)))) {
+                .timestamp => {
+                    cluster_timecode = self.readUint(elem.size) catch break;
+                },
+                .simple_block => {
+                    const block_start: usize = @intCast(elem.data_offset);
+                    if (block_start <= elem_end and elem_end <= self.data.len) {
+                        try self.parseBlockData(
+                            self.data[block_start..elem_end],
+                            cluster_timecode,
+                            true,
+                            null,
+                            false,
+                            allocator,
+                            packets,
+                        );
+                    }
+                },
+                .block_group => {
+                    try self.parseBlockGroup(elem_end, cluster_timecode, allocator, packets);
+                },
+                else => {},
+            }
+            self.pos = elem_end;
+        }
+    }
+
+    fn parseBlockGroup(
+        self: *Self,
+        group_end: usize,
+        cluster_timecode: u64,
+        allocator: std.mem.Allocator,
+        packets: *std.ArrayList(WebmPacket),
+    ) !void {
+        var block_slice: ?[]const u8 = null;
+        var block_duration: ?u64 = null;
+        var has_reference = false;
+
+        while (self.pos < group_end) {
+            const elem = self.readElement() catch break;
+            const elem_end = self.elementEndBounded(elem, group_end) catch break;
+
+            switch (@as(ElementId, @fromBackingInt(@intCast(elem.id)))) {
+                .block => {
+                    const start: usize = @intCast(elem.data_offset);
+                    if (start <= elem_end and elem_end <= self.data.len) {
+                        block_slice = self.data[start..elem_end];
+                    }
+                },
+                .block_duration => {
+                    block_duration = self.readUint(elem.size) catch null;
+                },
+                .reference_block => {
+                    has_reference = true;
+                },
+                else => {},
+            }
+            self.pos = elem_end;
+        }
+
+        if (block_slice) |slice| {
+            const dur_ns: ?u64 = if (block_duration) |d|
+                @intCast(@min(@as(u128, d) * self.segment_info.timecode_scale, std.math.maxInt(u64)))
+            else
+                null;
+            try self.parseBlockData(
+                slice,
+                cluster_timecode,
+                false,
+                dur_ns,
+                !has_reference,
+                allocator,
+                packets,
+            );
+        }
+    }
+
+    fn parseBlockData(
+        self: *const Self,
+        block: []const u8,
+        cluster_timecode: u64,
+        is_simple_block: bool,
+        duration_ns: ?u64,
+        group_keyframe: bool,
+        allocator: std.mem.Allocator,
+        packets: *std.ArrayList(WebmPacket),
+    ) !void {
+        if (block.len < 4) return;
+        const first_byte = block[0];
+        if (first_byte == 0) return;
+        const track_len: u8 = @as(u8, @clz(first_byte)) + 1;
+        if (track_len > 8 or @as(usize, track_len) + 3 > block.len) return;
+
+        const mask: u8 = if (track_len == 8) 0 else @as(u8, 0xFF) >> @intCast(track_len);
+        var track_num: u64 = first_byte & mask;
+        for (1..track_len) |i| {
+            track_num = (track_num << 8) | block[i];
+        }
+
+        var pos: usize = track_len;
+        const rel_ts = std.mem.readInt(i16, block[pos..][0..2], .big);
+        pos += 2;
+        const flags = block[pos];
+        pos += 1;
+
+        const is_keyframe = if (is_simple_block) (flags & 0x80) != 0 else group_keyframe;
+        const invisible = (flags & 0x08) != 0;
+        const discardable = is_simple_block and (flags & 0x01) != 0;
+        const lacing: u2 = @truncate((flags >> 1) & 0x03);
+
+        const ts_ticks: i128 = @as(i128, cluster_timecode) + @as(i128, rel_ts);
+        const ts_ns_i128: i128 = ts_ticks * @as(i128, self.segment_info.timecode_scale);
+        const ts_ns: i64 = @intCast(std.math.clamp(ts_ns_i128, std.math.minInt(i64), std.math.maxInt(i64)));
+
+        if (lacing == 0) {
+            try packets.append(allocator, .{
+                .track_number = track_num,
+                .timestamp_ns = ts_ns,
+                .duration_ns = duration_ns,
+                .is_keyframe = is_keyframe,
+                .invisible = invisible,
+                .discardable = discardable,
+                .data = block[pos..],
+            });
+            return;
+        }
+
+        // Laced frames (Xiph=1, Fixed=2, EBML=3)
+        if (pos >= block.len) return;
+        const num_frames: usize = @as(usize, block[pos]) + 1;
+        pos += 1;
+
+        if (lacing == 2) {
+            // Fixed-size lacing
+            const rem = block.len - pos;
+            if (rem % num_frames != 0) return;
+            const frame_len = rem / num_frames;
+            for (0..num_frames) |fi| {
+                const start = pos + fi * frame_len;
+                try packets.append(allocator, .{
+                    .track_number = track_num,
+                    .timestamp_ns = ts_ns,
+                    .duration_ns = duration_ns,
+                    .is_keyframe = is_keyframe and fi == 0,
+                    .invisible = invisible,
+                    .discardable = discardable,
+                    .data = block[start .. start + frame_len],
+                });
+            }
+            return;
+        }
+
+        var sizes: [256]usize = undefined;
+        var sum_sizes: usize = 0;
+
+        if (lacing == 1) {
+            // Xiph lacing
+            for (0..num_frames - 1) |fi| {
+                var fsize: usize = 0;
+                while (true) {
+                    if (pos >= block.len) return;
+                    const b = block[pos];
+                    pos += 1;
+                    fsize = std.math.add(usize, fsize, b) catch return;
+                    if (b < 0xFF) break;
+                }
+                sizes[fi] = fsize;
+                sum_sizes = std.math.add(usize, sum_sizes, fsize) catch return;
+            }
+        } else {
+            // EBML lacing
+            if (pos >= block.len) return;
+            const first_vint = decodeDataVint(block[pos..]) orelse return;
+            pos += first_vint.len;
+            if (first_vint.value > block.len) return;
+            var prev_size: i64 = @intCast(first_vint.value);
+            sizes[0] = @intCast(first_vint.value);
+            sum_sizes = sizes[0];
+
+            for (1..num_frames - 1) |fi| {
+                if (pos >= block.len) return;
+                const dv = decodeDataVint(block[pos..]) orelse return;
+                pos += dv.len;
+                const bias: i64 = (@as(i64, 1) << @intCast(7 * @as(u6, @intCast(dv.len)) - 1)) - 1;
+                const signed_delta: i64 = @as(i64, @intCast(@min(dv.value, std.math.maxInt(i64)))) - bias;
+                const next_size = std.math.add(i64, prev_size, signed_delta) catch return;
+                if (next_size < 0) return;
+                prev_size = next_size;
+                const u_size: usize = std.math.cast(usize, next_size) orelse return;
+                sizes[fi] = u_size;
+                sum_sizes = std.math.add(usize, sum_sizes, u_size) catch return;
+            }
+        }
+
+        const rem_after_hdr = block.len - pos;
+        if (sum_sizes > rem_after_hdr) return;
+        sizes[num_frames - 1] = rem_after_hdr - sum_sizes;
+
+        var data_pos = pos;
+        for (0..num_frames) |fi| {
+            const flen = sizes[fi];
+            if (flen > block.len - data_pos) return;
+            try packets.append(allocator, .{
+                .track_number = track_num,
+                .timestamp_ns = ts_ns,
+                .duration_ns = duration_ns,
+                .is_keyframe = is_keyframe and fi == 0,
+                .invisible = invisible,
+                .discardable = discardable,
+                .data = block[data_pos .. data_pos + flen],
+            });
+            data_pos += flen;
+        }
+    }
+
+    fn decodeDataVint(buf: []const u8) ?struct { value: u64, len: usize } {
+        if (buf.len == 0 or buf[0] == 0) return null;
+        const length: u8 = @as(u8, @clz(buf[0])) + 1;
+        if (length > 8 or length > buf.len) return null;
+        const mask: u8 = if (length == 8) 0 else @as(u8, 0xFF) >> @intCast(length);
+        var val: u64 = buf[0] & mask;
+        for (1..length) |i| {
+            val = (val << 8) | buf[i];
+        }
+        return .{ .value = val, .len = length };
+    }
 };
 
 // ============================================================================
@@ -937,4 +1234,65 @@ test "SegmentInfo initialization" {
 test "CodecId constants" {
     try std.testing.expectEqualStrings("V_VP9", CodecId.V_VP9);
     try std.testing.expectEqualStrings("A_OPUS", CodecId.A_OPUS);
+}
+
+test "WebmReader demuxes SimpleBlock packets and laced blocks cleanly" {
+    const allocator = std.testing.allocator;
+    const mux_mod = @import("webm_muxer.zig");
+
+    var muxer = mux_mod.WebmMuxer.init(allocator, .webm);
+    defer muxer.deinit();
+
+    const v_track = try muxer.addVideoTrack(.{
+        .codec_id = CodecId.V_VP9,
+        .width = 640,
+        .height = 360,
+    });
+    const a_track = try muxer.addAudioTrack(.{
+        .codec_id = CodecId.A_OPUS,
+        .sample_rate = 48_000,
+        .channels = 2,
+    });
+
+    const v0 = [_]u8{ 0x82, 0x49, 0x83, 0x42, 0x00, 0x11 };
+    const a0 = [_]u8{ 0xF8, 0xFF, 0xFE, 0x01 };
+    const v1 = [_]u8{ 0x86, 0x00, 0x22, 0x33 };
+    try muxer.writePacket(v_track, 0, &v0, true);
+    try muxer.writePacket(a_track, 20, &a0, true);
+    try muxer.writePacket(v_track, 33, &v1, false);
+
+    const bytes = try muxer.finalize();
+    defer allocator.free(bytes);
+
+    var reader = try WebmReader.init(allocator, bytes);
+    defer reader.deinit();
+
+    var packets = try reader.readPackets(allocator);
+    defer packets.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 3), packets.items.len);
+    try std.testing.expectEqual(v_track, packets.items[0].track_number);
+    try std.testing.expectEqual(@as(i64, 0), packets.items[0].timestampMs());
+    try std.testing.expect(packets.items[0].is_keyframe);
+    try std.testing.expectEqualSlices(u8, &v0, packets.items[0].data);
+
+    try std.testing.expectEqual(a_track, packets.items[1].track_number);
+    try std.testing.expectEqual(@as(i64, 20), packets.items[1].timestampMs());
+    try std.testing.expectEqualSlices(u8, &a0, packets.items[1].data);
+
+    try std.testing.expectEqual(v_track, packets.items[2].track_number);
+    try std.testing.expectEqual(@as(i64, 33), packets.items[2].timestampMs());
+    try std.testing.expect(!packets.items[2].is_keyframe);
+    try std.testing.expectEqualSlices(u8, &v1, packets.items[2].data);
+
+    // Verify Xiph lacing splits frames accurately
+    var laced_pkts: std.ArrayList(WebmPacket) = .empty;
+    defer laced_pkts.deinit(allocator);
+    // Track 1 (0x81), rel_ts=10 (0x000A), flags=0x82 (keyframe + Xiph lacing), num_frames-1=1 (2 frames), size0=2, data="AB"+"CDE"
+    const xiph_block = [_]u8{ 0x81, 0x00, 0x0A, 0x82, 0x01, 0x02, 'A', 'B', 'C', 'D', 'E' };
+    try reader.parseBlockData(&xiph_block, 100, true, null, false, allocator, &laced_pkts);
+    try std.testing.expectEqual(@as(usize, 2), laced_pkts.items.len);
+    try std.testing.expectEqual(@as(i64, 110), laced_pkts.items[0].timestampMs());
+    try std.testing.expectEqualStrings("AB", laced_pkts.items[0].data);
+    try std.testing.expectEqualStrings("CDE", laced_pkts.items[1].data);
 }
