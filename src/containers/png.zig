@@ -143,11 +143,21 @@ pub fn crc32(data: []const u8) u32 {
 }
 
 pub fn adler32(data: []const u8) u32 {
+    const MOD_ADLER: u32 = 65521;
+    // Standard zlib NMAX: largest n such that 255*n*(n+1)/2 + (n+1)*(65520) <= 2^32 - 1.
+    const NMAX: usize = 5552;
     var s1: u32 = 1;
     var s2: u32 = 0;
-    for (data) |b| {
-        s1 = (s1 + b) % 65521;
-        s2 = (s2 + s1) % 65521;
+    var i: usize = 0;
+    while (i < data.len) {
+        const end = @min(data.len, i + NMAX);
+        for (data[i..end]) |b| {
+            s1 += b;
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+        i = end;
     }
     return (s2 << 16) | s1;
 }
@@ -176,6 +186,47 @@ const dist_extra = [_]u4{
 };
 const cl_order = [_]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
+const FixedCode = struct { code: u16, bits: u5 };
+
+const fixed_litlen_table: [288]FixedCode = blk: {
+    @setEvalBranchQuota(10000);
+    var t: [288]FixedCode = undefined;
+    for (0..288) |sym| {
+        const raw_code: u16 = if (sym <= 143)
+            @intCast(0x30 + sym)
+        else if (sym <= 255)
+            @intCast(0x190 + (sym - 144))
+        else if (sym <= 279)
+            @intCast(sym - 256)
+        else
+            @intCast(0xC0 + (sym - 280));
+        const bits: u5 = if (sym <= 143) 8 else if (sym <= 255) 9 else if (sym <= 279) 7 else 8;
+        var rev: u16 = 0;
+        var v = raw_code;
+        var b: u5 = 0;
+        while (b < bits) : (b += 1) {
+            rev = (rev << 1) | (v & 1);
+            v >>= 1;
+        }
+        t[sym] = .{ .code = rev, .bits = bits };
+    }
+    break :blk t;
+};
+
+const rev5_table: [32]u8 = blk: {
+    var t: [32]u8 = undefined;
+    for (0..32) |i| {
+        var rev: u8 = 0;
+        var v: u8 = @intCast(i);
+        for (0..5) |_| {
+            rev = (rev << 1) | (v & 1);
+            v >>= 1;
+        }
+        t[i] = rev;
+    }
+    break :blk t;
+};
+
 const LsbBitWriter = struct {
     allocator: Allocator,
     bytes: std.ArrayList(u8) = .empty,
@@ -197,27 +248,13 @@ const LsbBitWriter = struct {
         }
     }
 
-    fn writeReversedBits(self: *LsbBitWriter, val: u32, count: u5) !void {
-        var rev: u32 = 0;
-        var v = val;
-        var i: u5 = 0;
-        while (i < count) : (i += 1) {
-            rev = (rev << 1) | (v & 1);
-            v >>= 1;
-        }
-        try self.writeBits(rev, count);
+    fn writeFixedLitLen(self: *LsbBitWriter, sym: u16) !void {
+        const entry = fixed_litlen_table[sym];
+        try self.writeBits(entry.code, entry.bits);
     }
 
-    fn writeFixedLitLen(self: *LsbBitWriter, sym: u16) !void {
-        if (sym <= 143) {
-            try self.writeReversedBits(0x30 + sym, 8);
-        } else if (sym <= 255) {
-            try self.writeReversedBits(0x190 + (sym - 144), 9);
-        } else if (sym <= 279) {
-            try self.writeReversedBits(sym - 256, 7);
-        } else {
-            try self.writeReversedBits(0xC0 + (sym - 280), 8);
-        }
+    fn writeFixedDist(self: *LsbBitWriter, d_idx: usize) !void {
+        try self.writeBits(rev5_table[d_idx], 5);
     }
 
     fn flush(self: *LsbBitWriter) !void {
@@ -256,71 +293,111 @@ fn writeStoredZlib(allocator: Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Compress raw bytes into an RFC 1950 zlib stream using LZ77 + Fixed Huffman
-/// (automatically falling back to stored blocks if input is incompressible).
+fn lz77Hash(raw: []const u8, pos: usize) usize {
+    return ((@as(usize, raw[pos]) << 8) ^ (@as(usize, raw[pos + 1]) << 4) ^ @as(usize, raw[pos + 2])) & 4095;
+}
+
+const LzMatch = struct { len: usize, dist: usize };
+
+fn findBestMatch(raw: []const u8, pos: usize, head: []const i32, prev: []const i32) LzMatch {
+    const WINDOW_SIZE: usize = 32768;
+    const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+    const MAX_CHAIN: usize = 16;
+
+    if (pos + 3 > raw.len) return .{ .len = 0, .dist = 0 };
+    const max_l = @min(@as(usize, 258), raw.len - pos);
+    var best_len: usize = 2;
+    var best_dist: usize = 0;
+
+    var cur = head[lz77Hash(raw, pos)];
+    var steps: usize = 0;
+    while (cur >= 0 and steps < MAX_CHAIN) : (steps += 1) {
+        const cand: usize = @intCast(cur);
+        const dist = pos - cand;
+        if (dist == 0 or dist > WINDOW_SIZE) break;
+
+        if (raw[cand + best_len] == raw[pos + best_len] and raw[cand] == raw[pos]) {
+            var l: usize = 0;
+            while (l < max_l and raw[cand + l] == raw[pos + l]) : (l += 1) {}
+            if (l > best_len) {
+                best_len = l;
+                best_dist = dist;
+                if (best_len == max_l) break;
+            }
+        }
+        cur = prev[cand & WINDOW_MASK];
+    }
+
+    return if (best_len >= 3) .{ .len = best_len, .dist = best_dist } else .{ .len = 0, .dist = 0 };
+}
+
+/// Compress raw bytes into an RFC 1950 zlib stream using 32K hash-chain LZ77
+/// with 1-step lazy matching + Fixed Huffman (falling back to stored blocks).
 pub fn deflateZlib(allocator: Allocator, raw: []const u8) ![]u8 {
     if (raw.len < 16) return writeStoredZlib(allocator, raw);
 
     var bw = LsbBitWriter{ .allocator = allocator };
     defer bw.deinit();
 
+    try bw.bytes.ensureTotalCapacity(allocator, @min(raw.len, 65536));
     try bw.bytes.appendSlice(allocator, &.{ 0x78, 0x01 });
     // Single final Fixed-Huffman block: BFINAL=1, BTYPE=01
     try bw.writeBits(1, 1);
     try bw.writeBits(1, 2);
 
     const HASH_SIZE: usize = 4096;
+    const WINDOW_SIZE: usize = 32768;
+    const WINDOW_MASK: usize = WINDOW_SIZE - 1;
     var head = try allocator.alloc(i32, HASH_SIZE);
     defer allocator.free(head);
+    var prev = try allocator.alloc(i32, WINDOW_SIZE);
+    defer allocator.free(prev);
     @memset(head, -1);
+    @memset(prev, -1);
 
     var pos: usize = 0;
     while (pos < raw.len) {
-        var match_len: usize = 0;
-        var match_dist: usize = 0;
+        var match = findBestMatch(raw, pos, head, prev);
 
         if (pos + 3 <= raw.len) {
-            const h: usize = ((@as(usize, raw[pos]) << 8) ^ (@as(usize, raw[pos + 1]) << 4) ^ @as(usize, raw[pos + 2])) & (HASH_SIZE - 1);
-            const prev_i = head[h];
+            const h = lz77Hash(raw, pos);
+            prev[pos & WINDOW_MASK] = head[h];
             head[h] = @intCast(pos);
+        }
 
-            if (prev_i >= 0) {
-                const prev: usize = @intCast(prev_i);
-                const dist = pos - prev;
-                if (dist > 0 and dist <= 32768) {
-                    const max_l = @min(@as(usize, 258), raw.len - pos);
-                    var l: usize = 0;
-                    while (l < max_l and raw[prev + l] == raw[pos + l]) : (l += 1) {}
-                    if (l >= 3) {
-                        match_len = l;
-                        match_dist = dist;
-                    }
-                }
+        // 1-step lazy matching: defer short match if next byte starts a strictly longer match.
+        if (match.len >= 3 and match.len < 32 and pos + 4 <= raw.len) {
+            const next_match = findBestMatch(raw, pos + 1, head, prev);
+            if (next_match.len > match.len + 1) {
+                try bw.writeFixedLitLen(raw[pos]);
+                pos += 1;
+                const h1 = lz77Hash(raw, pos);
+                prev[pos & WINDOW_MASK] = head[h1];
+                head[h1] = @intCast(pos);
+                match = next_match;
             }
         }
 
-        if (match_len >= 3) {
-            // Find length code (257..285)
+        if (match.len >= 3) {
             var l_idx: usize = 0;
-            while (l_idx + 1 < len_base.len and len_base[l_idx + 1] <= match_len) : (l_idx += 1) {}
+            while (l_idx + 1 < len_base.len and len_base[l_idx + 1] <= match.len) : (l_idx += 1) {}
             try bw.writeFixedLitLen(@intCast(257 + l_idx));
             if (len_extra[l_idx] > 0) {
-                try bw.writeBits(@intCast(match_len - len_base[l_idx]), len_extra[l_idx]);
+                try bw.writeBits(@intCast(match.len - len_base[l_idx]), len_extra[l_idx]);
             }
 
-            // Find distance code (0..29)
             var d_idx: usize = 0;
-            while (d_idx + 1 < dist_base.len and dist_base[d_idx + 1] <= match_dist) : (d_idx += 1) {}
-            try bw.writeReversedBits(@intCast(d_idx), 5);
+            while (d_idx + 1 < dist_base.len and dist_base[d_idx + 1] <= match.dist) : (d_idx += 1) {}
+            try bw.writeFixedDist(d_idx);
             if (dist_extra[d_idx] > 0) {
-                try bw.writeBits(@intCast(match_dist - dist_base[d_idx]), dist_extra[d_idx]);
+                try bw.writeBits(@intCast(match.dist - dist_base[d_idx]), dist_extra[d_idx]);
             }
 
-            // Insert skipped positions into hash table for better chaining
-            const end_pos = pos + match_len;
+            const end_pos = pos + match.len;
             var k = pos + 1;
             while (k < end_pos and k + 3 <= raw.len) : (k += 1) {
-                const hk: usize = ((@as(usize, raw[k]) << 8) ^ (@as(usize, raw[k + 1]) << 4) ^ @as(usize, raw[k + 2])) & (HASH_SIZE - 1);
+                const hk = lz77Hash(raw, k);
+                prev[k & WINDOW_MASK] = head[hk];
                 head[hk] = @intCast(k);
             }
             pos = end_pos;
@@ -605,31 +682,62 @@ fn encodeInternal(allocator: Allocator, pixels: []const u8, width: u32, height: 
     const filtered = try allocator.alloc(u8, filtered_len);
     defer allocator.free(filtered);
 
-    // Pick Sub (1) vs None (0) filter per row by minimum sum of abs signed residuals
+    // Reusable 4-filter scratch buffer (Sub=1, Up=2, Average=3, Paeth=4)
+    const scratch = try allocator.alloc(u8, row_bytes * 4);
+    defer allocator.free(scratch);
+    const sub_buf = scratch[0..row_bytes];
+    const up_buf = scratch[row_bytes .. row_bytes * 2];
+    const avg_buf = scratch[row_bytes * 2 .. row_bytes * 3];
+    const paeth_buf = scratch[row_bytes * 3 .. row_bytes * 4];
+
+    // Adaptive scanline filter selection (None/Sub/Up/Average/Paeth by minimum SAD)
     for (0..height) |y| {
         const src_row = pixels[y * row_bytes .. (y + 1) * row_bytes];
+        const prev_row: ?[]const u8 = if (y > 0) pixels[(y - 1) * row_bytes .. y * row_bytes] else null;
         const dst_row = filtered[y * (row_bytes + 1) .. (y + 1) * (row_bytes + 1)];
 
-        var score_none: u64 = 0;
-        var score_sub: u64 = 0;
+        var scores: [5]u64 = @splat(0);
         for (0..row_bytes) |x| {
             const cur = src_row[x];
-            const left: u8 = if (x >= bpp) src_row[x - bpp] else 0;
-            const diff: u8 = cur -% left;
-            score_none += @abs(@as(i16, @as(i8, @bitCast(cur))));
-            score_sub += @abs(@as(i16, @as(i8, @bitCast(diff))));
+            const a: u8 = if (x >= bpp) src_row[x - bpp] else 0;
+            const b: u8 = if (prev_row) |pr| pr[x] else 0;
+            const c: u8 = if (prev_row) |pr| (if (x >= bpp) pr[x - bpp] else 0) else 0;
+
+            const d_sub: u8 = cur -% a;
+            const d_up: u8 = cur -% b;
+            const d_avg: u8 = cur -% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1));
+            const d_paeth: u8 = cur -% paethPredictor(a, b, c);
+
+            sub_buf[x] = d_sub;
+            up_buf[x] = d_up;
+            avg_buf[x] = d_avg;
+            paeth_buf[x] = d_paeth;
+
+            scores[0] += @abs(@as(i16, @as(i8, @bitCast(cur))));
+            scores[1] += @abs(@as(i16, @as(i8, @bitCast(d_sub))));
+            scores[2] += @abs(@as(i16, @as(i8, @bitCast(d_up))));
+            scores[3] += @abs(@as(i16, @as(i8, @bitCast(d_avg))));
+            scores[4] += @abs(@as(i16, @as(i8, @bitCast(d_paeth))));
         }
 
-        if (score_sub < score_none) {
-            dst_row[0] = 1; // Sub
-            for (0..row_bytes) |x| {
-                const left: u8 = if (x >= bpp) src_row[x - bpp] else 0;
-                dst_row[1 + x] = src_row[x] -% left;
+        var best_f: u8 = 0;
+        var best_score: u64 = scores[0];
+        for (1..5) |fi| {
+            if (scores[fi] < best_score) {
+                best_score = scores[fi];
+                best_f = @intCast(fi);
             }
-        } else {
-            dst_row[0] = 0; // None
-            @memcpy(dst_row[1..], src_row);
         }
+
+        dst_row[0] = best_f;
+        const chosen: []const u8 = switch (best_f) {
+            0 => src_row,
+            1 => sub_buf,
+            2 => up_buf,
+            3 => avg_buf,
+            else => paeth_buf,
+        };
+        @memcpy(dst_row[1..], chosen);
     }
 
     const compressed = try deflateZlib(allocator, filtered);
@@ -679,7 +787,9 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
-/// Decode an 8-bit non-interlaced PNG image (grayscale, RGB, palette, gray+alpha, RGBA).
+/// Decode an 8-bit or 16-bit non-interlaced PNG image (grayscale, RGB, palette,
+/// gray+alpha, RGBA, with optional tRNS transparency chunk). 16-bit channels are
+/// downsampled to 8-bit output.
 pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
     if (!isPng(data)) return VideoError.InvalidMagicBytes;
 
@@ -687,8 +797,10 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
     var has_ihdr = false;
     var width: u32 = 0;
     var height: u32 = 0;
+    var bit_depth: u8 = 8;
     var color_type: ColorType = .rgb;
     var palette: []const u8 = &.{};
+    var trns: []const u8 = &.{};
 
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(allocator);
@@ -711,14 +823,14 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
             if (chunk_len != 13) return VideoError.InvalidHeader;
             width = std.mem.readInt(u32, payload[0..4], .big);
             height = std.mem.readInt(u32, payload[4..8], .big);
-            const bit_depth = payload[8];
+            bit_depth = payload[8];
             const ct_raw = payload[9];
             const comp = payload[10];
             const filt = payload[11];
             const interlace = payload[12];
 
             if (width == 0 or height == 0 or width > 16384 or height > 16384) return VideoError.InvalidDimensions;
-            if (bit_depth != 8 or comp != 0 or filt != 0 or interlace != 0) return VideoError.UnsupportedFormat;
+            if (comp != 0 or filt != 0 or interlace != 0) return VideoError.UnsupportedFormat;
             color_type = switch (ct_raw) {
                 0 => .grayscale,
                 2 => .rgb,
@@ -727,10 +839,15 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
                 6 => .rgba,
                 else => return VideoError.UnsupportedFormat,
             };
+            if (bit_depth != 8 and !(bit_depth == 16 and color_type != .indexed)) {
+                return VideoError.UnsupportedFormat;
+            }
             has_ihdr = true;
         } else if (std.mem.eql(u8, chunk_type, "PLTE")) {
             if ((payload.len % 3) != 0) return VideoError.InvalidHeader;
             palette = payload;
+        } else if (std.mem.eql(u8, chunk_type, "tRNS")) {
+            trns = payload;
         } else if (std.mem.eql(u8, chunk_type, "IDAT")) {
             if (idat.items.len + payload.len > MAX_IDAT_BYTES) return VideoError.BufferTooSmall;
             try idat.appendSlice(allocator, payload);
@@ -743,12 +860,14 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
 
     if (!has_ihdr or idat.items.len == 0) return VideoError.InvalidHeader;
 
-    const raw_bpp: usize = switch (color_type) {
+    const base_channels: usize = switch (color_type) {
         .grayscale, .indexed => 1,
         .grayscale_alpha => 2,
         .rgb => 3,
         .rgba => 4,
     };
+    const bytes_per_sample: usize = if (bit_depth == 16) 2 else 1;
+    const raw_bpp: usize = base_channels * bytes_per_sample;
     const row_bytes = std.math.mul(usize, width, raw_bpp) catch return VideoError.InvalidDimensions;
     const expected_inflated = std.math.mul(usize, row_bytes + 1, height) catch return VideoError.InvalidDimensions;
     if (expected_inflated > 64 * 1024 * 1024) return VideoError.InvalidDimensions;
@@ -800,13 +919,36 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
         }
     }
 
-    // Expand indexed PLTE images into RGB24
+    const px_count = @as(usize, width) * @as(usize, height);
+
+    // Expand indexed PLTE images (into RGBA32 when tRNS is present, RGB24 otherwise)
     if (color_type == .indexed) {
         if (palette.len < 3) return VideoError.InvalidHeader;
-        const px_count = @as(usize, width) * @as(usize, height);
+        const pal_entries = palette.len / 3;
+        if (trns.len > 0) {
+            if (trns.len > 256) return VideoError.InvalidHeader;
+            const rgba = try allocator.alloc(u8, px_count * 4);
+            errdefer allocator.free(rgba);
+            for (0..px_count) |i| {
+                const idx: usize = raw_pixels[i];
+                if (idx >= pal_entries) return VideoError.CorruptFrame;
+                rgba[i * 4] = palette[idx * 3];
+                rgba[i * 4 + 1] = palette[idx * 3 + 1];
+                rgba[i * 4 + 2] = palette[idx * 3 + 2];
+                rgba[i * 4 + 3] = if (idx < trns.len) trns[idx] else 255;
+            }
+            allocator.free(raw_pixels);
+            return .{
+                .width = width,
+                .height = height,
+                .color_type = .rgba,
+                .channels = 4,
+                .pixels = rgba,
+                .allocator = allocator,
+            };
+        }
         const rgb = try allocator.alloc(u8, px_count * 3);
         errdefer allocator.free(rgb);
-        const pal_entries = palette.len / 3;
         for (0..px_count) |i| {
             const idx: usize = raw_pixels[i];
             if (idx >= pal_entries) return VideoError.CorruptFrame;
@@ -825,11 +967,99 @@ pub fn decode(allocator: Allocator, data: []const u8) !DecodedPng {
         };
     }
 
+    // Apply grayscale tRNS transparency key (expands to grayscale+alpha)
+    if (color_type == .grayscale and trns.len > 0) {
+        if (trns.len != 2) return VideoError.InvalidHeader;
+        const key16 = std.mem.readInt(u16, trns[0..2], .big);
+        const ga = try allocator.alloc(u8, px_count * 2);
+        errdefer allocator.free(ga);
+        if (bit_depth == 16) {
+            for (0..px_count) |i| {
+                const sample16 = std.mem.readInt(u16, raw_pixels[i * 2 ..][0..2], .big);
+                ga[i * 2] = raw_pixels[i * 2];
+                ga[i * 2 + 1] = if (sample16 == key16) 0 else 255;
+            }
+        } else {
+            for (0..px_count) |i| {
+                const g = raw_pixels[i];
+                ga[i * 2] = g;
+                ga[i * 2 + 1] = if (@as(u16, g) == key16) 0 else 255;
+            }
+        }
+        allocator.free(raw_pixels);
+        return .{
+            .width = width,
+            .height = height,
+            .color_type = .grayscale_alpha,
+            .channels = 2,
+            .pixels = ga,
+            .allocator = allocator,
+        };
+    }
+
+    // Apply RGB tRNS transparency key (expands to RGBA32)
+    if (color_type == .rgb and trns.len > 0) {
+        if (trns.len != 6) return VideoError.InvalidHeader;
+        const kr = std.mem.readInt(u16, trns[0..2], .big);
+        const kg = std.mem.readInt(u16, trns[2..4], .big);
+        const kb = std.mem.readInt(u16, trns[4..6], .big);
+        const rgba = try allocator.alloc(u8, px_count * 4);
+        errdefer allocator.free(rgba);
+        if (bit_depth == 16) {
+            for (0..px_count) |i| {
+                const sr = std.mem.readInt(u16, raw_pixels[i * 6 ..][0..2], .big);
+                const sg = std.mem.readInt(u16, raw_pixels[i * 6 + 2 ..][0..2], .big);
+                const sb = std.mem.readInt(u16, raw_pixels[i * 6 + 4 ..][0..2], .big);
+                rgba[i * 4] = raw_pixels[i * 6];
+                rgba[i * 4 + 1] = raw_pixels[i * 6 + 2];
+                rgba[i * 4 + 2] = raw_pixels[i * 6 + 4];
+                rgba[i * 4 + 3] = if (sr == kr and sg == kg and sb == kb) 0 else 255;
+            }
+        } else {
+            for (0..px_count) |i| {
+                const r = raw_pixels[i * 3];
+                const g = raw_pixels[i * 3 + 1];
+                const b = raw_pixels[i * 3 + 2];
+                rgba[i * 4] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = if (@as(u16, r) == kr and @as(u16, g) == kg and @as(u16, b) == kb) 0 else 255;
+            }
+        }
+        allocator.free(raw_pixels);
+        return .{
+            .width = width,
+            .height = height,
+            .color_type = .rgba,
+            .channels = 4,
+            .pixels = rgba,
+            .allocator = allocator,
+        };
+    }
+
+    // Downsample remaining 16-bit images to 8-bit by taking MSB of each big-endian channel
+    if (bit_depth == 16) {
+        const sample_count = px_count * base_channels;
+        const out8 = try allocator.alloc(u8, sample_count);
+        for (0..sample_count) |i| {
+            out8[i] = raw_pixels[i * 2];
+        }
+        allocator.free(raw_pixels);
+        return .{
+            .width = width,
+            .height = height,
+            .color_type = color_type,
+            .channels = @intCast(base_channels),
+            .pixels = out8,
+            .allocator = allocator,
+        };
+    }
+
     return .{
         .width = width,
         .height = height,
         .color_type = color_type,
-        .channels = @intCast(raw_bpp),
+        .channels = @intCast(base_channels),
         .pixels = raw_pixels,
         .allocator = allocator,
     };
@@ -887,4 +1117,98 @@ test "PNG pure-Zig RFC 2083 lossless round-trip across RGB24, RGBA32, Gray8, and
     defer allocator.free(bad);
     bad[bad.len - 13] ^= 0xFF;
     try std.testing.expectError(VideoError.CorruptFrame, decode(allocator, bad));
+}
+
+test "PNG 16-bit channel decoding and tRNS transparency across indexed, gray, and RGB" {
+    const allocator = std.testing.allocator;
+
+    // 1. 16-bit 2x1 RGB PNG with tRNS key matching pixel 0
+    {
+        var raw_scan = [_]u8{
+            0, // Filter None
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, // pixel 0 (matches tRNS -> alpha 0)
+            0xFE, 0xDC, 0x40, 0x00, 0x20, 0x10, // pixel 1 (opaque -> alpha 255)
+        };
+        const z = try deflateZlib(allocator, &raw_scan);
+        defer allocator.free(z);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, &PNG_SIGNATURE);
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], 2, .big);
+        std.mem.writeInt(u32, ihdr[4..8], 1, .big);
+        ihdr[8] = 16;
+        ihdr[9] = 2; // RGB
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        try appendChunk(allocator, &out, "IHDR", &ihdr);
+        const trns = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC };
+        try appendChunk(allocator, &out, "tRNS", &trns);
+        try appendChunk(allocator, &out, "IDAT", z);
+        try appendChunk(allocator, &out, "IEND", &.{});
+
+        var dec = try decode(allocator, out.items);
+        defer dec.deinit();
+        try std.testing.expectEqual(@as(u8, 4), dec.channels);
+        try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x56, 0x9A, 0x00, 0xFE, 0x40, 0x20, 0xFF }, dec.pixels);
+    }
+
+    // 2. Indexed PLTE + tRNS (2x1) -> RGBA32 with per-entry alpha
+    {
+        var raw_scan = [_]u8{ 0, 0, 1 };
+        const z = try deflateZlib(allocator, &raw_scan);
+        defer allocator.free(z);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, &PNG_SIGNATURE);
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], 2, .big);
+        std.mem.writeInt(u32, ihdr[4..8], 1, .big);
+        ihdr[8] = 8;
+        ihdr[9] = 3; // Indexed
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        try appendChunk(allocator, &out, "IHDR", &ihdr);
+        const plte = [_]u8{ 10, 20, 30, 200, 210, 220 };
+        const trns = [_]u8{64}; // entry 0 alpha=64, entry 1 defaults to 255
+        try appendChunk(allocator, &out, "PLTE", &plte);
+        try appendChunk(allocator, &out, "tRNS", &trns);
+        try appendChunk(allocator, &out, "IDAT", z);
+        try appendChunk(allocator, &out, "IEND", &.{});
+
+        var dec = try decode(allocator, out.items);
+        defer dec.deinit();
+        try std.testing.expectEqual(@as(u8, 4), dec.channels);
+        try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 64, 200, 210, 220, 255 }, dec.pixels);
+    }
+
+    // 3. 8-bit grayscale + tRNS -> Gray+Alpha
+    {
+        var raw_scan = [_]u8{ 0, 77, 128 };
+        const z = try deflateZlib(allocator, &raw_scan);
+        defer allocator.free(z);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, &PNG_SIGNATURE);
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], 2, .big);
+        std.mem.writeInt(u32, ihdr[4..8], 1, .big);
+        ihdr[8] = 8;
+        ihdr[9] = 0; // Grayscale
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        try appendChunk(allocator, &out, "IHDR", &ihdr);
+        const trns = [_]u8{ 0, 77 };
+        try appendChunk(allocator, &out, "tRNS", &trns);
+        try appendChunk(allocator, &out, "IDAT", z);
+        try appendChunk(allocator, &out, "IEND", &.{});
+
+        var dec = try decode(allocator, out.items);
+        defer dec.deinit();
+        try std.testing.expectEqual(@as(u8, 2), dec.channels);
+        try std.testing.expectEqualSlices(u8, &.{ 77, 0, 128, 255 }, dec.pixels);
+    }
 }

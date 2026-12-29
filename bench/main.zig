@@ -21,6 +21,8 @@ var yuv_dist_buf: [WIDTH * HEIGHT * 3 / 2]u8 = undefined;
 var rgb_out: [WIDTH * HEIGHT * 3]u8 = undefined;
 var mjpeg_rgb: [MJPEG_W * MJPEG_H * 3]u8 = undefined;
 var mjpeg_encoded: []u8 = &.{};
+var png_rgb_src: [SCALE_SRC_W * SCALE_SRC_H * 3]u8 = undefined;
+var png_encoded: []u8 = &.{};
 var webm_fixture: []u8 = &.{};
 var mp4_fixture: []u8 = &.{};
 var ts_fixture: []u8 = &.{};
@@ -117,6 +119,18 @@ fn benchMjpegDecode() void {
     const pixels = dec.decodeFrame(mjpeg_encoded) catch return;
     defer bench_alloc.free(pixels);
     sink +%= pixels[0];
+}
+
+fn benchPngEncode() void {
+    const out = video.encodePngRgb24(bench_alloc, &png_rgb_src, SCALE_SRC_W, SCALE_SRC_H) catch return;
+    defer bench_alloc.free(out);
+    sink +%= out.len;
+}
+
+fn benchPngDecode() void {
+    var dec = video.decodePng(bench_alloc, png_encoded) catch return;
+    defer dec.deinit();
+    sink +%= dec.pixels[0];
 }
 
 fn benchProbeMp4() void {
@@ -219,6 +233,17 @@ pub fn main(init: std.process.Init) !void {
     mjpeg_encoded = try enc.encodeRgb24(&mjpeg_rgb, MJPEG_W, MJPEG_H);
     defer bench_alloc.free(mjpeg_encoded);
 
+    for (0..SCALE_SRC_H) |y| {
+        for (0..SCALE_SRC_W) |x| {
+            const o = (y * SCALE_SRC_W + x) * 3;
+            png_rgb_src[o] = @truncate(x * 2 + y);
+            png_rgb_src[o + 1] = @truncate(y * 3 + (x >> 1));
+            png_rgb_src[o + 2] = @truncate((x ^ y) & 0xF0);
+        }
+    }
+    png_encoded = try video.encodePngRgb24(bench_alloc, &png_rgb_src, SCALE_SRC_W, SCALE_SRC_H);
+    defer bench_alloc.free(png_encoded);
+
     scale_src_frame = try video.VideoFrame.init(bench_alloc, SCALE_SRC_W, SCALE_SRC_H, .rgba32);
     defer scale_src_frame.deinit();
     @memset(scale_src_frame.data, 160);
@@ -291,6 +316,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("gaussian blur 5x5 320x180 RGBA", benchGaussianBlur5x5);
     try suite.add("mjpeg encode 320x240 q85", benchMjpegEncode);
     try suite.add("mjpeg decode 320x240", benchMjpegDecode);
+    try suite.add("png encode 320x180 RGB24", benchPngEncode);
+    try suite.add("png decode 320x180 RGB24", benchPngDecode);
     try suite.add("probe mp4 header", benchProbeMp4);
     try suite.add("webm demux 30 packets", benchWebmDemux);
     try suite.add("mpegts pes demux 20 frames", benchTsPesDemux);
