@@ -78,6 +78,15 @@ pub fn main(init: std.process.Init) !void {
                     var reader = r;
                     reader.deinit();
                 } else |_| {}
+                if (video.decodePng(a, slice)) |p| {
+                    var img = p;
+                    img.deinit();
+                } else |_| {}
+                if (video.extractThumbnailsFromMemory(a, slice, 2, .{})) |ts| {
+                    var list = ts;
+                    for (list.items) |*t| t.deinit();
+                    list.deinit(a);
+                } else |_| {}
             },
             6 => {
                 var nal_it = video.H264NalIterator.init(slice);

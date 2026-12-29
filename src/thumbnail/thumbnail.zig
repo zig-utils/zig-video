@@ -4,6 +4,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const png = @import("../containers/png.zig");
+const mjpeg = @import("../codecs/video/mjpeg.zig");
+const gif = @import("../containers/gif.zig");
+const avi = @import("../containers/avi.zig");
+const mp4 = @import("../containers/mp4.zig");
+const source_mod = @import("../io/source.zig");
+const probe = @import("../util/probe.zig");
 
 // ============================================================================
 // Thumbnail Extraction
@@ -96,7 +103,76 @@ pub const ExtractedFrame = struct {
         self.width = new_width;
         self.height = new_height;
     }
+
+    /// Encode this RGB24 frame as PNG, JPEG, or uncompressed 24-bit BMP.
+    pub fn encode(self: *const ExtractedFrame, format: ThumbnailFormat, quality: u8) ![]u8 {
+        return encodeRgb24Image(self.allocator, self.pixels, self.width, self.height, format, quality);
+    }
 };
+
+/// Encode tightly packed RGB24 pixels as PNG, Baseline JPEG, or 24-bit BMP.
+pub fn encodeRgb24Image(
+    allocator: Allocator,
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    format: ThumbnailFormat,
+    quality: u8,
+) ![]u8 {
+    if (width == 0 or height == 0) return error.InvalidDimensions;
+    const needed = try checkedRgbSize(width, height);
+    if (pixels.len < needed) return error.BufferTooSmall;
+
+    return switch (format) {
+        .png => try png.encodeRgb24(allocator, pixels[0..needed], width, height),
+        .jpeg => blk: {
+            if (width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) return error.InvalidDimensions;
+            const enc = mjpeg.MjpegEncoder.init(allocator, .{
+                .quality = if (quality == 0) 85 else @min(quality, 100),
+                .chroma_subsampling = .yuv420,
+            });
+            break :blk try enc.encodeRgb24(pixels[0..needed], @intCast(width), @intCast(height));
+        },
+        .bmp => try encodeRgb24Bmp(allocator, pixels[0..needed], width, height),
+        .webp => error.UnsupportedFormat,
+    };
+}
+
+fn encodeRgb24Bmp(allocator: Allocator, pixels: []const u8, width: u32, height: u32) ![]u8 {
+    const row_raw = std.math.mul(usize, width, 3) catch return error.InvalidDimensions;
+    const row_padded = (row_raw + 3) & ~@as(usize, 3);
+    const img_size = std.math.mul(usize, row_padded, height) catch return error.InvalidDimensions;
+    const file_size = std.math.add(usize, 54, img_size) catch return error.InvalidDimensions;
+    if (file_size > std.math.maxInt(u32)) return error.InvalidDimensions;
+
+    const out = try allocator.alloc(u8, file_size);
+    @memset(out, 0);
+    // BITMAPFILEHEADER (14 bytes)
+    out[0] = 'B';
+    out[1] = 'M';
+    std.mem.writeInt(u32, out[2..6], @intCast(file_size), .little);
+    std.mem.writeInt(u32, out[10..14], 54, .little);
+    // BITMAPINFOHEADER (40 bytes)
+    std.mem.writeInt(u32, out[14..18], 40, .little);
+    std.mem.writeInt(i32, out[18..22], @intCast(width), .little);
+    std.mem.writeInt(i32, out[22..26], @intCast(height), .little);
+    std.mem.writeInt(u16, out[26..28], 1, .little); // planes
+    std.mem.writeInt(u16, out[28..30], 24, .little); // 24-bit BGR
+    std.mem.writeInt(u32, out[34..38], @intCast(img_size), .little);
+
+    // BMP rows are bottom-up BGR
+    for (0..height) |y| {
+        const src_y = height - 1 - y;
+        const dst_off = 54 + y * row_padded;
+        for (0..width) |x| {
+            const s = (src_y * width + x) * 3;
+            out[dst_off + x * 3] = pixels[s + 2];
+            out[dst_off + x * 3 + 1] = pixels[s + 1];
+            out[dst_off + x * 3 + 2] = pixels[s];
+        }
+    }
+    return out;
+}
 
 fn checkedRgbSize(width: u32, height: u32) !usize {
     const px = std.math.mul(usize, width, height) catch return error.InvalidDimensions;
@@ -337,7 +413,167 @@ pub const SpriteSheet = struct {
     pub fn deinit(self: *SpriteSheet) void {
         self.allocator.free(self.pixels);
     }
+
+    /// Encode this sprite sheet as PNG, Baseline JPEG, or 24-bit BMP.
+    pub fn encode(self: *const SpriteSheet, format: ThumbnailFormat, quality: u8) ![]u8 {
+        return encodeRgb24Image(self.allocator, self.pixels, self.width, self.height, format, quality);
+    }
 };
+
+/// Extract up to `count` evenly-spaced RGB24 thumbnails from GIF, MJPEG, AVI(MJPEG), or MP4(MJPEG) bytes.
+pub fn extractThumbnailsFromMemory(
+    allocator: Allocator,
+    input: []const u8,
+    count: u32,
+    options: ThumbnailOptions,
+) !std.ArrayList(ExtractedFrame) {
+    if (input.len == 0 or count == 0) return error.InvalidArgument;
+    const target_count: usize = @min(count, 256);
+
+    var result: std.ArrayList(ExtractedFrame) = .empty;
+    errdefer {
+        for (result.items) |*f| f.deinit();
+        result.deinit(allocator);
+    }
+
+    const fmt = probe.detectFormat(input);
+    switch (fmt) {
+        .gif => {
+            var reader = try gif.GifReader.init(allocator, input);
+            defer reader.deinit();
+            try reader.readFrames();
+            const total = reader.frames.items.len;
+            if (total == 0) return error.NoFrames;
+
+            const w: u32 = reader.header.width;
+            const h: u32 = reader.header.height;
+            const canvas_len = try checkedRgbSize(w, h);
+            const canvas = try allocator.alloc(u8, canvas_len);
+            defer allocator.free(canvas);
+            @memset(canvas, 0);
+
+            const n_take = @min(target_count, total);
+            var next_target: usize = 0;
+            for (0..total) |fi| {
+                try reader.renderFrameRgb24(fi, canvas);
+                const want_idx = if (n_take <= 1) 0 else (next_target * (total - 1)) / (n_take - 1);
+                if (fi == want_idx) {
+                    var ef = ExtractedFrame{
+                        .width = w,
+                        .height = h,
+                        .pixels = try allocator.dupe(u8, canvas),
+                        .pts = @intCast(fi),
+                        .allocator = allocator,
+                    };
+                    errdefer ef.deinit();
+                    if (options.max_width != null or options.max_height != null) {
+                        try ef.scale(options.max_width orelse w, options.max_height orelse h, options.preserve_aspect);
+                    }
+                    try result.append(allocator, ef);
+                    next_target += 1;
+                    if (next_target >= n_take) break;
+                }
+            }
+        },
+        .mjpeg => {
+            var dec = mjpeg.MjpegDecoder.init(allocator);
+            const px = try dec.decodeFrame(input);
+            errdefer allocator.free(px);
+            const info = dec.frame_info orelse return error.InvalidHeader;
+            var ef = ExtractedFrame{
+                .width = info.width,
+                .height = info.height,
+                .pixels = px,
+                .pts = 0,
+                .allocator = allocator,
+            };
+            if (options.max_width != null or options.max_height != null) {
+                try ef.scale(options.max_width orelse ef.width, options.max_height orelse ef.height, options.preserve_aspect);
+            }
+            try result.append(allocator, ef);
+        },
+        .avi => {
+            var reader = try avi.AviReader.init(allocator, input);
+            defer reader.deinit();
+            var pkts = try reader.readPackets(allocator);
+            defer pkts.deinit(allocator);
+
+            var v_indices: std.ArrayList(usize) = .empty;
+            defer v_indices.deinit(allocator);
+            for (pkts.items, 0..) |pkt, idx| {
+                if (pkt.kind == .video and pkt.data.len >= 4) try v_indices.append(allocator, idx);
+            }
+            if (v_indices.items.len == 0) return error.NoFrames;
+
+            const n_take = @min(target_count, v_indices.items.len);
+            for (0..n_take) |k| {
+                const pos_idx = if (n_take <= 1) 0 else (k * (v_indices.items.len - 1)) / (n_take - 1);
+                const pkt = pkts.items[v_indices.items[pos_idx]];
+                var dec = mjpeg.MjpegDecoder.init(allocator);
+                const px = try dec.decodeFrame(pkt.data);
+                errdefer allocator.free(px);
+                const info = dec.frame_info orelse return error.InvalidHeader;
+                var ef = ExtractedFrame{
+                    .width = info.width,
+                    .height = info.height,
+                    .pixels = px,
+                    .pts = @intCast(pos_idx),
+                    .allocator = allocator,
+                };
+                if (options.max_width != null or options.max_height != null) {
+                    try ef.scale(options.max_width orelse ef.width, options.max_height orelse ef.height, options.preserve_aspect);
+                }
+                try result.append(allocator, ef);
+            }
+        },
+        .mp4, .mov => {
+            var buf_src = source_mod.BufferSource.init(input);
+            var src = buf_src.source();
+            var reader = mp4.Mp4Reader.init(allocator, &src);
+            defer reader.deinit();
+            try reader.parse();
+
+            var v_idx: ?usize = null;
+            for (reader.tracks.items, 0..) |t, i| {
+                if (t.info.track_type == .video and t.sample_table.total_samples > 0) {
+                    v_idx = i;
+                    break;
+                }
+            }
+            const ti = v_idx orelse return error.NoFrames;
+            const total = reader.tracks.items[ti].sample_table.total_samples;
+            const n_take = @min(target_count, total);
+
+            for (0..n_take) |k| {
+                const si: u32 = if (n_take <= 1) 0 else @intCast((k * (total - 1)) / (n_take - 1));
+                const sz = reader.tracks.items[ti].sample_table.getSampleSize(si) orelse return error.TruncatedData;
+                if (sz == 0 or sz > 32 * 1024 * 1024) return error.InvalidHeader;
+                const sample_buf = try allocator.alloc(u8, sz);
+                defer allocator.free(sample_buf);
+                _ = try reader.readSample(ti, si, sample_buf);
+
+                var dec = mjpeg.MjpegDecoder.init(allocator);
+                const px = try dec.decodeFrame(sample_buf);
+                errdefer allocator.free(px);
+                const info = dec.frame_info orelse return error.InvalidHeader;
+                var ef = ExtractedFrame{
+                    .width = info.width,
+                    .height = info.height,
+                    .pixels = px,
+                    .pts = @intCast(si),
+                    .allocator = allocator,
+                };
+                if (options.max_width != null or options.max_height != null) {
+                    try ef.scale(options.max_width orelse ef.width, options.max_height orelse ef.height, options.preserve_aspect);
+                }
+                try result.append(allocator, ef);
+            }
+        },
+        else => return error.UnsupportedFormat,
+    }
+
+    return result;
+}
 
 /// Create a sprite sheet from extracted frames
 pub fn createSpriteSheet(
@@ -460,4 +696,60 @@ test "Thumbnail helpers guard NaN, short planes, and invalid sprite sheet parame
     var frame = ExtractedFrame{ .width = 4, .height = 4, .pixels = px, .allocator = testing.allocator };
     defer frame.deinit();
     try testing.expectError(error.InvalidColumns, createSpriteSheet(&.{frame}, 0, testing.allocator));
+}
+
+test "extractThumbnailsFromMemory and sprite sheet encode to valid PNG, JPEG, and BMP" {
+    const allocator = std.testing.allocator;
+
+    // Create a 4-frame animated GIF with distinct solid colors
+    var gw = gif.GifWriter.init(allocator, 8, 8);
+    defer gw.deinit();
+    const colors = [_][3]u8{
+        .{ 220, 40, 40 },
+        .{ 40, 220, 40 },
+        .{ 40, 40, 220 },
+        .{ 220, 220, 40 },
+    };
+    var frame_rgb: [8 * 8 * 3]u8 = undefined;
+    for (colors) |c| {
+        for (0..8 * 8) |i| {
+            frame_rgb[i * 3] = c[0];
+            frame_rgb[i * 3 + 1] = c[1];
+            frame_rgb[i * 3 + 2] = c[2];
+        }
+        try gw.addFrame(&frame_rgb, 10);
+    }
+    const gif_bytes = try gw.write();
+    defer allocator.free(gif_bytes);
+
+    var thumbs = try extractThumbnailsFromMemory(allocator, gif_bytes, 4, .{});
+    defer {
+        for (thumbs.items) |*t| t.deinit();
+        thumbs.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 4), thumbs.items.len);
+
+    // Create a 2x2 sprite sheet (16x16) and encode to PNG, JPEG, and BMP
+    var sheet = try createSpriteSheet(thumbs.items, 2, allocator);
+    defer sheet.deinit();
+    try std.testing.expectEqual(@as(u32, 16), sheet.width);
+    try std.testing.expectEqual(@as(u32, 16), sheet.height);
+
+    const png_bytes = try sheet.encode(.png, 90);
+    defer allocator.free(png_bytes);
+    try std.testing.expect(png.isPng(png_bytes));
+    var dec_png = try png.decode(allocator, png_bytes);
+    defer dec_png.deinit();
+    try std.testing.expectEqual(@as(u32, 16), dec_png.width);
+    try std.testing.expectEqual(@as(u32, 16), dec_png.height);
+    try std.testing.expectEqualSlices(u8, sheet.pixels, dec_png.pixels);
+
+    const jpg_bytes = try sheet.encode(.jpeg, 90);
+    defer allocator.free(jpg_bytes);
+    try std.testing.expectEqual(@as(u8, 0xFF), jpg_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0xD8), jpg_bytes[1]);
+
+    const bmp_bytes = try sheet.encode(.bmp, 90);
+    defer allocator.free(bmp_bytes);
+    try std.testing.expectEqualSlices(u8, "BM", bmp_bytes[0..2]);
 }

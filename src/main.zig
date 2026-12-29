@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video thumb <input> <output.png|jpg|bmp> [--width W] [--height H] [--count N] [--grid COLS] [--quality Q]\n  zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -308,6 +308,80 @@ pub fn main(init: std.process.Init) !void {
             args[3],
             pipe.frames_processed,
             res.output_size_bytes,
+        });
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "thumb")) {
+        if (args.len < 4) {
+            try out.writeAll("zig-video thumb: usage: zig-video thumb <input> <output.png|jpg|bmp> [--width W] [--height H] [--count N] [--grid COLS] [--quality Q]\n");
+            try out.flush();
+            std.process.exit(2);
+        }
+        var max_w: ?u32 = null;
+        var max_h: ?u32 = null;
+        var count: u32 = 1;
+        var grid_cols: ?u32 = null;
+        var quality: u8 = 85;
+        var idx: usize = 4;
+        while (idx + 1 < args.len) : (idx += 1) {
+            const flag = args[idx];
+            if (std.mem.eql(u8, flag, "--width") or std.mem.eql(u8, flag, "-w")) {
+                max_w = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, flag, "--height") or std.mem.eql(u8, flag, "-h")) {
+                max_h = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, flag, "--count") or std.mem.eql(u8, flag, "-n")) {
+                count = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, flag, "--grid") or std.mem.eql(u8, flag, "-g")) {
+                grid_cols = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, flag, "--quality") or std.mem.eql(u8, flag, "-q")) {
+                quality = try std.fmt.parseInt(u8, args[idx + 1], 10);
+                idx += 1;
+            }
+        }
+        if (grid_cols != null and count == 1) count = 4;
+
+        const ext = std.fs.path.extension(args[3]);
+        const out_fmt: video.ThumbnailFormat = if (std.ascii.eqlIgnoreCase(ext, ".png"))
+            .png
+        else if (std.ascii.eqlIgnoreCase(ext, ".bmp"))
+            .bmp
+        else
+            .jpeg;
+
+        const input_bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(256 * 1024 * 1024));
+        defer gpa.free(input_bytes);
+
+        var thumbs = try video.extractThumbnailsFromMemory(gpa, input_bytes, count, .{
+            .format = out_fmt,
+            .quality = quality,
+            .max_width = max_w,
+            .max_height = max_h,
+        });
+        defer {
+            for (thumbs.items) |*t| t.deinit();
+            thumbs.deinit(gpa);
+        }
+        if (thumbs.items.len == 0) return error.NoFrames;
+
+        const encoded: []u8 = if (grid_cols) |cols| blk: {
+            var sheet = try video.createSpriteSheet(thumbs.items, cols, gpa);
+            defer sheet.deinit();
+            break :blk try sheet.encode(out_fmt, quality);
+        } else try thumbs.items[0].encode(out_fmt, quality);
+        defer gpa.free(encoded);
+
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = encoded });
+        try out.print("wrote thumbnail {s} -> {s} ({d} frames, {d} bytes)\n", .{
+            args[2],
+            args[3],
+            thumbs.items.len,
+            encoded.len,
         });
         try out.flush();
         return;

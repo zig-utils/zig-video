@@ -271,6 +271,15 @@ pub const GifWriter = gif.GifWriter;
 pub const isGif = gif.isGif;
 pub const palette_quantizer = @import("containers/palette_quantizer.zig");
 
+pub const png = @import("containers/png.zig");
+pub const DecodedPng = png.DecodedPng;
+pub const PngColorType = png.ColorType;
+pub const encodePngRgb24 = png.encodeRgb24;
+pub const encodePngRgba32 = png.encodeRgba32;
+pub const encodePngGray8 = png.encodeGray8;
+pub const decodePng = png.decode;
+pub const isPng = png.isPng;
+
 pub const avi = @import("containers/avi.zig");
 pub const Avi = avi.Avi;
 pub const AviReader = avi.AviReader;
@@ -548,6 +557,8 @@ pub const ThumbnailOptions = thumbnail.ThumbnailOptions;
 pub const ThumbnailFormat = thumbnail.ThumbnailFormat;
 pub const SpriteSheet = thumbnail.SpriteSheet;
 pub const createSpriteSheet = thumbnail.createSpriteSheet;
+pub const encodeRgb24Image = thumbnail.encodeRgb24Image;
+pub const extractThumbnailsFromMemory = thumbnail.extractThumbnailsFromMemory;
 
 pub const overlay = @import("overlay/overlay.zig");
 pub const TextOverlay = overlay.TextOverlay;
