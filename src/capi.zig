@@ -69,6 +69,15 @@ pub const CmafSummaryC = extern struct {
     audio_segments: u32 = 0,
 };
 
+pub const LoudnessC = extern struct {
+    integrated_lufs: f64 = -70.0,
+    momentary_lufs: f64 = -70.0,
+    short_term_lufs: f64 = -70.0,
+    loudness_range: f64 = 0.0,
+    true_peak_db: f64 = -std.math.inf(f64),
+    sample_peak_db: f64 = -std.math.inf(f64),
+};
+
 threadlocal var last_err_buf: [256]u8 = @splat(0);
 
 fn setLastError(msg: []const u8) void {
@@ -760,6 +769,47 @@ export fn zig_video_segment_cmaf_dir_v1(
     return .ok;
 }
 
+export fn zig_video_measure_loudness_i16_v1(
+    samples: ?[*]const i16,
+    sample_count: usize,
+    sample_rate: u32,
+    channels: u16,
+    out_loudness: ?*LoudnessC,
+) Status {
+    clearLastError();
+    const src = samples orelse return .invalid_argument;
+    const out = out_loudness orelse return .invalid_argument;
+    if (sample_count == 0 or sample_rate == 0 or channels == 0 or channels > 8) return .invalid_argument;
+    if ((sample_count % channels) != 0) return .invalid_argument;
+
+    var meter = video.LoudnessMeter.init(capiAllocator(), sample_rate, @intCast(channels)) catch |e| return mapError(e);
+    defer meter.deinit();
+
+    const ch: usize = channels;
+    var chunk: [4096]f64 = undefined;
+    const max_elems = (chunk.len / ch) * ch;
+    var offset: usize = 0;
+    while (offset < sample_count) {
+        const take = @min(max_elems, sample_count - offset);
+        for (0..take) |i| {
+            chunk[i] = @as(f64, @floatFromInt(src[offset + i])) / 32768.0;
+        }
+        meter.process(chunk[0..take]) catch |e| return mapError(e);
+        offset += take;
+    }
+
+    const res = meter.getResults();
+    out.* = .{
+        .integrated_lufs = res.integrated_lufs,
+        .momentary_lufs = res.momentary_lufs,
+        .short_term_lufs = res.short_term_lufs,
+        .loudness_range = res.loudness_range,
+        .true_peak_db = res.true_peak_db,
+        .sample_peak_db = res.sample_peak_db,
+    };
+    return .ok;
+}
+
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const packed_version = zig_video_version_v1();
     try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
@@ -895,6 +945,21 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     try std.testing.expectEqual(Status.ok, zig_video_segment_cmaf_dir_v1(mp4_in.ptr, mp4_in.len, seg_dir_z.ptr, 500, &summary));
     try std.testing.expectEqual(@as(u32, 2), summary.video_segments);
     try std.testing.expect(summary.total_bytes > 200);
+
+    // ITU-R BS.1770 loudness metering via C ABI (0.5s 1kHz stereo sine)
+    const n_frames: usize = 24_000;
+    const sine_pcm = try std.testing.allocator.alloc(i16, n_frames * 2);
+    defer std.testing.allocator.free(sine_pcm);
+    for (0..n_frames) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 48_000.0;
+        const v: i16 = @intFromFloat(@round(@sin(t * 1000.0 * 2.0 * std.math.pi) * 16000.0));
+        sine_pcm[i * 2] = v;
+        sine_pcm[i * 2 + 1] = v;
+    }
+    var loudness: LoudnessC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_measure_loudness_i16_v1(sine_pcm.ptr, sine_pcm.len, 48_000, 2, &loudness));
+    try std.testing.expect(loudness.integrated_lufs > -20.0 and loudness.integrated_lufs < -2.0);
+    try std.testing.expect(loudness.sample_peak_db > -7.0 and loudness.sample_peak_db < -5.5);
 }
 
 test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {

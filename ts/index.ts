@@ -132,6 +132,10 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_measure_loudness_i16_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u16, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_audio_i16_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
@@ -412,6 +416,48 @@ export function segmentCmafToDir(input: Uint8Array, outDir: string, targetDurati
   }
 }
 
+export interface LoudnessMetrics {
+  integratedLufs: number
+  momentaryLufs: number
+  shortTermLufs: number
+  loudnessRange: number
+  truePeakDb: number
+  samplePeakDb: number
+}
+
+export function measureLoudnessI16(samples: Int16Array, sampleRate: number, channels: number): LoudnessMetrics {
+  if (samples.length === 0) {
+    throw new RangeError('zig-video measureLoudnessI16: sample buffer must not be empty')
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new RangeError('zig-video measureLoudnessI16: sampleRate must be a positive integer')
+  }
+  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
+    throw new RangeError('zig-video measureLoudnessI16: invalid channel count for sample buffer')
+  }
+  const outBuf = new ArrayBuffer(48)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_measure_loudness_i16_v1(
+    ptr(samples),
+    samples.length,
+    sampleRate,
+    channels,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video measureLoudnessI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    integratedLufs: view.getFloat64(0, true),
+    momentaryLufs: view.getFloat64(8, true),
+    shortTermLufs: view.getFloat64(16, true),
+    loudnessRange: view.getFloat64(24, true),
+    truePeakDb: view.getFloat64(32, true),
+    samplePeakDb: view.getFloat64(40, true),
+  }
+}
+
 export function scaleRgba(
   srcRgba: Uint8Array,
   srcWidth: number,
@@ -669,5 +715,47 @@ export function segmentCmafToDir(input: Uint8Array, outDir: string, targetDurati
     durationMs: Number(view.getBigUint64(8, true)),
     videoSegments: view.getUint32(16, true),
     audioSegments: view.getUint32(20, true),
+  }
+}
+
+export interface LoudnessMetrics {
+  integratedLufs: number
+  momentaryLufs: number
+  shortTermLufs: number
+  loudnessRange: number
+  truePeakDb: number
+  samplePeakDb: number
+}
+
+export function measureLoudnessI16(samples: Int16Array, sampleRate: number, channels: number): LoudnessMetrics {
+  if (samples.length === 0) {
+    throw new RangeError('zig-video measureLoudnessI16: sample buffer must not be empty')
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new RangeError('zig-video measureLoudnessI16: sampleRate must be a positive integer')
+  }
+  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
+    throw new RangeError('zig-video measureLoudnessI16: invalid channel count for sample buffer')
+  }
+  const outBuf = new ArrayBuffer(48)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_measure_loudness_i16_v1(
+    ptr(samples),
+    samples.length,
+    sampleRate,
+    channels,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video measureLoudnessI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    integratedLufs: view.getFloat64(0, true),
+    momentaryLufs: view.getFloat64(8, true),
+    shortTermLufs: view.getFloat64(16, true),
+    loudnessRange: view.getFloat64(24, true),
+    truePeakDb: view.getFloat64(32, true),
+    samplePeakDb: view.getFloat64(40, true),
   }
 }

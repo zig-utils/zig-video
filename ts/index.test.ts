@@ -9,6 +9,7 @@ import {
   encodeGif,
   encodeMjpeg,
   Format,
+  measureLoudnessI16,
   probe,
   remux,
   rgbaToYuv420p,
@@ -169,5 +170,20 @@ describe('zig-video FFI', () => {
     expect(() => decodeFlacI16(new Uint8Array(0))).toThrow(RangeError)
     expect(() => segmentCmafToDir(new Uint8Array(0), '/tmp/unused')).toThrow(RangeError)
     expect(() => segmentCmafToDir(new Uint8Array([1, 2, 3, 4]), '/tmp/unused')).toThrow()
+
+    // ITU-R BS.1770 loudness measurement via C ABI (0.5s stereo 1kHz sine)
+    const sineFrames = 24000
+    const sine = new Int16Array(sineFrames * 2)
+    for (let i = 0; i < sineFrames; i++) {
+      const v = Math.round(Math.sin((i / 48000) * 1000 * 2 * Math.PI) * 16000)
+      sine[i * 2] = v
+      sine[i * 2 + 1] = v
+    }
+    const loudness = measureLoudnessI16(sine, 48000, 2)
+    expect(loudness.integratedLufs).toBeGreaterThan(-20)
+    expect(loudness.integratedLufs).toBeLessThan(-2)
+    expect(loudness.samplePeakDb).toBeGreaterThan(-7)
+    expect(loudness.samplePeakDb).toBeLessThan(-5.5)
+    expect(() => measureLoudnessI16(new Int16Array(0), 48000, 2)).toThrow(RangeError)
   })
 })

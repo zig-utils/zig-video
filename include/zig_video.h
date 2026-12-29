@@ -112,6 +112,15 @@ typedef struct zig_video_cmaf_summary {
     uint32_t audio_segments;
 } zig_video_cmaf_summary;
 
+typedef struct zig_video_loudness {
+    double integrated_lufs;
+    double momentary_lufs;
+    double short_term_lufs;
+    double loudness_range;
+    double true_peak_db;
+    double sample_peak_db;
+} zig_video_loudness;
+
 zig_video_status zig_video_rgba_to_yuv420p_v1(
     const uint8_t *rgba,
     uint32_t width,
@@ -196,6 +205,14 @@ zig_video_status zig_video_segment_cmaf_dir_v1(
     const char *out_dir,
     uint32_t target_duration_ms,
     zig_video_cmaf_summary *out_summary
+);
+
+zig_video_status zig_video_measure_loudness_i16_v1(
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint16_t channels,
+    zig_video_loudness *out_loudness
 );
 
 void zig_video_bytes_free_v1(zig_video_bytes *buf);

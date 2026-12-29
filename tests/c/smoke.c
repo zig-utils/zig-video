@@ -130,5 +130,13 @@ int main(void) {
     if (!flac_ok) {
         return 21;
     }
+
+    zig_video_loudness loudness = {0};
+    if (zig_video_measure_loudness_i16_v1(pcm_in, 64, 48000, 2, &loudness) != ZIG_VIDEO_OK) {
+        return 22;
+    }
+    if (!(loudness.sample_peak_db < 0.0 && loudness.sample_peak_db > -30.0)) {
+        return 23;
+    }
     return 0;
 }
