@@ -48,14 +48,14 @@ pub fn detectBlackFrame(
     const Vec16u8 = @Vector(16, u8);
     const Vec16u32 = @Vector(16, u32);
     const Vec16u64 = @Vector(16, u64);
-    const v_thresh: Vec16u8 = @splat(thresh_u8);
+    const v_thresh: Vec16u32 = @splat(thresh_u8);
     const v_zero: Vec16u32 = @splat(0);
     const v_one: Vec16u32 = @splat(1);
 
     var sum: u64 = 0;
     var black_count: u64 = 0;
-    var v_min: Vec16u8 = @splat(255);
-    var v_max: Vec16u8 = @splat(0);
+    var v_min: Vec16u32 = @splat(255);
+    var v_max: Vec16u32 = @splat(0);
 
     var i: usize = 0;
     // Process 16 luma samples per iteration in blocks of <= 4096 chunks.
@@ -64,10 +64,10 @@ pub fn detectBlackFrame(
         var v_sum: Vec16u32 = @splat(0);
         var v_black: Vec16u32 = @splat(0);
         while (i < block_end) : (i += 16) {
-            const px: Vec16u8 = luma[i..][0..16].*;
+            const px: Vec16u32 = @intCast(@as(Vec16u8, luma[i..][0..16].*));
             v_min = @min(v_min, px);
             v_max = @max(v_max, px);
-            v_sum += @as(Vec16u32, @intCast(px));
+            v_sum += px;
             if (!none_dark and !all_dark) {
                 v_black += @select(u32, px < v_thresh, v_one, v_zero);
             }
@@ -78,8 +78,8 @@ pub fn detectBlackFrame(
         }
     }
 
-    var min: u8 = if (pixels >= 16) @reduce(.Min, v_min) else 255;
-    var max: u8 = if (pixels >= 16) @reduce(.Max, v_max) else 0;
+    var min: u8 = if (pixels >= 16) @intCast(@reduce(.Min, v_min)) else 255;
+    var max: u8 = if (pixels >= 16) @intCast(@reduce(.Max, v_max)) else 0;
 
     while (i < pixels) : (i += 1) {
         const pixel = luma[i];
