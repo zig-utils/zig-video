@@ -74,12 +74,33 @@ pub fn calculatePsnr(
 
 fn calculateMse(reference: []const u8, distorted: []const u8) f64 {
     if (reference.len == 0 or reference.len != distorted.len) return 0.0;
-    var sum: f64 = 0;
-    for (reference, distorted) |r, d| {
-        const diff = @as(f64, @floatFromInt(r)) - @as(f64, @floatFromInt(d));
-        sum += diff * diff;
+    const n = reference.len;
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u32 = @Vector(16, u32);
+    const Vec16u64 = @Vector(16, u64);
+
+    var sum_sq: u64 = 0;
+    var i: usize = 0;
+    // Accumulate 16 pixels per step in blocks of <= 4096 chunks (4096 * 65025 < 2^32).
+    while (i + 16 <= n) {
+        const block_end = @min(n - (n & 15), i + 4096 * 16);
+        var acc: Vec16u32 = @splat(0);
+        while (i < block_end) : (i += 16) {
+            const r: Vec16u8 = reference[i..][0..16].*;
+            const d: Vec16u8 = distorted[i..][0..16].*;
+            const abs_diff: Vec16u8 = @max(r, d) - @min(r, d);
+            const diff: Vec16u32 = @intCast(abs_diff);
+            acc += diff * diff;
+        }
+        sum_sq += @reduce(.Add, @as(Vec16u64, @intCast(acc)));
     }
-    return sum / @as(f64, @floatFromInt(reference.len));
+    while (i < n) : (i += 1) {
+        const r: u64 = reference[i];
+        const d: u64 = distorted[i];
+        const diff = if (r > d) r - d else d - r;
+        sum_sq += diff * diff;
+    }
+    return @as(f64, @floatFromInt(sum_sq)) / @as(f64, @floatFromInt(n));
 }
 
 // ============================================================================
@@ -156,38 +177,25 @@ fn calculateSsimPlane(
     height: u32,
     allocator: Allocator,
 ) !f64 {
+    _ = allocator;
     const window_size: u32 = 8;
     const c1: f64 = 6.5025; // (0.01 * 255)^2
     const c2: f64 = 58.5225; // (0.03 * 255)^2
+    if (width < window_size or height < window_size) return 0.0;
+
+    const stride: usize = width;
+    const plane_bytes = std.math.mul(usize, stride, height) catch return 0.0;
+    if (reference.len < plane_bytes or distorted.len < plane_bytes) return 0.0;
 
     var ssim_sum: f64 = 0;
     var count: u32 = 0;
 
-    // Create Gaussian kernel weights (simplified - uniform for now)
-    const weights = try allocator.alloc(f64, window_size * window_size);
-    defer allocator.free(weights);
-    const weight_val = 1.0 / @as(f64, @floatFromInt(window_size * window_size));
-    for (weights) |*w| {
-        w.* = weight_val;
-    }
-
-    // Slide window across image
+    // Slide 8x8 SIMD window across image with zero heap allocations
     var y: u32 = 0;
     while (y + window_size <= height) : (y += window_size) {
         var x: u32 = 0;
         while (x + window_size <= width) : (x += window_size) {
-            const ssim_val = calculateSsimWindow(
-                reference,
-                distorted,
-                x,
-                y,
-                width,
-                window_size,
-                weights,
-                c1,
-                c2,
-            );
-            ssim_sum += ssim_val;
+            ssim_sum += calculateSsimWindow8x8(reference, distorted, x, y, stride, c1, c2);
             count += 1;
         }
     }
@@ -195,50 +203,44 @@ fn calculateSsimPlane(
     return if (count > 0) ssim_sum / @as(f64, @floatFromInt(count)) else 0.0;
 }
 
-fn calculateSsimWindow(
+fn calculateSsimWindow8x8(
     ref: []const u8,
     dist: []const u8,
     x: u32,
     y: u32,
-    stride: u32,
-    size: u32,
-    weights: []const f64,
+    stride: usize,
     c1: f64,
     c2: f64,
 ) f64 {
-    var sum_ref: f64 = 0;
-    var sum_dist: f64 = 0;
-    var sum_ref_sq: f64 = 0;
-    var sum_dist_sq: f64 = 0;
-    var sum_ref_dist: f64 = 0;
-    var sum_weights: f64 = 0;
+    const Vec8u8 = @Vector(8, u8);
+    const Vec8u32 = @Vector(8, u32);
 
-    const stride_usize: usize = stride;
-    for (0..size) |dy| {
-        for (0..size) |dx| {
-            const idx = (@as(usize, y) + dy) * stride_usize + (@as(usize, x) + dx);
-            if (idx >= ref.len or idx >= dist.len) continue;
+    var v_sr: Vec8u32 = @splat(0);
+    var v_sd: Vec8u32 = @splat(0);
+    var v_srr: Vec8u32 = @splat(0);
+    var v_sdd: Vec8u32 = @splat(0);
+    var v_srd: Vec8u32 = @splat(0);
 
-            const weight = weights[dy * size + dx];
-            const r = @as(f64, @floatFromInt(ref[idx]));
-            const d = @as(f64, @floatFromInt(dist[idx]));
-
-            sum_ref += r * weight;
-            sum_dist += d * weight;
-            sum_ref_sq += r * r * weight;
-            sum_dist_sq += d * d * weight;
-            sum_ref_dist += r * d * weight;
-            sum_weights += weight;
-        }
+    const base = @as(usize, y) * stride + @as(usize, x);
+    inline for (0..8) |dy| {
+        const row_off = base + dy * stride;
+        const r_u8: Vec8u8 = ref[row_off..][0..8].*;
+        const d_u8: Vec8u8 = dist[row_off..][0..8].*;
+        const r: Vec8u32 = @intCast(r_u8);
+        const d: Vec8u32 = @intCast(d_u8);
+        v_sr += r;
+        v_sd += d;
+        v_srr += r * r;
+        v_sdd += d * d;
+        v_srd += r * d;
     }
 
-    if (sum_weights == 0) return 1.0;
-
-    const mean_ref = sum_ref / sum_weights;
-    const mean_dist = sum_dist / sum_weights;
-    const var_ref = sum_ref_sq / sum_weights - mean_ref * mean_ref;
-    const var_dist = sum_dist_sq / sum_weights - mean_dist * mean_dist;
-    const covar = sum_ref_dist / sum_weights - mean_ref * mean_dist;
+    const inv_n: f64 = 1.0 / 64.0;
+    const mean_ref = @as(f64, @floatFromInt(@reduce(.Add, v_sr))) * inv_n;
+    const mean_dist = @as(f64, @floatFromInt(@reduce(.Add, v_sd))) * inv_n;
+    const var_ref = @max(0.0, @as(f64, @floatFromInt(@reduce(.Add, v_srr))) * inv_n - mean_ref * mean_ref);
+    const var_dist = @max(0.0, @as(f64, @floatFromInt(@reduce(.Add, v_sdd))) * inv_n - mean_dist * mean_dist);
+    const covar = @as(f64, @floatFromInt(@reduce(.Add, v_srd))) * inv_n - mean_ref * mean_dist;
 
     const numerator = (2.0 * mean_ref * mean_dist + c1) * (2.0 * covar + c2);
     const denominator = (mean_ref * mean_ref + mean_dist * mean_dist + c1) *
@@ -485,4 +487,30 @@ test "Quality metrics guard invalid bit depth and tiny dimensions" {
 
     const vmaf = try calculateVmafLike(&tiny, &tiny, 1, 1, testing.allocator);
     try testing.expect(std.math.isFinite(vmaf.score));
+}
+
+test "SIMD PSNR and SSIM agree with scalar math across odd sizes and gradients" {
+    const testing = std.testing;
+    const w: u32 = 18;
+    const h: u32 = 16;
+    const y_len = w * h;
+    const total = y_len + (y_len / 4) * 2;
+    var ref: [total]u8 = undefined;
+    var dist: [total]u8 = undefined;
+    for (0..total) |i| {
+        ref[i] = @intCast((i * 17 + 23) & 0xFF);
+        dist[i] = @intCast((@as(usize, ref[i]) + (i % 7)) & 0xFF);
+    }
+
+    const psnr = try calculatePsnr(&ref, &dist, w, h, 8);
+    var ref_sq: f64 = 0;
+    for (ref[0..y_len], dist[0..y_len]) |r, d| {
+        const diff = @as(f64, @floatFromInt(r)) - @as(f64, @floatFromInt(d));
+        ref_sq += diff * diff;
+    }
+    try testing.expectApproxEqAbs(ref_sq / @as(f64, @floatFromInt(y_len)), psnr.mse_y, 1e-12);
+
+    const ssim = try calculateSsim(&ref, &dist, w, h, testing.allocator);
+    try testing.expect(ssim.y > 0.5 and ssim.y < 1.0);
+    try testing.expect(ssim.average > 0.5 and ssim.average < 1.0);
 }

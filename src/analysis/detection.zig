@@ -41,19 +41,57 @@ pub fn detectBlackFrame(
     // Only analyze luma (Y) plane
     const luma = frame_data[0..pixels];
 
-    var sum: u64 = 0;
-    var black_count: u32 = 0;
-    var min: u8 = 255;
-    var max: u8 = 0;
+    const all_dark = options.threshold > 255.0;
+    const none_dark = !(options.threshold > 0.0);
+    const thresh_u8: u8 = if (none_dark) 0 else if (all_dark) 255 else @intFromFloat(@ceil(options.threshold));
 
-    for (luma) |pixel| {
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u32 = @Vector(16, u32);
+    const Vec16u64 = @Vector(16, u64);
+    const v_thresh: Vec16u8 = @splat(thresh_u8);
+    const v_zero: Vec16u32 = @splat(0);
+    const v_one: Vec16u32 = @splat(1);
+
+    var sum: u64 = 0;
+    var black_count: u64 = 0;
+    var v_min: Vec16u8 = @splat(255);
+    var v_max: Vec16u8 = @splat(0);
+
+    var i: usize = 0;
+    // Process 16 luma samples per iteration in blocks of <= 4096 chunks.
+    while (i + 16 <= pixels) {
+        const block_end = @min(pixels - (pixels & 15), i + 4096 * 16);
+        var v_sum: Vec16u32 = @splat(0);
+        var v_black: Vec16u32 = @splat(0);
+        while (i < block_end) : (i += 16) {
+            const px: Vec16u8 = luma[i..][0..16].*;
+            v_min = @min(v_min, px);
+            v_max = @max(v_max, px);
+            v_sum += @as(Vec16u32, @intCast(px));
+            if (!none_dark and !all_dark) {
+                v_black += @select(u32, px < v_thresh, v_one, v_zero);
+            }
+        }
+        sum += @reduce(.Add, @as(Vec16u64, @intCast(v_sum)));
+        if (!none_dark and !all_dark) {
+            black_count += @reduce(.Add, @as(Vec16u64, @intCast(v_black)));
+        }
+    }
+
+    var min: u8 = if (pixels >= 16) @reduce(.Min, v_min) else 255;
+    var max: u8 = if (pixels >= 16) @reduce(.Max, v_max) else 0;
+
+    while (i < pixels) : (i += 1) {
+        const pixel = luma[i];
         sum += pixel;
         if (pixel < min) min = pixel;
         if (pixel > max) max = pixel;
-
-        if (@as(f32, @floatFromInt(pixel)) < options.threshold) {
+        if (!none_dark and !all_dark and pixel < thresh_u8) {
             black_count += 1;
         }
+    }
+    if (all_dark) {
+        black_count = pixels;
     }
 
     const avg = @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt(pixels));
@@ -195,14 +233,32 @@ fn calculateFrameDifference(frame1: []const u8, frame2: []const u8) f32 {
     if (frame1.len != frame2.len) return 1.0;
     if (frame1.len == 0) return 0.0;
 
+    const n = frame1.len;
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u32 = @Vector(16, u32);
+    const Vec16u64 = @Vector(16, u64);
+
     var sum_diff: u64 = 0;
-    for (frame1, frame2) |p1, p2| {
-        const diff = if (p1 > p2) p1 - p2 else p2 - p1;
-        sum_diff += diff;
+    var i: usize = 0;
+    while (i + 16 <= n) {
+        const block_end = @min(n - (n & 15), i + 4096 * 16);
+        var v_acc: Vec16u32 = @splat(0);
+        while (i < block_end) : (i += 16) {
+            const a: Vec16u8 = frame1[i..][0..16].*;
+            const b: Vec16u8 = frame2[i..][0..16].*;
+            const diff: Vec16u8 = @max(a, b) - @min(a, b);
+            v_acc += @as(Vec16u32, @intCast(diff));
+        }
+        sum_diff += @reduce(.Add, @as(Vec16u64, @intCast(v_acc)));
+    }
+    while (i < n) : (i += 1) {
+        const p1 = frame1[i];
+        const p2 = frame2[i];
+        sum_diff += if (p1 > p2) p1 - p2 else p2 - p1;
     }
 
     // Normalize to 0-1 range
-    const max_diff = @as(u64, 255) * frame1.len;
+    const max_diff = @as(u64, 255) * n;
     return @as(f32, @floatFromInt(sum_diff)) / @as(f32, @floatFromInt(max_diff));
 }
 
@@ -556,4 +612,30 @@ test "Detection guards resolution change, zero sample rate, and NaN loudness" {
 
     const lra = try analyzeLoudnessRange(&.{ std.math.nan(f32), -20.0, -10.0 }, testing.allocator);
     try testing.expect(std.math.isFinite(lra.range_db));
+}
+
+test "SIMD black frame detection thresholds and frame difference match scalar math" {
+    const testing = std.testing;
+    // 37 pixels (exercises 2 SIMD chunks + 5-byte tail)
+    var buf: [37]u8 = undefined;
+    for (&buf, 0..) |*b, idx| b.* = @intCast(idx * 6); // 0, 6, 12, ..., 216
+
+    const res_frac = detectBlackFrame(&buf, 37, 1, .{ .threshold = 30.5, .picture_black_ratio_th = 0.1 });
+    // Values < 30.5 are 0, 6, 12, 18, 24, 30 -> 6 pixels
+    try testing.expectEqual(@as(u8, 0), res_frac.min_brightness);
+    try testing.expectEqual(@as(u8, 216), res_frac.max_brightness);
+    try testing.expectApproxEqAbs(@as(f32, 6.0 / 37.0), res_frac.black_pixel_ratio, 1e-6);
+
+    const res_nan = detectBlackFrame(&buf, 37, 1, .{ .threshold = std.math.nan(f32) });
+    try testing.expectEqual(@as(f32, 0.0), res_nan.black_pixel_ratio);
+
+    const res_all = detectBlackFrame(&buf, 37, 1, .{ .threshold = 300.0 });
+    try testing.expectEqual(@as(f32, 1.0), res_all.black_pixel_ratio);
+
+    var buf2: [37]u8 = undefined;
+    for (&buf2, 0..) |*b, idx| b.* = @intCast(255 - idx * 5);
+    var expected_sum: u64 = 0;
+    for (buf, buf2) |a, b| expected_sum += if (a > b) a - b else b - a;
+    const expected_diff = @as(f32, @floatFromInt(expected_sum)) / @as(f32, @floatFromInt(@as(u64, 255) * 37));
+    try testing.expectApproxEqAbs(expected_diff, calculateFrameDifference(&buf, &buf2), 1e-6);
 }

@@ -16,6 +16,8 @@ const SCALE_DST_H = 90;
 var y_plane: [WIDTH * HEIGHT]u8 = undefined;
 var u_plane: [(WIDTH / 2) * (HEIGHT / 2)]u8 = undefined;
 var v_plane: [(WIDTH / 2) * (HEIGHT / 2)]u8 = undefined;
+var yuv_ref_buf: [WIDTH * HEIGHT * 3 / 2]u8 = undefined;
+var yuv_dist_buf: [WIDTH * HEIGHT * 3 / 2]u8 = undefined;
 var rgb_out: [WIDTH * HEIGHT * 3]u8 = undefined;
 var mjpeg_rgb: [MJPEG_W * MJPEG_H * 3]u8 = undefined;
 var mjpeg_encoded: []u8 = &.{};
@@ -25,6 +27,7 @@ var ts_fixture: []u8 = &.{};
 var flac_pcm: [4096 * 2]i32 = undefined;
 var flac_fixture: []u8 = &.{};
 var scale_src_frame: video.VideoFrame = undefined;
+var cs_rgba_frame: video.VideoFrame = undefined;
 var lut_rgba_buf: [SCALE_SRC_W * SCALE_SRC_H * 4]u8 = undefined;
 var lut3d_fixture: video.Lut3D = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
@@ -165,6 +168,28 @@ fn benchFlacDecode() void {
     sink +%= pcm.len;
 }
 
+fn benchPsnr640x360() void {
+    const res = video.calculatePsnr(&yuv_ref_buf, &yuv_dist_buf, WIDTH, HEIGHT, 8) catch return;
+    sink +%= @as(u64, @intFromFloat(@max(0.0, res.y * 100.0)));
+}
+
+fn benchSsim640x360() void {
+    const res = video.calculateSsim(&yuv_ref_buf, &yuv_dist_buf, WIDTH, HEIGHT, bench_alloc) catch return;
+    sink +%= @as(u64, @intFromFloat(@max(0.0, res.y * 1000.0)));
+}
+
+fn benchDetectBlackFrame640x360() void {
+    const res = video.detectBlackFrame(&yuv_ref_buf, WIDTH, HEIGHT, .{});
+    sink +%= @as(u64, res.max_brightness);
+}
+
+fn benchColorspaceRgbaToYuv420() void {
+    const conv = video.ColorSpaceConverter.init(bench_alloc, .rgba32, .yuv420p, .bt709);
+    var out = conv.convert(&cs_rgba_frame) catch return;
+    defer out.deinit();
+    sink +%= out.data[0];
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
@@ -174,6 +199,11 @@ pub fn main(init: std.process.Init) !void {
     @memset(&y_plane, 128);
     @memset(&u_plane, 110);
     @memset(&v_plane, 150);
+    for (0..yuv_ref_buf.len) |i| {
+        const v: u8 = @truncate(i * 7 + 13);
+        yuv_ref_buf[i] = v;
+        yuv_dist_buf[i] = v +% @as(u8, @intCast(i & 3));
+    }
     for (0..WIDTH * HEIGHT) |i| {
         rgb_out[i * 3] = @truncate(i);
         rgb_out[i * 3 + 1] = @truncate(i >> 2);
@@ -192,6 +222,9 @@ pub fn main(init: std.process.Init) !void {
     scale_src_frame = try video.VideoFrame.init(bench_alloc, SCALE_SRC_W, SCALE_SRC_H, .rgba32);
     defer scale_src_frame.deinit();
     @memset(scale_src_frame.data, 160);
+    cs_rgba_frame = try video.VideoFrame.init(bench_alloc, WIDTH, HEIGHT, .rgba32);
+    defer cs_rgba_frame.deinit();
+    @memset(cs_rgba_frame.data, 140);
     @memset(&lut_rgba_buf, 128);
     lut3d_fixture = try video.LutGenerator.createIdentity3D(33, bench_alloc);
     defer lut3d_fixture.deinit();
@@ -264,6 +297,10 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("remux mp4->mpegts 20 frames", benchRemuxMp4ToTs);
     try suite.add("flac encode 4096 stereo 16-bit", benchFlacEncode);
     try suite.add("flac decode 4096 stereo 16-bit", benchFlacDecode);
+    try suite.add("psnr 640x360 YUV420p", benchPsnr640x360);
+    try suite.add("ssim 640x360 YUV420p", benchSsim640x360);
+    try suite.add("detectBlackFrame 640x360", benchDetectBlackFrame640x360);
+    try suite.add("colorspace rgba32->yuv420p 640x360", benchColorspaceRgbaToYuv420);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);
