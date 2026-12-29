@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> <output.flac|wav>\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -168,21 +168,86 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, args[1], "audio")) {
-        if (args.len < 4) {
-            try out.writeAll("zig-video audio: usage: zig-video audio <input.wav|flac> <output.flac|wav>\n");
+        var in_path: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var gain_db: ?f32 = null;
+        var norm_db: ?f32 = null;
+        var lufs_target: ?f64 = null;
+        var resample_hz: ?u32 = null;
+        var target_ch: ?u8 = null;
+        var measure_only = false;
+
+        var idx: usize = 2;
+        while (idx < args.len) : (idx += 1) {
+            const arg = args[idx];
+            if (std.mem.eql(u8, arg, "--measure") or std.mem.eql(u8, arg, "--lufs")) {
+                measure_only = true;
+            } else if ((std.mem.eql(u8, arg, "--gain-db") or std.mem.eql(u8, arg, "--gain")) and idx + 1 < args.len) {
+                gain_db = try std.fmt.parseFloat(f32, args[idx + 1]);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--normalize-db") and idx + 1 < args.len) {
+                norm_db = try std.fmt.parseFloat(f32, args[idx + 1]);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--lufs-target") and idx + 1 < args.len) {
+                lufs_target = try std.fmt.parseFloat(f64, args[idx + 1]);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--resample") and idx + 1 < args.len) {
+                resample_hz = try std.fmt.parseInt(u32, args[idx + 1], 10);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--channels") and idx + 1 < args.len) {
+                target_ch = try std.fmt.parseInt(u8, args[idx + 1], 10);
+                idx += 1;
+            } else if (in_path == null) {
+                in_path = arg;
+            } else if (out_path == null) {
+                out_path = arg;
+            }
+        }
+
+        const src_path = in_path orelse {
+            try out.writeAll("zig-video audio: usage: zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n");
             try out.flush();
             std.process.exit(2);
-        }
-        var audio = try video.Audio.loadWithIo(gpa, io, args[2]);
+        };
+
+        var audio = try video.Audio.loadWithIo(gpa, io, src_path);
         defer audio.deinit();
-        try audio.saveWithIo(io, args[3]);
-        try out.print("converted audio {s} -> {s} ({d} Hz, {d} ch, {d} samples)\n", .{
-            args[2],
-            args[3],
-            audio.sample_rate,
-            audio.channels,
-            audio.totalSamples(),
-        });
+
+        if (target_ch) |ch| try audio.remixChannels(ch);
+        if (resample_hz) |hz| try audio.resample(hz, .medium);
+        if (gain_db) |db| try audio.applyGainDb(db);
+        if (norm_db) |db| try audio.normalizePeakDb(db);
+        if (lufs_target) |lufs| try audio.normalizeLufs(lufs);
+
+        if (measure_only or out_path == null) {
+            const res = try audio.measureLoudness();
+            try out.print(
+                "audio {s}: rate={d}Hz ch={d} samples={d} integrated={d:.2}LUFS short_term={d:.2}LUFS momentary={d:.2}LUFS lra={d:.2}LU true_peak={d:.2}dBTP sample_peak={d:.2}dBFS\n",
+                .{
+                    src_path,
+                    audio.sample_rate,
+                    audio.channels,
+                    audio.totalSamples(),
+                    res.integrated_lufs,
+                    res.short_term_lufs,
+                    res.momentary_lufs,
+                    res.loudness_range,
+                    res.true_peak_db,
+                    res.sample_peak_db,
+                },
+            );
+        }
+
+        if (out_path) |dst_path| {
+            try audio.saveWithIo(io, dst_path);
+            try out.print("converted audio {s} -> {s} ({d} Hz, {d} ch, {d} samples)\n", .{
+                src_path,
+                dst_path,
+                audio.sample_rate,
+                audio.channels,
+                audio.totalSamples(),
+            });
+        }
         try out.flush();
         return;
     }

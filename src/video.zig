@@ -1119,6 +1119,98 @@ pub const Audio = struct {
         for (self.frames.items) |f| total += f.num_samples;
         return total;
     }
+
+    /// Measure ITU-R BS.1770 loudness (LUFS), LRA, true peak, and sample peak across all frames.
+    pub fn measureLoudness(self: *const Self) !LoudnessResult {
+        var meter = try LoudnessMeter.init(self.allocator, self.sample_rate, self.channels);
+        defer meter.deinit();
+
+        const ch: usize = self.channels;
+        var scratch: [4096]f64 = undefined;
+        const max_frames_per_chunk = @max(@as(usize, 1), scratch.len / ch);
+
+        for (self.frames.items) |*af| {
+            var offset: u32 = 0;
+            while (offset < af.num_samples) {
+                const take: u32 = @intCast(@min(@as(usize, af.num_samples - offset), max_frames_per_chunk));
+                var out_idx: usize = 0;
+                for (0..take) |fi| {
+                    const s_idx: u32 = offset + @as(u32, @intCast(fi));
+                    for (0..ch) |c| {
+                        scratch[out_idx] = @floatCast(af.getSampleF32(@intCast(c), s_idx) orelse 0.0);
+                        out_idx += 1;
+                    }
+                }
+                try meter.process(scratch[0..out_idx]);
+                offset += take;
+            }
+        }
+        return meter.getResults();
+    }
+
+    /// Apply decibel gain adjustment to all audio frames in place.
+    pub fn applyGainDb(self: *Self, db: f32) !void {
+        if (!std.math.isFinite(db) or db == 0.0) return;
+        const vf = VolumeFilter.fromDb(self.allocator, db);
+        for (self.frames.items) |*af| {
+            const next = try vf.apply(af);
+            af.deinit();
+            af.* = next;
+        }
+    }
+
+    /// Peak-normalize the entire audio program to `target_dbfs` (e.g. -1.0 dBFS).
+    pub fn normalizePeakDb(self: *Self, target_dbfs: f32) !void {
+        if (!std.math.isFinite(target_dbfs)) return;
+        const target_lin = std.math.clamp(std.math.pow(f32, 10.0, target_dbfs / 20.0), 0.01, 1.0);
+        var peak: f32 = 0.0;
+        for (self.frames.items) |*af| {
+            peak = @max(peak, NormalizeFilter.analyzePeak(af));
+        }
+        if (peak <= 1e-6) return;
+        const gain = target_lin / peak;
+        const vf = VolumeFilter.init(self.allocator, gain);
+        for (self.frames.items) |*af| {
+            const next = try vf.apply(af);
+            af.deinit();
+            af.* = next;
+        }
+    }
+
+    /// Loudness-normalize the audio program to `target_lufs` (e.g. -14.0 LUFS).
+    pub fn normalizeLufs(self: *Self, target_lufs: f64) !void {
+        if (!std.math.isFinite(target_lufs)) return;
+        const measured = try self.measureLoudness();
+        if (!std.math.isFinite(measured.integrated_lufs) or measured.integrated_lufs <= -69.5) return;
+        const delta_db: f32 = @floatCast(std.math.clamp(target_lufs - measured.integrated_lufs, -48.0, 48.0));
+        try self.applyGainDb(delta_db);
+    }
+
+    /// Resample all audio frames to `target_rate` Hz.
+    pub fn resample(self: *Self, target_rate: u32, resample_quality: ResampleQuality) !void {
+        if (target_rate == 0) return VideoError.InvalidSampleRate;
+        if (target_rate == self.sample_rate) return;
+        const rf = ResampleFilter.init(self.allocator, target_rate, resample_quality);
+        for (self.frames.items) |*af| {
+            const next = try rf.apply(af);
+            af.deinit();
+            af.* = next;
+        }
+        self.sample_rate = target_rate;
+    }
+
+    /// Remix channel count across all audio frames (e.g. stereo -> mono or mono -> stereo).
+    pub fn remixChannels(self: *Self, target_channels: u8) !void {
+        if (target_channels == 0 or target_channels > 8) return VideoError.InvalidChannelLayout;
+        if (target_channels == self.channels) return;
+        const cm = ChannelMixer.init(self.allocator, target_channels);
+        for (self.frames.items) |*af| {
+            const next = try cm.apply(af);
+            af.deinit();
+            af.* = next;
+        }
+        self.channels = target_channels;
+    }
 };
 
 pub const VERSION = struct {
@@ -1183,4 +1275,51 @@ test "Audio lossless WAV <-> FLAC file round-trip" {
     var out_frame = (try r_out.readFrames(512)).?;
     defer out_frame.deinit();
     try std.testing.expectEqualSlices(u8, af.data, out_frame.data);
+}
+
+test "Audio DSP pipeline: LUFS metering, peak/LUFS normalization, resampling, and channel remix" {
+    const allocator = std.testing.allocator;
+
+    // Generate 0.6s stereo 48kHz 1kHz sine wave at ~-12 dBFS (enough for 6x 100ms BS.1770 blocks)
+    const sample_rate: u32 = 48_000;
+    const total_frames: u32 = 28_800;
+    var af = try AudioFrame.init(allocator, total_frames, .s16le, 2, sample_rate);
+    for (0..total_frames) |i| {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(sample_rate));
+        const v: i16 = @intFromFloat(@round(@sin(t * 1000.0 * 2.0 * std.math.pi) * 8000.0));
+        std.mem.writeInt(i16, af.data[(i * 2) * 2 ..][0..2], v, .little);
+        std.mem.writeInt(i16, af.data[(i * 2 + 1) * 2 ..][0..2], v, .little);
+    }
+
+    var frames: std.ArrayList(AudioFrame) = .empty;
+    try frames.append(allocator, af);
+    var audio = Audio{
+        .frames = frames,
+        .sample_rate = sample_rate,
+        .channels = 2,
+        .format = .s16le,
+        .allocator = allocator,
+    };
+    defer audio.deinit();
+
+    const before = try audio.measureLoudness();
+    try std.testing.expect(before.integrated_lufs > -25.0 and before.integrated_lufs < -5.0);
+    try std.testing.expect(before.sample_peak_db < -10.0);
+
+    // Apply +6 dB gain and confirm integrated loudness rises by ~6 LU
+    try audio.applyGainDb(6.0);
+    const louder = try audio.measureLoudness();
+    try std.testing.expectApproxEqAbs(before.integrated_lufs + 6.0, louder.integrated_lufs, 0.5);
+
+    // Normalize loudness to -14.0 LUFS
+    try audio.normalizeLufs(LoudnessTarget.YOUTUBE);
+    const normed = try audio.measureLoudness();
+    try std.testing.expectApproxEqAbs(LoudnessTarget.YOUTUBE, normed.integrated_lufs, 0.5);
+
+    // Downmix to mono and resample to 24kHz
+    try audio.remixChannels(1);
+    try std.testing.expectEqual(@as(u8, 1), audio.channels);
+    try audio.resample(24_000, .low);
+    try std.testing.expectEqual(@as(u32, 24_000), audio.sample_rate);
+    try std.testing.expectEqual(@as(u64, 14_400), audio.totalSamples());
 }
