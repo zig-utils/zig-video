@@ -14,6 +14,9 @@
 - Added Hann-windowed Levinson-Durbin LPC prediction (orders 1..12) and partitioned Rice coding (up to 16 partitions) to `FlacWriter`, plus C99 ABI and Bun FFI APIs for lossless FLAC encode/decode (`encodeFlacI16`, `decodeFlacI16`) and CMAF segmentation (`segmentCmafToDir`).
 - Vectorized `ScaleFilter.scaleBicubic` (`@Vector(4, f32)` with precomputed 4-tap Catmull-Rom table), `ColorFilter` (256-entry composed LUT fast path + `@Vector(4, f32)` saturation), and `ConvolutionFilter`/`BlurFilter` (`@Vector(4, f32)` 2D + exact separable RGBA box/Gaussian blur), with new filter benchmarks.
 - Implemented RFC 3533 multi-page Ogg packet reassembly (`OggReader.readPackets`) and arbitrary-size packet writing (`OggWriter.writePacket`), fixed a `u8` segment-count overflow in `readPageHeader`, added Opus/FLAC Ogg header helpers, and wired `.ogg` demuxing/muxing into `remuxMemory`, C ABI remux, and the fuzzer.
+- Added Audio DSP methods (`measureLoudness`, `applyGainDb`, `normalizePeakDb`, `normalizeLufs`, `resample`, `remixChannels`) and `zig-video audio` CLI DSP/metering flags, plus C99 ABI and Bun FFI ITU-R BS.1770 LUFS loudness measurement (`measureLoudnessI16`).
+- Vectorized `ScaleFilter.scaleLanczos` (precomputed 6-tap table + `@Vector(4, f32)` RGBA) and `scaleArea` (`@Vector(4, f32)`), fixed a barycentric weighting bug in 3D LUT `tetraInterp`, and added precomputed-coordinate SIMD 3D LUT grading (`LutProcessor.apply3D_rgba_u8` / `apply3D_u8`) with benchmarks.
+- Implemented a zero-dependency pure-Zig RFC 2083 PNG encoder/decoder (`src/containers/png.zig`, self-contained RFC 1950/1951 Zlib/DEFLATE/INFLATE) and wired video thumbnail/sprite-sheet extraction (`extractThumbnailsFromMemory`, PNG/JPEG/BMP encoding, `zig-video thumb` CLI, and fuzzer coverage).
 
 ## 0.1.0
 
