@@ -136,6 +136,22 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u16, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_encode_png_v1: {
+    args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_decode_png_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_apply_cube_lut_rgba_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u8],
+    returns: FFIType.i32,
+  },
+  zig_video_extract_thumbnail_png_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_audio_i16_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
@@ -458,6 +474,120 @@ export function measureLoudnessI16(samples: Int16Array, sampleRate: number, chan
   }
 }
 
+export function encodePng(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  channels: 1 | 3 | 4 = 3,
+): Uint8Array {
+  assertPositiveDims(width, height, 'encodePng')
+  if (channels !== 1 && channels !== 3 && channels !== 4) {
+    throw new RangeError('zig-video encodePng: channels must be 1, 3, or 4')
+  }
+  if (pixels.length < width * height * channels) {
+    throw new RangeError('zig-video encodePng: pixel buffer too small for dimensions')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_png_v1(ptr(pixels), width, height, channels, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodePng(pngBytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  if (pngBytes.length === 0) {
+    throw new RangeError('zig-video decodePng: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_png_v1(ptr(pngBytes), pngBytes.length, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const pixelsPtr = Number(view.getBigUint64(0, true))
+  const byteLen = Number(view.getBigUint64(8, true))
+  const width = view.getUint32(16, true)
+  const height = view.getUint32(20, true)
+  try {
+    return { width, height, pixels: copyNativeBytes(pixelsPtr, byteLen) }
+  }
+  finally {
+    lib.symbols.zig_video_image_free_v1(ptr(outBuf))
+  }
+}
+
+export function applyCubeLutRgba(
+  cubeText: string | Uint8Array,
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  tetrahedral = true,
+): void {
+  assertPositiveDims(width, height, 'applyCubeLutRgba')
+  const cubeBytes = typeof cubeText === 'string' ? textEncoder.encode(cubeText) : cubeText
+  if (cubeBytes.length === 0) {
+    throw new RangeError('zig-video applyCubeLutRgba: LUT input must not be empty')
+  }
+  if (rgba.length < width * height * 4) {
+    throw new RangeError('zig-video applyCubeLutRgba: RGBA buffer too small for dimensions')
+  }
+  const status = lib.symbols.zig_video_apply_cube_lut_rgba_v1(
+    ptr(cubeBytes),
+    cubeBytes.length,
+    ptr(rgba),
+    width,
+    height,
+    tetrahedral ? 1 : 0,
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video applyCubeLutRgba failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+}
+
+export function extractThumbnailPng(
+  input: Uint8Array,
+  opts: { maxWidth?: number; maxHeight?: number; gridCols?: number; count?: number } = {},
+): Uint8Array {
+  if (input.length === 0) {
+    throw new RangeError('zig-video extractThumbnailPng: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_extract_thumbnail_png_v1(
+    ptr(input),
+    input.length,
+    opts.maxWidth ?? 0,
+    opts.maxHeight ?? 0,
+    opts.gridCols ?? 0,
+    opts.count ?? 0,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video extractThumbnailPng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
 export function scaleRgba(
   srcRgba: Uint8Array,
   srcWidth: number,
@@ -757,5 +887,119 @@ export function measureLoudnessI16(samples: Int16Array, sampleRate: number, chan
     loudnessRange: view.getFloat64(24, true),
     truePeakDb: view.getFloat64(32, true),
     samplePeakDb: view.getFloat64(40, true),
+  }
+}
+
+export function encodePng(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  channels: 1 | 3 | 4 = 3,
+): Uint8Array {
+  assertPositiveDims(width, height, 'encodePng')
+  if (channels !== 1 && channels !== 3 && channels !== 4) {
+    throw new RangeError('zig-video encodePng: channels must be 1, 3, or 4')
+  }
+  if (pixels.length < width * height * channels) {
+    throw new RangeError('zig-video encodePng: pixel buffer too small for dimensions')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_encode_png_v1(ptr(pixels), width, height, channels, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video encodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export function decodePng(pngBytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  if (pngBytes.length === 0) {
+    throw new RangeError('zig-video decodePng: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(24)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_decode_png_v1(ptr(pngBytes), pngBytes.length, ptr(outBuf))
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video decodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const pixelsPtr = Number(view.getBigUint64(0, true))
+  const byteLen = Number(view.getBigUint64(8, true))
+  const width = view.getUint32(16, true)
+  const height = view.getUint32(20, true)
+  try {
+    return { width, height, pixels: copyNativeBytes(pixelsPtr, byteLen) }
+  }
+  finally {
+    lib.symbols.zig_video_image_free_v1(ptr(outBuf))
+  }
+}
+
+export function applyCubeLutRgba(
+  cubeText: string | Uint8Array,
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  tetrahedral = true,
+): void {
+  assertPositiveDims(width, height, 'applyCubeLutRgba')
+  const cubeBytes = typeof cubeText === 'string' ? textEncoder.encode(cubeText) : cubeText
+  if (cubeBytes.length === 0) {
+    throw new RangeError('zig-video applyCubeLutRgba: LUT input must not be empty')
+  }
+  if (rgba.length < width * height * 4) {
+    throw new RangeError('zig-video applyCubeLutRgba: RGBA buffer too small for dimensions')
+  }
+  const status = lib.symbols.zig_video_apply_cube_lut_rgba_v1(
+    ptr(cubeBytes),
+    cubeBytes.length,
+    ptr(rgba),
+    width,
+    height,
+    tetrahedral ? 1 : 0,
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video applyCubeLutRgba failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+}
+
+export function extractThumbnailPng(
+  input: Uint8Array,
+  opts: { maxWidth?: number; maxHeight?: number; gridCols?: number; count?: number } = {},
+): Uint8Array {
+  if (input.length === 0) {
+    throw new RangeError('zig-video extractThumbnailPng: input buffer must not be empty')
+  }
+  const outBuf = new ArrayBuffer(16)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_extract_thumbnail_png_v1(
+    ptr(input),
+    input.length,
+    opts.maxWidth ?? 0,
+    opts.maxHeight ?? 0,
+    opts.gridCols ?? 0,
+    opts.count ?? 0,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video extractThumbnailPng failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  const dataPtr = Number(view.getBigUint64(0, true))
+  const len = Number(view.getBigUint64(8, true))
+  try {
+    return copyNativeBytes(dataPtr, len)
+  }
+  finally {
+    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
   }
 }

@@ -138,5 +138,23 @@ int main(void) {
     if (!(loudness.sample_peak_db < 0.0 && loudness.sample_peak_db > -30.0)) {
         return 23;
     }
+
+    zig_video_bytes png = {0};
+    if (zig_video_encode_png_v1(gif_rgb, 2, 2, 3, &png) != ZIG_VIDEO_OK || png.len < 20) {
+        zig_video_bytes_free_v1(&png);
+        return 24;
+    }
+    zig_video_image_rgb24 png_dec = {0};
+    if (zig_video_decode_png_v1(png.data, png.len, &png_dec) != ZIG_VIDEO_OK) {
+        zig_video_bytes_free_v1(&png);
+        return 25;
+    }
+    int png_ok = (png_dec.width == 2 && png_dec.height == 2 && png_dec.byte_len == 12 &&
+        png_dec.pixels[0] == 220 && png_dec.pixels[10] == 220);
+    zig_video_image_free_v1(&png_dec);
+    zig_video_bytes_free_v1(&png);
+    if (!png_ok) {
+        return 26;
+    }
     return 0;
 }

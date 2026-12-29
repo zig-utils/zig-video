@@ -810,6 +810,134 @@ export fn zig_video_measure_loudness_i16_v1(
     return .ok;
 }
 
+export fn zig_video_encode_png_v1(
+    pixels: ?[*]const u8,
+    width: u32,
+    height: u32,
+    channels: u8,
+    out_bytes: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = pixels orelse return .invalid_argument;
+    const out = out_bytes orelse return .invalid_argument;
+    if (width == 0 or height == 0 or width > 16384 or height > 16384) return .invalid_argument;
+    if (channels != 1 and channels != 3 and channels != 4) return .invalid_argument;
+
+    const total = std.math.mul(usize, std.math.mul(usize, width, height) catch return .invalid_argument, channels) catch return .invalid_argument;
+    const encoded = switch (channels) {
+        1 => video.encodePngGray8(capiAllocator(), src[0..total], width, height),
+        3 => video.encodePngRgb24(capiAllocator(), src[0..total], width, height),
+        4 => video.encodePngRgba32(capiAllocator(), src[0..total], width, height),
+        else => unreachable,
+    } catch |e| return mapError(e);
+
+    out.* = .{ .data = encoded.ptr, .len = encoded.len };
+    return .ok;
+}
+
+export fn zig_video_decode_png_v1(
+    png_bytes: ?[*]const u8,
+    len: usize,
+    out_image: ?*ImageRgb24C,
+) Status {
+    clearLastError();
+    const src = png_bytes orelse return .invalid_argument;
+    const out = out_image orelse return .invalid_argument;
+    if (len == 0) return .invalid_argument;
+
+    const alloc = capiAllocator();
+    var decoded = video.decodePng(alloc, src[0..len]) catch |e| return mapError(e);
+    defer decoded.deinit();
+
+    const rgb = decoded.toRgb24(alloc) catch |e| return mapError(e);
+    out.* = .{
+        .pixels = rgb.ptr,
+        .byte_len = rgb.len,
+        .width = decoded.width,
+        .height = decoded.height,
+    };
+    return .ok;
+}
+
+export fn zig_video_apply_cube_lut_rgba_v1(
+    cube_text: ?[*]const u8,
+    cube_len: usize,
+    rgba_inplace: ?[*]u8,
+    width: u32,
+    height: u32,
+    use_tetrahedral: u8,
+) Status {
+    clearLastError();
+    const cube = cube_text orelse return .invalid_argument;
+    const rgba = rgba_inplace orelse return .invalid_argument;
+    if (cube_len == 0 or width == 0 or height == 0 or width > 16384 or height > 16384) return .invalid_argument;
+    const byte_len = std.math.mul(usize, std.math.mul(usize, width, height) catch return .invalid_argument, 4) catch return .invalid_argument;
+
+    const parsed = video.parseCube(cube[0..cube_len], capiAllocator()) catch |e| return mapError(e);
+    switch (parsed) {
+        .lut_3d => |l| {
+            var lut3d = l;
+            defer lut3d.deinit();
+            video.LutProcessor.apply3D_rgba_u8(&lut3d, rgba[0..byte_len], width, height, use_tetrahedral != 0);
+            return .ok;
+        },
+        .lut_1d => |l| {
+            var lut1d = l;
+            defer lut1d.deinit();
+            const px_count = @as(usize, width) * @as(usize, height);
+            for (0..px_count) |i| {
+                const off = i * 4;
+                const graded = lut1d.apply(
+                    @as(f32, @floatFromInt(rgba[off])) / 255.0,
+                    @as(f32, @floatFromInt(rgba[off + 1])) / 255.0,
+                    @as(f32, @floatFromInt(rgba[off + 2])) / 255.0,
+                );
+                rgba[off] = @intFromFloat(std.math.clamp(graded.r * 255.0, 0.0, 255.0));
+                rgba[off + 1] = @intFromFloat(std.math.clamp(graded.g * 255.0, 0.0, 255.0));
+                rgba[off + 2] = @intFromFloat(std.math.clamp(graded.b * 255.0, 0.0, 255.0));
+            }
+            return .ok;
+        },
+    }
+}
+
+export fn zig_video_extract_thumbnail_png_v1(
+    input: ?[*]const u8,
+    input_len: usize,
+    max_width: u32,
+    max_height: u32,
+    grid_cols: u32,
+    count: u32,
+    out_png: ?*BytesC,
+) Status {
+    clearLastError();
+    const src = input orelse return .invalid_argument;
+    const out = out_png orelse return .invalid_argument;
+    if (input_len == 0) return .invalid_argument;
+
+    const alloc = capiAllocator();
+    const eff_count: u32 = if (count > 0) count else if (grid_cols > 0) 4 else 1;
+    var thumbs = video.extractThumbnailsFromMemory(alloc, src[0..input_len], eff_count, .{
+        .format = .png,
+        .max_width = if (max_width > 0) max_width else null,
+        .max_height = if (max_height > 0) max_height else null,
+    }) catch |e| return mapError(e);
+    defer {
+        for (thumbs.items) |*t| t.deinit();
+        thumbs.deinit(alloc);
+    }
+    if (thumbs.items.len == 0) return .invalid_format;
+
+    const encoded: []u8 = if (grid_cols > 0) blk: {
+        var sheet = video.createSpriteSheet(thumbs.items, grid_cols, alloc) catch |e| return mapError(e);
+        defer sheet.deinit();
+        break :blk sheet.encode(.png, 90) catch |e| return mapError(e);
+    } else thumbs.items[0].encode(.png, 90) catch |e| return mapError(e);
+
+    out.* = .{ .data = encoded.ptr, .len = encoded.len };
+    return .ok;
+}
+
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const packed_version = zig_video_version_v1();
     try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
@@ -960,6 +1088,48 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     try std.testing.expectEqual(Status.ok, zig_video_measure_loudness_i16_v1(sine_pcm.ptr, sine_pcm.len, 48_000, 2, &loudness));
     try std.testing.expect(loudness.integrated_lufs > -20.0 and loudness.integrated_lufs < -2.0);
     try std.testing.expect(loudness.sample_peak_db > -7.0 and loudness.sample_peak_db < -5.5);
+
+    // PNG encode + decode round-trip via C ABI
+    const png_rgb_in = [_]u8{
+        255, 10, 20,  30,  240, 40,
+        50,  60, 230, 120, 130, 140,
+    };
+    var png_out: BytesC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_encode_png_v1(&png_rgb_in, 2, 2, 3, &png_out));
+    defer zig_video_bytes_free_v1(&png_out);
+    try std.testing.expect(png_out.data != null and png_out.len > 30);
+
+    var png_dec: ImageRgb24C = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_decode_png_v1(png_out.data, png_out.len, &png_dec));
+    defer zig_video_image_free_v1(&png_dec);
+    try std.testing.expectEqual(@as(u32, 2), png_dec.width);
+    try std.testing.expectEqual(@as(u32, 2), png_dec.height);
+    try std.testing.expectEqualSlices(u8, &png_rgb_in, png_dec.pixels.?[0..png_dec.byte_len]);
+
+    // 3D .cube LUT tetrahedral grading on RGBA via C ABI
+    const cube_lut =
+        \\LUT_3D_SIZE 2
+        \\0.0 0.0 0.0
+        \\1.0 0.0 0.0
+        \\0.0 1.0 0.0
+        \\1.0 1.0 0.0
+        \\0.0 0.0 1.0
+        \\1.0 0.0 1.0
+        \\0.0 1.0 1.0
+        \\1.0 1.0 1.0
+        \\
+    ;
+    var lut_rgba = [_]u8{ 80, 140, 200, 222, 200, 60, 110, 155 };
+    try std.testing.expectEqual(Status.ok, zig_video_apply_cube_lut_rgba_v1(cube_lut.ptr, cube_lut.len, &lut_rgba, 2, 1, 1));
+    try std.testing.expect(@abs(@as(i32, lut_rgba[0]) - 80) <= 1);
+    try std.testing.expectEqual(@as(u8, 222), lut_rgba[3]);
+
+    // Video thumbnail sprite-sheet PNG extraction from GIF via C ABI
+    var thumb_png: BytesC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_extract_thumbnail_png_v1(gif_bytes.data, gif_bytes.len, 0, 0, 2, 2, &thumb_png));
+    defer zig_video_bytes_free_v1(&thumb_png);
+    try std.testing.expect(thumb_png.data != null and thumb_png.len > 30);
+    try std.testing.expect(video.isPng(thumb_png.data.?[0..thumb_png.len]));
 }
 
 test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {

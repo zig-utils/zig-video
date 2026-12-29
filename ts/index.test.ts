@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  applyCubeLutRgba,
   convertSubtitles,
   decodeFlacI16,
   decodeGifFrame,
   decodeMjpeg,
+  decodePng,
   detectFormat,
   encodeFlacI16,
   encodeGif,
   encodeMjpeg,
+  encodePng,
+  extractThumbnailPng,
   Format,
   measureLoudnessI16,
   probe,
@@ -185,5 +189,47 @@ describe('zig-video FFI', () => {
     expect(loudness.samplePeakDb).toBeGreaterThan(-7)
     expect(loudness.samplePeakDb).toBeLessThan(-5.5)
     expect(() => measureLoudnessI16(new Int16Array(0), 48000, 2)).toThrow(RangeError)
+  })
+
+  it('encodes/decodes PNG, applies 3D .cube LUTs, and extracts PNG thumbnail grids via C ABI', () => {
+    const rgb = new Uint8Array([
+      250, 20, 30, 40, 230, 50,
+      60, 70, 210, 110, 120, 130,
+    ])
+    const pngBytes = encodePng(rgb, 2, 2, 3)
+    expect(pngBytes[0]).toBe(0x89)
+    expect(pngBytes[1]).toBe(0x50) // 'P'
+    const decoded = decodePng(pngBytes)
+    expect(decoded.width).toBe(2)
+    expect(decoded.height).toBe(2)
+    expect(Array.from(decoded.pixels)).toEqual(Array.from(rgb))
+
+    const cube = [
+      'LUT_3D_SIZE 2',
+      '0.0 0.0 0.0',
+      '1.0 0.0 0.0',
+      '0.0 1.0 0.0',
+      '1.0 1.0 0.0',
+      '0.0 0.0 1.0',
+      '1.0 0.0 1.0',
+      '0.0 1.0 1.0',
+      '1.0 1.0 1.0',
+    ].join('\n')
+    const rgba = new Uint8Array([90, 150, 210, 201, 200, 80, 60, 177])
+    applyCubeLutRgba(cube, rgba, 2, 1, true)
+    expect(Math.abs(rgba[0]! - 90)).toBeLessThanOrEqual(1)
+    expect(rgba[3]).toBe(201)
+    expect(rgba[7]).toBe(177)
+
+    // Extract a 2-column PNG sprite sheet from a 2-frame animated GIF
+    const gifBytes = encodeGif([rgb, rgb], 2, 2, 10)
+    const sheetPng = extractThumbnailPng(gifBytes, { gridCols: 2, count: 2 })
+    const sheetDec = decodePng(sheetPng)
+    expect(sheetDec.width).toBe(4)
+    expect(sheetDec.height).toBe(2)
+
+    expect(() => encodePng(new Uint8Array(2), 2, 2, 3)).toThrow(RangeError)
+    expect(() => decodePng(new Uint8Array(0))).toThrow(RangeError)
+    expect(() => extractThumbnailPng(new Uint8Array(0))).toThrow(RangeError)
   })
 })

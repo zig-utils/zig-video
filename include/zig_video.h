@@ -215,6 +215,39 @@ zig_video_status zig_video_measure_loudness_i16_v1(
     zig_video_loudness *out_loudness
 );
 
+zig_video_status zig_video_encode_png_v1(
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    uint8_t channels,
+    zig_video_bytes *out_bytes
+);
+
+zig_video_status zig_video_decode_png_v1(
+    const uint8_t *png_bytes,
+    size_t len,
+    zig_video_image_rgb24 *out_image
+);
+
+zig_video_status zig_video_apply_cube_lut_rgba_v1(
+    const uint8_t *cube_text,
+    size_t cube_len,
+    uint8_t *rgba_inplace,
+    uint32_t width,
+    uint32_t height,
+    uint8_t use_tetrahedral
+);
+
+zig_video_status zig_video_extract_thumbnail_png_v1(
+    const uint8_t *input,
+    size_t input_len,
+    uint32_t max_width,
+    uint32_t max_height,
+    uint32_t grid_cols,
+    uint32_t count,
+    zig_video_bytes *out_png
+);
+
 void zig_video_bytes_free_v1(zig_video_bytes *buf);
 void zig_video_image_free_v1(zig_video_image_rgb24 *image);
 void zig_video_audio_i16_free_v1(zig_video_audio_i16 *audio);
