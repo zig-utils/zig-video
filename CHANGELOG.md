@@ -20,6 +20,9 @@
 - Added C99 ABI and Bun FFI APIs for lossless PNG encode/decode (`encodePng`, `decodePng`), 3D `.cube` LUT RGBA grading (`applyCubeLutRgba`), and video thumbnail PNG extraction (`extractThumbnailPng`).
 - Added lossless PNG support to `ImageSequenceSource`, `ImageSequenceSink` (preserving RGBA32 alpha), and `ConversionPipeline` (PNG <-> GIF / MJPEG / AVI transcoding).
 - Vectorized PSNR (`@Vector(16, u8)`/`u32`), zero-allocation 8x8 SIMD SSIM (`@Vector(8, u32)`), SIMD black-frame and frame-difference detection, and SIMD `ColorSpaceConverter` (`yuv_rgb` delegation plus RGBA32/BGRA32/BGR24 <-> YUV420p/NV12/NV21) with new benchmarks.
+- Upgraded `src/containers/png.zig` with 32K hash-chain LZ77 + 1-step lazy matching, precomputed Fixed Huffman tables, chunked Adler-32, 5-filter adaptive scanline selection (`None`/`Sub`/`Up`/`Average`/`Paeth`), 16-bit channel decoding, and `tRNS` transparency support, plus PNG encode/decode benchmarks.
+- Vectorized scene-cut detection (reusable edge buffers, SIMD Sobel, pixel/edge diff, 16x16 SAD), SIMD deinterlace (`bob`/`blend`/`linear`), and SIMD audio visualization (`WaveformGenerator`/`SpectrogramGenerator` direct `renderPng` and `AudioMeter`), with scenecut and deinterlace benchmarks.
+- Added PSNR, SSIM, and black-frame analysis APIs to C99 ABI and Bun FFI (`calculatePsnrYuv420p`, `calculateSsimYuv420p`, `detectBlackFrame`) and `zig-video quality` / `zig-video detect` CLI commands.
 
 ## 0.1.0
 
