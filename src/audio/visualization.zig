@@ -1,4 +1,35 @@
 const std = @import("std");
+const png = @import("../containers/png.zig");
+
+fn sumSquaresSimd(samples: []const f32) f32 {
+    const Vec8f = @Vector(8, f32);
+    var v_sum: Vec8f = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= samples.len) : (i += 8) {
+        const v: Vec8f = samples[i..][0..8].*;
+        v_sum += v * v;
+    }
+    var sum: f32 = @reduce(.Add, v_sum);
+    while (i < samples.len) : (i += 1) {
+        sum += samples[i] * samples[i];
+    }
+    return sum;
+}
+
+fn peakAbsSimd(samples: []const f32) f32 {
+    const Vec8f = @Vector(8, f32);
+    var v_max: Vec8f = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= samples.len) : (i += 8) {
+        const v: Vec8f = samples[i..][0..8].*;
+        v_max = @max(v_max, @abs(v));
+    }
+    var peak: f32 = @reduce(.Max, v_max);
+    while (i < samples.len) : (i += 1) {
+        peak = @max(peak, @abs(samples[i]));
+    }
+    return peak;
+}
 
 /// Waveform generator
 pub const WaveformGenerator = struct {
@@ -36,7 +67,9 @@ pub const WaveformGenerator = struct {
     }
 
     pub fn generateFromSamples(self: *WaveformGenerator, samples: []const f32, channel_count: u8) ![]u8 {
-        const pixel_count = self.width * self.height * 4; // RGBA
+        if (self.width == 0 or self.height == 0) return error.InvalidDimensions;
+        const px_total = std.math.mul(usize, self.width, self.height) catch return error.InvalidDimensions;
+        const pixel_count = std.math.mul(usize, px_total, 4) catch return error.InvalidDimensions;
         var pixels = try self.allocator.alloc(u8, pixel_count);
 
         // Clear to background
@@ -51,7 +84,7 @@ pub const WaveformGenerator = struct {
         // Draw center line
         if (self.colors.center_line) |center| {
             const center_y = self.height / 2;
-            i = center_y * self.width * 4;
+            i = @as(usize, center_y) * @as(usize, self.width) * 4;
             var x: u32 = 0;
             while (x < self.width) : (x += 1) {
                 pixels[i] = @truncate(center >> 24);
@@ -72,14 +105,20 @@ pub const WaveformGenerator = struct {
             const sample_start = x * samples_per_pixel * channel_count;
             const sample_end = @min(sample_start + samples_per_pixel * channel_count, samples.len);
 
-            // Calculate RMS for this pixel
+            // Calculate RMS for this pixel (SIMD fast path for contiguous mono)
             var sum: f32 = 0;
             var count: usize = 0;
-            var s = sample_start;
-            while (s < sample_end) : (s += channel_count) {
-                const sample = samples[s];
-                sum += sample * sample;
-                count += 1;
+            if (channel_count == 1) {
+                const seg = samples[sample_start..sample_end];
+                sum = sumSquaresSimd(seg);
+                count = seg.len;
+            } else {
+                var s = sample_start;
+                while (s < sample_end) : (s += channel_count) {
+                    const sample = samples[s];
+                    sum += sample * sample;
+                    count += 1;
+                }
             }
 
             const rms = if (count > 0) @sqrt(sum / @as(f32, @floatFromInt(count))) else 0.0;
@@ -89,6 +128,13 @@ pub const WaveformGenerator = struct {
         }
 
         return pixels;
+    }
+
+    /// Render the waveform directly into a lossless RGBA32 PNG buffer.
+    pub fn renderPng(self: *WaveformGenerator, samples: []const f32, channel_count: u8) ![]u8 {
+        const rgba = try self.generateFromSamples(samples, channel_count);
+        defer self.allocator.free(rgba);
+        return png.encodeRgba32(self.allocator, rgba, self.width, self.height);
     }
 
     fn drawColumn(self: *WaveformGenerator, pixels: []u8, x: u32, amplitude: f32) !void {
@@ -130,7 +176,9 @@ pub const WaveformGenerator = struct {
     }
 
     pub fn generateStereo(self: *WaveformGenerator, left: []const f32, right: []const f32) ![]u8 {
-        const pixel_count = self.width * self.height * 4;
+        if (self.width == 0 or self.height == 0) return error.InvalidDimensions;
+        const px_total = std.math.mul(usize, self.width, self.height) catch return error.InvalidDimensions;
+        const pixel_count = std.math.mul(usize, px_total, 4) catch return error.InvalidDimensions;
         var pixels = try self.allocator.alloc(u8, pixel_count);
 
         // Clear to background
@@ -152,10 +200,9 @@ pub const WaveformGenerator = struct {
                     const spp = @divFloor(ch.len, gen.width);
                     if (spp == 0) return;
                     for (0..gen.width) |x| {
-                        var sum: f32 = 0.0;
                         const start = x * spp;
                         const end = @min(start + spp, ch.len);
-                        for (ch[start..end]) |s| sum += s * s;
+                        const sum = sumSquaresSimd(ch[start..end]);
                         const rms = @min(@sqrt(sum / @as(f32, @floatFromInt(end - start))), 1.0);
                         const bh: u32 = @intFromFloat(rms * @as(f32, @floatFromInt(max_h)));
                         const y0 = cy -| bh;
@@ -208,7 +255,9 @@ pub const SpectrogramGenerator = struct {
     pub fn generateFromSamples(self: *SpectrogramGenerator, samples: []const f32, sample_rate: u32) ![]u8 {
         _ = sample_rate;
 
-        const pixel_count = self.width * self.height * 4;
+        if (self.width == 0 or self.height == 0) return error.InvalidDimensions;
+        const px_total = std.math.mul(usize, self.width, self.height) catch return error.InvalidDimensions;
+        const pixel_count = std.math.mul(usize, px_total, 4) catch return error.InvalidDimensions;
         var pixels = try self.allocator.alloc(u8, pixel_count);
 
         // Initialize to black
@@ -246,6 +295,13 @@ pub const SpectrogramGenerator = struct {
         }
 
         return pixels;
+    }
+
+    /// Render the spectrogram directly into a lossless RGBA32 PNG buffer.
+    pub fn renderPng(self: *SpectrogramGenerator, samples: []const f32, sample_rate: u32) ![]u8 {
+        const rgba = try self.generateFromSamples(samples, sample_rate);
+        defer self.allocator.free(rgba);
+        return png.encodeRgba32(self.allocator, rgba, self.width, self.height);
     }
 
     fn magnitudeToColor(self: *SpectrogramGenerator, magnitude: f32) u32 {
@@ -377,18 +433,11 @@ pub const AudioMeter = struct {
     pub fn update(self: *AudioMeter, samples: []const f32, channels: u8) void {
         if (samples.len == 0) return;
 
-        // Calculate peak
-        var peak: f32 = 0.0;
-        for (samples) |sample| {
-            peak = @max(peak, @abs(sample));
-        }
+        // Calculate peak and RMS with SIMD
+        const peak = peakAbsSimd(samples);
         self.peak_level_db = if (peak > 0.0) 20.0 * @log10(peak) else -std.math.inf(f32);
 
-        // Calculate RMS
-        var sum: f32 = 0.0;
-        for (samples) |sample| {
-            sum += sample * sample;
-        }
+        const sum = sumSquaresSimd(samples);
         const rms = @sqrt(sum / @as(f32, @floatFromInt(samples.len)));
         self.rms_level_db = if (rms > 0.0) 20.0 * @log10(rms) else -std.math.inf(f32);
 
@@ -462,4 +511,21 @@ test "WaveformGenerator, SpectrogramGenerator, SpectrumAnalyzer, and AudioMeter"
     meter.update(&stereo, 2);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), meter.getPhaseCorrelation(), 0.001);
     try std.testing.expect(meter.getPeakLevelDb() < 0.0);
+
+    // Direct PNG rendering for waveform and spectrogram
+    const wf_png = try wf.renderPng(&samples, 1);
+    defer allocator.free(wf_png);
+    try std.testing.expect(png.isPng(wf_png));
+    var wf_dec = try png.decode(allocator, wf_png);
+    defer wf_dec.deinit();
+    try std.testing.expectEqual(@as(u32, 16), wf_dec.width);
+    try std.testing.expectEqual(@as(u32, 16), wf_dec.height);
+
+    const sg_png = try sg.renderPng(&samples, 48000);
+    defer allocator.free(sg_png);
+    try std.testing.expect(png.isPng(sg_png));
+    var sg_dec = try png.decode(allocator, sg_png);
+    defer sg_dec.deinit();
+    try std.testing.expectEqual(@as(u32, 8), sg_dec.width);
+    try std.testing.expectEqual(@as(u32, 32), sg_dec.height);
 }

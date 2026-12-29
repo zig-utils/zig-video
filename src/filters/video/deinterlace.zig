@@ -151,12 +151,12 @@ pub const DeinterlaceFilter = struct {
                         const below_offset = below_y * src_stride;
                         const dst_offset = y * dst_stride;
 
-                        for (0..line_bytes) |x| {
-                            if (above_offset + x < src.len and below_offset + x < src.len and dst_offset + x < dst.len) {
-                                const above: u16 = src[above_offset + x];
-                                const below: u16 = src[below_offset + x];
-                                dst[dst_offset + x] = @intCast((above + below) / 2);
-                            }
+                        if (above_offset + line_bytes <= src.len and below_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
+                            blendRowHalfSimd(
+                                dst[dst_offset..][0..line_bytes],
+                                src[above_offset..][0..line_bytes],
+                                src[below_offset..][0..line_bytes],
+                            );
                         }
                     }
                 }
@@ -187,17 +187,16 @@ pub const DeinterlaceFilter = struct {
                             } else {
                                 const above_y = if (y > 0) y - 1 else y;
                                 const below_y = if (y < chroma_height - 1) y + 1 else y;
+                                const above_offset = above_y * src_stride;
+                                const below_offset = below_y * src_stride;
+                                const dst_offset = y * dst_stride;
 
-                                for (0..chroma_width) |x| {
-                                    const above_offset = above_y * src_stride + x;
-                                    const below_offset = below_y * src_stride + x;
-                                    const dst_offset = y * dst_stride + x;
-
-                                    if (above_offset < src_plane.len and below_offset < src_plane.len and dst_offset < dst_plane.len) {
-                                        const above: u16 = src_plane[above_offset];
-                                        const below: u16 = src_plane[below_offset];
-                                        dst_plane[dst_offset] = @intCast((above + below) / 2);
-                                    }
+                                if (above_offset + chroma_width <= src_plane.len and below_offset + chroma_width <= src_plane.len and dst_offset + chroma_width <= dst_plane.len) {
+                                    blendRowHalfSimd(
+                                        dst_plane[dst_offset..][0..chroma_width],
+                                        src_plane[above_offset..][0..chroma_width],
+                                        src_plane[below_offset..][0..chroma_width],
+                                    );
                                 }
                             }
                         }
@@ -236,20 +235,18 @@ pub const DeinterlaceFilter = struct {
                 for (0..input.height) |y| {
                     const above_y = if (y > 0) y - 1 else y;
                     const below_y = if (y < input.height - 1) y + 1 else y;
+                    const curr_offset = y * src_stride;
+                    const above_offset = above_y * src_stride;
+                    const below_offset = below_y * src_stride;
+                    const dst_offset = y * dst_stride;
 
-                    for (0..line_bytes) |x| {
-                        const curr_offset = y * src_stride + x;
-                        const above_offset = above_y * src_stride + x;
-                        const below_offset = below_y * src_stride + x;
-                        const dst_offset = y * dst_stride + x;
-
-                        if (curr_offset < src.len and above_offset < src.len and below_offset < src.len and dst_offset < dst.len) {
-                            const curr: u32 = src[curr_offset];
-                            const above: u32 = src[above_offset];
-                            const below: u32 = src[below_offset];
-                            // 50% current, 25% above, 25% below
-                            dst[dst_offset] = @intCast((curr * 2 + above + below) / 4);
-                        }
+                    if (curr_offset + line_bytes <= src.len and above_offset + line_bytes <= src.len and below_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
+                        blendRow121Simd(
+                            dst[dst_offset..][0..line_bytes],
+                            src[curr_offset..][0..line_bytes],
+                            src[above_offset..][0..line_bytes],
+                            src[below_offset..][0..line_bytes],
+                        );
                     }
                 }
             }
@@ -315,23 +312,20 @@ pub const DeinterlaceFilter = struct {
                         const near_above_y = if (y > 0) y - 1 else y;
                         const near_below_y = if (y < input.height - 1) y + 1 else y;
 
-                        for (0..line_bytes) |x| {
-                            const above_offset = above_y * src_stride + x;
-                            const below_offset = below_y * src_stride + x;
-                            const near_above_offset = near_above_y * src_stride + x;
-                            const near_below_offset = near_below_y * src_stride + x;
-                            const dst_offset = y * dst_stride + x;
+                        const above_offset = above_y * src_stride;
+                        const below_offset = below_y * src_stride;
+                        const near_above_offset = near_above_y * src_stride;
+                        const near_below_offset = near_below_y * src_stride;
+                        const dst_offset = y * dst_stride;
 
-                            if (above_offset < src.len and below_offset < src.len and near_above_offset < src.len and near_below_offset < src.len and dst_offset < dst.len) {
-                                const above: u32 = src[above_offset];
-                                const below: u32 = src[below_offset];
-                                const near_above: u32 = src[near_above_offset];
-                                const near_below: u32 = src[near_below_offset];
-
-                                // Weight: 40% near neighbors, 10% far neighbors
-                                const result = (near_above * 4 + near_below * 4 + above + below) / 10;
-                                dst[dst_offset] = @intCast(@min(255, result));
-                            }
+                        if (above_offset + line_bytes <= src.len and below_offset + line_bytes <= src.len and near_above_offset + line_bytes <= src.len and near_below_offset + line_bytes <= src.len and dst_offset + line_bytes <= dst.len) {
+                            blendRowLinearSimd(
+                                dst[dst_offset..][0..line_bytes],
+                                src[near_above_offset..][0..line_bytes],
+                                src[near_below_offset..][0..line_bytes],
+                                src[above_offset..][0..line_bytes],
+                                src[below_offset..][0..line_bytes],
+                            );
                         }
                     }
                 }
@@ -629,6 +623,72 @@ pub const FieldSeparator = struct {
 };
 
 // ============================================================================
+// SIMD Row Interpolation Helpers
+// ============================================================================
+
+fn blendRowHalfSimd(dst: []u8, above: []const u8, below: []const u8) void {
+    const n = dst.len;
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u16 = @Vector(16, u16);
+    const v_shift: @Vector(16, u4) = @splat(1);
+    var x: usize = 0;
+    while (x + 16 <= n) : (x += 16) {
+        const a: Vec16u16 = @intCast(@as(Vec16u8, above[x..][0..16].*));
+        const b: Vec16u16 = @intCast(@as(Vec16u8, below[x..][0..16].*));
+        dst[x..][0..16].* = @as(Vec16u8, @intCast((a + b) >> v_shift));
+    }
+    while (x < n) : (x += 1) {
+        dst[x] = @intCast((@as(u16, above[x]) + @as(u16, below[x])) >> 1);
+    }
+}
+
+fn blendRow121Simd(dst: []u8, curr: []const u8, above: []const u8, below: []const u8) void {
+    const n = dst.len;
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u16 = @Vector(16, u16);
+    const v_shift1: @Vector(16, u4) = @splat(1);
+    const v_shift2: @Vector(16, u4) = @splat(2);
+    var x: usize = 0;
+    while (x + 16 <= n) : (x += 16) {
+        const c: Vec16u16 = @intCast(@as(Vec16u8, curr[x..][0..16].*));
+        const a: Vec16u16 = @intCast(@as(Vec16u8, above[x..][0..16].*));
+        const b: Vec16u16 = @intCast(@as(Vec16u8, below[x..][0..16].*));
+        dst[x..][0..16].* = @as(Vec16u8, @intCast(((c << v_shift1) + a + b) >> v_shift2));
+    }
+    while (x < n) : (x += 1) {
+        dst[x] = @intCast((@as(u16, curr[x]) * 2 + @as(u16, above[x]) + @as(u16, below[x])) >> 2);
+    }
+}
+
+fn blendRowLinearSimd(
+    dst: []u8,
+    near_above: []const u8,
+    near_below: []const u8,
+    far_above: []const u8,
+    far_below: []const u8,
+) void {
+    const n = dst.len;
+    const Vec8u8 = @Vector(8, u8);
+    const Vec8u32 = @Vector(8, u32);
+    const v_mul: Vec8u32 = @splat(6554); // exact (s * 6554) >> 16 == s / 10 for 0 <= s <= 2550
+    const v_shift2: @Vector(8, u5) = @splat(2);
+    const v_shift16: @Vector(8, u5) = @splat(16);
+    var x: usize = 0;
+    while (x + 8 <= n) : (x += 8) {
+        const na: Vec8u32 = @intCast(@as(Vec8u8, near_above[x..][0..8].*));
+        const nb: Vec8u32 = @intCast(@as(Vec8u8, near_below[x..][0..8].*));
+        const fa: Vec8u32 = @intCast(@as(Vec8u8, far_above[x..][0..8].*));
+        const fb: Vec8u32 = @intCast(@as(Vec8u8, far_below[x..][0..8].*));
+        const sum = ((na + nb) << v_shift2) + fa + fb;
+        dst[x..][0..8].* = @as(Vec8u8, @intCast((sum * v_mul) >> v_shift16));
+    }
+    while (x < n) : (x += 1) {
+        const sum: u32 = (@as(u32, near_above[x]) + @as(u32, near_below[x])) * 4 + @as(u32, far_above[x]) + @as(u32, far_below[x]);
+        dst[x] = @intCast(sum / 10);
+    }
+}
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 
@@ -703,4 +763,35 @@ test "DeinterlaceFilter handles 1-line frames and FieldSeparator rejects height 
 
     const sep = FieldSeparator.init(allocator);
     try std.testing.expectError(VideoError.InvalidDimensions, sep.extractField(&single_row, true));
+}
+
+test "SIMD DeinterlaceFilter bob, blend, and linear match exact row formulas" {
+    const allocator = std.testing.allocator;
+    // Width 19 (19 * 4 = 76 bytes = 4x16 SIMD + 12-byte tail)
+    var vf = try VideoFrame.init(allocator, 19, 4, .rgba32);
+    defer vf.deinit();
+    const row_vals = [4]u8{ 40, 120, 200, 80 };
+    const p = vf.getPlane(0).?;
+    for (0..4) |y| {
+        @memset(p[y * vf.strides[0] ..][0 .. 19 * 4], row_vals[y]);
+    }
+
+    const bob = DeinterlaceFilter.init(allocator, .bob);
+    var out_bob = try bob.apply(&vf);
+    defer out_bob.deinit();
+    // Row 1 interpolated from row 0 (40) and row 2 (200) -> 120
+    try std.testing.expectEqual(@as(u8, 40), out_bob.getPlane(0).?[0]);
+    try std.testing.expectEqual(@as(u8, 120), out_bob.getPlane(0).?[out_bob.strides[0] + 75]);
+
+    const blend = DeinterlaceFilter.init(allocator, .blend);
+    var out_blend = try blend.apply(&vf);
+    defer out_blend.deinit();
+    // Row 1: (120*2 + 40 + 200) / 4 = 120; Row 2: (200*2 + 120 + 80) / 4 = 150
+    try std.testing.expectEqual(@as(u8, 150), out_blend.getPlane(0).?[2 * out_blend.strides[0] + 75]);
+
+    const lin = DeinterlaceFilter.init(allocator, .linear);
+    var out_lin = try lin.apply(&vf);
+    defer out_lin.deinit();
+    // Row 1: near=(40,200), far=(40,80) -> (40*4 + 200*4 + 40 + 80) / 10 = 108
+    try std.testing.expectEqual(@as(u8, 108), out_lin.getPlane(0).?[out_lin.strides[0] + 75]);
 }

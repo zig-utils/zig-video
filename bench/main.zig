@@ -30,6 +30,7 @@ var flac_pcm: [4096 * 2]i32 = undefined;
 var flac_fixture: []u8 = &.{};
 var scale_src_frame: video.VideoFrame = undefined;
 var cs_rgba_frame: video.VideoFrame = undefined;
+var scenecut_detector: video.ScenecutDetector = undefined;
 var lut_rgba_buf: [SCALE_SRC_W * SCALE_SRC_H * 4]u8 = undefined;
 var lut3d_fixture: video.Lut3D = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
@@ -204,6 +205,18 @@ fn benchColorspaceRgbaToYuv420() void {
     sink +%= out.data[0];
 }
 
+fn benchScenecut640x360() void {
+    const res = scenecut_detector.processFrame(&yuv_ref_buf, WIDTH, HEIGHT) catch return;
+    if (res) |r| sink +%= r.frame_number;
+}
+
+fn benchDeinterlaceBlend640x360() void {
+    const filter = video.DeinterlaceFilter.init(bench_alloc, .blend);
+    var out = filter.apply(&cs_rgba_frame) catch return;
+    defer out.deinit();
+    sink +%= out.data[0];
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
@@ -250,6 +263,9 @@ pub fn main(init: std.process.Init) !void {
     cs_rgba_frame = try video.VideoFrame.init(bench_alloc, WIDTH, HEIGHT, .rgba32);
     defer cs_rgba_frame.deinit();
     @memset(cs_rgba_frame.data, 140);
+    scenecut_detector = video.ScenecutDetector.init(bench_alloc, .{ .min_scene_length_frames = 1 });
+    defer scenecut_detector.deinit();
+    _ = try scenecut_detector.processFrame(&yuv_ref_buf, WIDTH, HEIGHT);
     @memset(&lut_rgba_buf, 128);
     lut3d_fixture = try video.LutGenerator.createIdentity3D(33, bench_alloc);
     defer lut3d_fixture.deinit();
@@ -328,6 +344,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("ssim 640x360 YUV420p", benchSsim640x360);
     try suite.add("detectBlackFrame 640x360", benchDetectBlackFrame640x360);
     try suite.add("colorspace rgba32->yuv420p 640x360", benchColorspaceRgbaToYuv420);
+    try suite.add("scenecut 640x360 luma", benchScenecut640x360);
+    try suite.add("deinterlace blend 640x360 RGBA", benchDeinterlaceBlend640x360);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

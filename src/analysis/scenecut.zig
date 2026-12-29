@@ -36,6 +36,7 @@ pub const ScenecutDetector = struct {
     previous_histogram: ?Histogram = null,
     previous_frame: ?[]u8 = null,
     previous_edges: ?[]f32 = null,
+    scratch_edges: ?[]f32 = null,
     frame_count: u32 = 0,
     last_scene_frame: u32 = 0,
     history: std.ArrayList(f32), // Difference history for adaptive threshold
@@ -54,6 +55,9 @@ pub const ScenecutDetector = struct {
             self.allocator.free(frame);
         }
         if (self.previous_edges) |edges| {
+            self.allocator.free(edges);
+        }
+        if (self.scratch_edges) |edges| {
             self.allocator.free(edges);
         }
         self.history.deinit(self.allocator);
@@ -95,13 +99,16 @@ pub const ScenecutDetector = struct {
                 pixel_diff = calculatePixelDifference(prev_frame, luma);
             }
 
-            // Calculate edge difference and transfer ownership cleanly on success.
-            const current_edges = try calculateEdgeMap(luma, width, height, self.allocator);
+            // Calculate edge difference reusing scratch_edges across frames.
+            const current_edges = try self.acquireScratchEdges(luma.len);
+            computeEdgeMapInto(luma, width, height, current_edges);
             if (self.previous_edges) |prev_edges| {
                 edge_diff = calculateEdgeDifference(prev_edges, current_edges);
-                self.allocator.free(prev_edges);
             }
+            // Swap previous_edges and scratch_edges so next frame reuses the old buffer.
+            const old_prev = self.previous_edges;
             self.previous_edges = current_edges;
+            self.scratch_edges = old_prev;
 
             // Determine threshold
             var threshold = self.options.threshold;
@@ -150,6 +157,19 @@ pub const ScenecutDetector = struct {
         return null;
     }
 
+    fn acquireScratchEdges(self: *ScenecutDetector, len: usize) ![]f32 {
+        if (self.scratch_edges) |buf| {
+            if (buf.len == len) return buf;
+            const next = try self.allocator.alloc(f32, len);
+            self.allocator.free(buf);
+            self.scratch_edges = next;
+            return next;
+        }
+        const next = try self.allocator.alloc(f32, len);
+        self.scratch_edges = next;
+        return next;
+    }
+
     fn replacePreviousFrame(self: *ScenecutDetector, luma: []const u8) !void {
         if (self.previous_frame) |old_frame| {
             if (old_frame.len == luma.len) {
@@ -196,6 +216,10 @@ pub const ScenecutDetector = struct {
         if (self.previous_edges) |edges| {
             self.allocator.free(edges);
             self.previous_edges = null;
+        }
+        if (self.scratch_edges) |edges| {
+            self.allocator.free(edges);
+            self.scratch_edges = null;
         }
         self.previous_histogram = null;
         self.frame_count = 0;
@@ -262,13 +286,31 @@ fn calculatePixelDifference(frame1: []const u8, frame2: []const u8) f32 {
     if (frame1.len != frame2.len) return 1.0;
     if (frame1.len == 0) return 0.0;
 
+    const n = frame1.len;
+    const Vec16u8 = @Vector(16, u8);
+    const Vec16u32 = @Vector(16, u32);
+    const Vec16u64 = @Vector(16, u64);
+
     var sum_diff: u64 = 0;
-    for (frame1, frame2) |p1, p2| {
-        const diff = if (p1 > p2) p1 - p2 else p2 - p1;
-        sum_diff += diff;
+    var i: usize = 0;
+    while (i + 16 <= n) {
+        const block_end = @min(n - (n & 15), i + 4096 * 16);
+        var v_acc: Vec16u32 = @splat(0);
+        while (i < block_end) : (i += 16) {
+            const a: Vec16u8 = frame1[i..][0..16].*;
+            const b: Vec16u8 = frame2[i..][0..16].*;
+            const diff: Vec16u8 = @max(a, b) - @min(a, b);
+            v_acc += @as(Vec16u32, @intCast(diff));
+        }
+        sum_diff += @reduce(.Add, @as(Vec16u64, @intCast(v_acc)));
+    }
+    while (i < n) : (i += 1) {
+        const p1 = frame1[i];
+        const p2 = frame2[i];
+        sum_diff += if (p1 > p2) p1 - p2 else p2 - p1;
     }
 
-    const max_diff = @as(u64, 255) * frame1.len;
+    const max_diff = @as(u64, 255) * n;
     return @as(f32, @floatFromInt(sum_diff)) / @as(f32, @floatFromInt(max_diff));
 }
 
@@ -283,45 +325,101 @@ fn calculateEdgeMap(
     allocator: Allocator,
 ) ![]f32 {
     const edges = try allocator.alloc(f32, luma.len);
-    @memset(edges, 0);
+    computeEdgeMapInto(luma, width, height, edges);
+    return edges;
+}
+
+fn computeEdgeMapInto(luma: []const u8, width: u32, height: u32, edges: []f32) void {
     const w_usize: usize = width;
     const h_usize: usize = height;
-    const pixels = std.math.mul(usize, w_usize, h_usize) catch return edges;
-    if (w_usize < 3 or h_usize < 3 or luma.len < pixels) return edges;
-
-    for (1..h_usize - 1) |y| {
-        for (1..w_usize - 1) |x| {
-            const idx = y * w_usize + x;
-
-            // Sobel operator
-            const nw = @as(f32, @floatFromInt(luma[idx - w_usize - 1]));
-            const n = @as(f32, @floatFromInt(luma[idx - w_usize]));
-            const ne = @as(f32, @floatFromInt(luma[idx - w_usize + 1]));
-            const w = @as(f32, @floatFromInt(luma[idx - 1]));
-            const e = @as(f32, @floatFromInt(luma[idx + 1]));
-            const sw = @as(f32, @floatFromInt(luma[idx + w_usize - 1]));
-            const s = @as(f32, @floatFromInt(luma[idx + w_usize]));
-            const se = @as(f32, @floatFromInt(luma[idx + w_usize + 1]));
-
-            const gx = (ne + 2.0 * e + se) - (nw + 2.0 * w + sw);
-            const gy = (sw + 2.0 * s + se) - (nw + 2.0 * n + ne);
-
-            edges[idx] = @sqrt(gx * gx + gy * gy);
-        }
+    const pixels = std.math.mul(usize, w_usize, h_usize) catch {
+        @memset(edges, 0);
+        return;
+    };
+    if (w_usize < 3 or h_usize < 3 or luma.len < pixels or edges.len < pixels) {
+        @memset(edges, 0);
+        return;
     }
 
-    return edges;
+    // Zero top, bottom, and trailing padding
+    @memset(edges[0..w_usize], 0);
+    @memset(edges[(h_usize - 1) * w_usize .. edges.len], 0);
+
+    const Vec8u8 = @Vector(8, u8);
+    const Vec8i32 = @Vector(8, i32);
+    const Vec8f32 = @Vector(8, f32);
+    const v_two: Vec8i32 = @splat(2);
+
+    for (1..h_usize - 1) |y| {
+        const row_above = (y - 1) * w_usize;
+        const row_curr = y * w_usize;
+        const row_below = (y + 1) * w_usize;
+
+        edges[row_curr] = 0;
+        edges[row_curr + w_usize - 1] = 0;
+
+        var x: usize = 1;
+        while (x + 8 <= w_usize - 1) : (x += 8) {
+            const nw: Vec8i32 = @intCast(@as(Vec8u8, luma[row_above + x - 1 ..][0..8].*));
+            const n: Vec8i32 = @intCast(@as(Vec8u8, luma[row_above + x ..][0..8].*));
+            const ne: Vec8i32 = @intCast(@as(Vec8u8, luma[row_above + x + 1 ..][0..8].*));
+            const w: Vec8i32 = @intCast(@as(Vec8u8, luma[row_curr + x - 1 ..][0..8].*));
+            const e: Vec8i32 = @intCast(@as(Vec8u8, luma[row_curr + x + 1 ..][0..8].*));
+            const sw: Vec8i32 = @intCast(@as(Vec8u8, luma[row_below + x - 1 ..][0..8].*));
+            const s: Vec8i32 = @intCast(@as(Vec8u8, luma[row_below + x ..][0..8].*));
+            const se: Vec8i32 = @intCast(@as(Vec8u8, luma[row_below + x + 1 ..][0..8].*));
+
+            const gx = (ne + e * v_two + se) - (nw + w * v_two + sw);
+            const gy = (sw + s * v_two + se) - (nw + n * v_two + ne);
+            const mag_sq: Vec8f32 = @floatFromInt(gx * gx + gy * gy);
+            const mag: Vec8f32 = @sqrt(mag_sq);
+            edges[row_curr + x ..][0..8].* = mag;
+        }
+
+        while (x < w_usize - 1) : (x += 1) {
+            const idx = row_curr + x;
+            const nw = @as(i32, luma[idx - w_usize - 1]);
+            const n = @as(i32, luma[idx - w_usize]);
+            const ne = @as(i32, luma[idx - w_usize + 1]);
+            const w = @as(i32, luma[idx - 1]);
+            const e = @as(i32, luma[idx + 1]);
+            const sw = @as(i32, luma[idx + w_usize - 1]);
+            const s = @as(i32, luma[idx + w_usize]);
+            const se = @as(i32, luma[idx + w_usize + 1]);
+
+            const gx = (ne + 2 * e + se) - (nw + 2 * w + sw);
+            const gy = (sw + 2 * s + se) - (nw + 2 * n + ne);
+            edges[idx] = @sqrt(@as(f32, @floatFromInt(gx * gx + gy * gy)));
+        }
+    }
 }
 
 fn calculateEdgeDifference(edges1: []const f32, edges2: []const f32) f32 {
     if (edges1.len != edges2.len) return 1.0;
 
+    const n = edges1.len;
+    const Vec8f32 = @Vector(8, f32);
     var sum_diff: f64 = 0;
     var sum_magnitude: f64 = 0;
 
-    for (edges1, edges2) |e1, e2| {
-        const diff = @abs(e1 - e2);
-        sum_diff += diff;
+    var i: usize = 0;
+    while (i + 8 <= n) {
+        const block_end = @min(n - (n & 7), i + 256 * 8);
+        var v_diff: Vec8f32 = @splat(0);
+        var v_mag: Vec8f32 = @splat(0);
+        while (i < block_end) : (i += 8) {
+            const e1: Vec8f32 = edges1[i..][0..8].*;
+            const e2: Vec8f32 = edges2[i..][0..8].*;
+            v_diff += @abs(e1 - e2);
+            v_mag += @max(e1, e2);
+        }
+        sum_diff += @as(f64, @reduce(.Add, v_diff));
+        sum_magnitude += @as(f64, @reduce(.Add, v_mag));
+    }
+    while (i < n) : (i += 1) {
+        const e1 = edges1[i];
+        const e2 = edges2[i];
+        sum_diff += @abs(e1 - e2);
         sum_magnitude += @max(e1, e2);
     }
 
@@ -440,11 +538,27 @@ pub const MotionAnalyzer = struct {
         y2: u32,
         width: u32,
     ) u32 {
-        var sad: u32 = 0;
         const w_usize: usize = width;
+        const bs: usize = self.block_size;
 
-        for (0..self.block_size) |dy| {
-            for (0..self.block_size) |dx| {
+        if (bs == 16 and
+            (@as(usize, y1) + 15) * w_usize + @as(usize, x1) + 16 <= frame1.len and
+            (@as(usize, y2) + 15) * w_usize + @as(usize, x2) + 16 <= frame2.len)
+        {
+            const Vec16u8 = @Vector(16, u8);
+            const Vec16u16 = @Vector(16, u16);
+            var acc: Vec16u16 = @splat(0);
+            for (0..16) |dy| {
+                const a: Vec16u8 = frame1[(@as(usize, y1) + dy) * w_usize + @as(usize, x1) ..][0..16].*;
+                const b: Vec16u8 = frame2[(@as(usize, y2) + dy) * w_usize + @as(usize, x2) ..][0..16].*;
+                acc += @as(Vec16u16, @intCast(@max(a, b) - @min(a, b)));
+            }
+            return @reduce(.Add, @as(@Vector(16, u32), @intCast(acc)));
+        }
+
+        var sad: u32 = 0;
+        for (0..bs) |dy| {
+            for (0..bs) |dx| {
                 const idx1 = (@as(usize, y1) + dy) * w_usize + (@as(usize, x1) + dx);
                 const idx2 = (@as(usize, y2) + dy) * w_usize + (@as(usize, x2) + dx);
 
@@ -490,12 +604,12 @@ pub fn classifyTransition(
     width: u32,
     height: u32,
 ) ShotBoundaryType {
-    const pixels = width * height;
-    if (prev_frame.len < pixels or curr_frame.len < pixels) return .unknown;
+    const pixels = std.math.mul(usize, width, height) catch return .unknown;
+    if (pixels == 0 or prev_frame.len < pixels or curr_frame.len < pixels) return .unknown;
 
     // Calculate average brightness
-    var prev_brightness: u32 = 0;
-    var curr_brightness: u32 = 0;
+    var prev_brightness: u64 = 0;
+    var curr_brightness: u64 = 0;
 
     for (0..pixels) |i| {
         prev_brightness += prev_frame[i];
