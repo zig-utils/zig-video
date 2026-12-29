@@ -17,6 +17,9 @@
 - Added Audio DSP methods (`measureLoudness`, `applyGainDb`, `normalizePeakDb`, `normalizeLufs`, `resample`, `remixChannels`) and `zig-video audio` CLI DSP/metering flags, plus C99 ABI and Bun FFI ITU-R BS.1770 LUFS loudness measurement (`measureLoudnessI16`).
 - Vectorized `ScaleFilter.scaleLanczos` (precomputed 6-tap table + `@Vector(4, f32)` RGBA) and `scaleArea` (`@Vector(4, f32)`), fixed a barycentric weighting bug in 3D LUT `tetraInterp`, and added precomputed-coordinate SIMD 3D LUT grading (`LutProcessor.apply3D_rgba_u8` / `apply3D_u8`) with benchmarks.
 - Implemented a zero-dependency pure-Zig RFC 2083 PNG encoder/decoder (`src/containers/png.zig`, self-contained RFC 1950/1951 Zlib/DEFLATE/INFLATE) and wired video thumbnail/sprite-sheet extraction (`extractThumbnailsFromMemory`, PNG/JPEG/BMP encoding, `zig-video thumb` CLI, and fuzzer coverage).
+- Added C99 ABI and Bun FFI APIs for lossless PNG encode/decode (`encodePng`, `decodePng`), 3D `.cube` LUT RGBA grading (`applyCubeLutRgba`), and video thumbnail PNG extraction (`extractThumbnailPng`).
+- Added lossless PNG support to `ImageSequenceSource`, `ImageSequenceSink` (preserving RGBA32 alpha), and `ConversionPipeline` (PNG <-> GIF / MJPEG / AVI transcoding).
+- Vectorized PSNR (`@Vector(16, u8)`/`u32`), zero-allocation 8x8 SIMD SSIM (`@Vector(8, u32)`), SIMD black-frame and frame-difference detection, and SIMD `ColorSpaceConverter` (`yuv_rgb` delegation plus RGBA32/BGRA32/BGR24 <-> YUV420p/NV12/NV21) with new benchmarks.
 
 ## 0.1.0
 
