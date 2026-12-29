@@ -121,6 +121,32 @@ typedef struct zig_video_loudness {
     double sample_peak_db;
 } zig_video_loudness;
 
+typedef struct zig_video_psnr {
+    double y;
+    double u;
+    double v;
+    double average;
+    double mse_y;
+    double mse_u;
+    double mse_v;
+} zig_video_psnr;
+
+typedef struct zig_video_ssim {
+    double y;
+    double u;
+    double v;
+    double average;
+} zig_video_ssim;
+
+typedef struct zig_video_black_frame {
+    float average_brightness;
+    float black_pixel_ratio;
+    uint8_t is_black;
+    uint8_t min_brightness;
+    uint8_t max_brightness;
+    uint8_t _reserved;
+} zig_video_black_frame;
+
 zig_video_status zig_video_rgba_to_yuv420p_v1(
     const uint8_t *rgba,
     uint32_t width,
@@ -246,6 +272,35 @@ zig_video_status zig_video_extract_thumbnail_png_v1(
     uint32_t grid_cols,
     uint32_t count,
     zig_video_bytes *out_png
+);
+
+zig_video_status zig_video_psnr_yuv420p_v1(
+    const uint8_t *reference,
+    const uint8_t *distorted,
+    size_t byte_len,
+    uint32_t width,
+    uint32_t height,
+    uint8_t bit_depth,
+    zig_video_psnr *out_psnr
+);
+
+zig_video_status zig_video_ssim_yuv420p_v1(
+    const uint8_t *reference,
+    const uint8_t *distorted,
+    size_t byte_len,
+    uint32_t width,
+    uint32_t height,
+    zig_video_ssim *out_ssim
+);
+
+zig_video_status zig_video_detect_black_frame_v1(
+    const uint8_t *luma,
+    size_t byte_len,
+    uint32_t width,
+    uint32_t height,
+    float threshold,
+    float black_ratio_threshold,
+    zig_video_black_frame *out_result
 );
 
 void zig_video_bytes_free_v1(zig_video_bytes *buf);

@@ -152,6 +152,18 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zig_video_psnr_yuv420p_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_ssim_yuv420p_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_detect_black_frame_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_image_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zig_video_audio_i16_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
@@ -323,268 +335,6 @@ export function decodeMjpeg(jpegBytes: Uint8Array): { width: number; height: num
   }
   finally {
     lib.symbols.zig_video_image_free_v1(ptr(outBuf))
-  }
-}
-
-export interface DecodedAudioI16 {
-  sampleRate: number
-  channels: number
-  bitsPerSample: number
-  samples: Int16Array
-}
-
-export interface CmafSummary {
-  totalBytes: number
-  durationMs: number
-  videoSegments: number
-  audioSegments: number
-}
-
-export function encodeFlacI16(samples: Int16Array, sampleRate: number, channels: number): Uint8Array {
-  if (samples.length === 0) {
-    throw new RangeError('zig-video encodeFlacI16: sample buffer must not be empty')
-  }
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
-    throw new RangeError('zig-video encodeFlacI16: sampleRate must be a positive integer')
-  }
-  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
-    throw new RangeError('zig-video encodeFlacI16: invalid channel count for sample buffer')
-  }
-  const outBuf = new ArrayBuffer(16)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_encode_flac_i16_v1(
-    ptr(samples),
-    samples.length,
-    sampleRate,
-    channels,
-    ptr(outBuf),
-  )
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video encodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  const dataPtr = Number(view.getBigUint64(0, true))
-  const len = Number(view.getBigUint64(8, true))
-  try {
-    return copyNativeBytes(dataPtr, len)
-  }
-  finally {
-    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
-  }
-}
-
-export function decodeFlacI16(flacBytes: Uint8Array): DecodedAudioI16 {
-  if (flacBytes.length === 0) {
-    throw new RangeError('zig-video decodeFlacI16: input buffer must not be empty')
-  }
-  const outBuf = new ArrayBuffer(24)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_decode_flac_i16_v1(ptr(flacBytes), flacBytes.length, ptr(outBuf))
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video decodeFlacI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  const samplesPtr = Number(view.getBigUint64(0, true))
-  const sampleCount = Number(view.getBigUint64(8, true))
-  const sampleRate = view.getUint32(16, true)
-  const channels = view.getUint16(20, true)
-  const bitsPerSample = view.getUint16(22, true)
-  try {
-    const bytes = copyNativeBytes(samplesPtr, sampleCount * 2)
-    return {
-      sampleRate,
-      channels,
-      bitsPerSample,
-      samples: new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount),
-    }
-  }
-  finally {
-    lib.symbols.zig_video_audio_i16_free_v1(ptr(outBuf))
-  }
-}
-
-export function segmentCmafToDir(input: Uint8Array, outDir: string, targetDurationMs = 4000): CmafSummary {
-  if (input.length === 0) {
-    throw new RangeError('zig-video segmentCmafToDir: input buffer must not be empty')
-  }
-  if (outDir.length === 0) {
-    throw new RangeError('zig-video segmentCmafToDir: outDir must not be empty')
-  }
-  const dirZ = textEncoder.encode(`${outDir}\0`)
-  const outBuf = new ArrayBuffer(24)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_segment_cmaf_dir_v1(
-    ptr(input),
-    input.length,
-    ptr(dirZ),
-    targetDurationMs,
-    ptr(outBuf),
-  )
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video segmentCmafToDir failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  return {
-    totalBytes: Number(view.getBigUint64(0, true)),
-    durationMs: Number(view.getBigUint64(8, true)),
-    videoSegments: view.getUint32(16, true),
-    audioSegments: view.getUint32(20, true),
-  }
-}
-
-export interface LoudnessMetrics {
-  integratedLufs: number
-  momentaryLufs: number
-  shortTermLufs: number
-  loudnessRange: number
-  truePeakDb: number
-  samplePeakDb: number
-}
-
-export function measureLoudnessI16(samples: Int16Array, sampleRate: number, channels: number): LoudnessMetrics {
-  if (samples.length === 0) {
-    throw new RangeError('zig-video measureLoudnessI16: sample buffer must not be empty')
-  }
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
-    throw new RangeError('zig-video measureLoudnessI16: sampleRate must be a positive integer')
-  }
-  if (!Number.isInteger(channels) || channels < 1 || channels > 8 || (samples.length % channels) !== 0) {
-    throw new RangeError('zig-video measureLoudnessI16: invalid channel count for sample buffer')
-  }
-  const outBuf = new ArrayBuffer(48)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_measure_loudness_i16_v1(
-    ptr(samples),
-    samples.length,
-    sampleRate,
-    channels,
-    ptr(outBuf),
-  )
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video measureLoudnessI16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  return {
-    integratedLufs: view.getFloat64(0, true),
-    momentaryLufs: view.getFloat64(8, true),
-    shortTermLufs: view.getFloat64(16, true),
-    loudnessRange: view.getFloat64(24, true),
-    truePeakDb: view.getFloat64(32, true),
-    samplePeakDb: view.getFloat64(40, true),
-  }
-}
-
-export function encodePng(
-  pixels: Uint8Array,
-  width: number,
-  height: number,
-  channels: 1 | 3 | 4 = 3,
-): Uint8Array {
-  assertPositiveDims(width, height, 'encodePng')
-  if (channels !== 1 && channels !== 3 && channels !== 4) {
-    throw new RangeError('zig-video encodePng: channels must be 1, 3, or 4')
-  }
-  if (pixels.length < width * height * channels) {
-    throw new RangeError('zig-video encodePng: pixel buffer too small for dimensions')
-  }
-  const outBuf = new ArrayBuffer(16)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_encode_png_v1(ptr(pixels), width, height, channels, ptr(outBuf))
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video encodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  const dataPtr = Number(view.getBigUint64(0, true))
-  const len = Number(view.getBigUint64(8, true))
-  try {
-    return copyNativeBytes(dataPtr, len)
-  }
-  finally {
-    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
-  }
-}
-
-export function decodePng(pngBytes: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
-  if (pngBytes.length === 0) {
-    throw new RangeError('zig-video decodePng: input buffer must not be empty')
-  }
-  const outBuf = new ArrayBuffer(24)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_decode_png_v1(ptr(pngBytes), pngBytes.length, ptr(outBuf))
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video decodePng failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  const pixelsPtr = Number(view.getBigUint64(0, true))
-  const byteLen = Number(view.getBigUint64(8, true))
-  const width = view.getUint32(16, true)
-  const height = view.getUint32(20, true)
-  try {
-    return { width, height, pixels: copyNativeBytes(pixelsPtr, byteLen) }
-  }
-  finally {
-    lib.symbols.zig_video_image_free_v1(ptr(outBuf))
-  }
-}
-
-export function applyCubeLutRgba(
-  cubeText: string | Uint8Array,
-  rgba: Uint8Array,
-  width: number,
-  height: number,
-  tetrahedral = true,
-): void {
-  assertPositiveDims(width, height, 'applyCubeLutRgba')
-  const cubeBytes = typeof cubeText === 'string' ? textEncoder.encode(cubeText) : cubeText
-  if (cubeBytes.length === 0) {
-    throw new RangeError('zig-video applyCubeLutRgba: LUT input must not be empty')
-  }
-  if (rgba.length < width * height * 4) {
-    throw new RangeError('zig-video applyCubeLutRgba: RGBA buffer too small for dimensions')
-  }
-  const status = lib.symbols.zig_video_apply_cube_lut_rgba_v1(
-    ptr(cubeBytes),
-    cubeBytes.length,
-    ptr(rgba),
-    width,
-    height,
-    tetrahedral ? 1 : 0,
-  )
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video applyCubeLutRgba failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-}
-
-export function extractThumbnailPng(
-  input: Uint8Array,
-  opts: { maxWidth?: number; maxHeight?: number; gridCols?: number; count?: number } = {},
-): Uint8Array {
-  if (input.length === 0) {
-    throw new RangeError('zig-video extractThumbnailPng: input buffer must not be empty')
-  }
-  const outBuf = new ArrayBuffer(16)
-  const view = new DataView(outBuf)
-  const status = lib.symbols.zig_video_extract_thumbnail_png_v1(
-    ptr(input),
-    input.length,
-    opts.maxWidth ?? 0,
-    opts.maxHeight ?? 0,
-    opts.gridCols ?? 0,
-    opts.count ?? 0,
-    ptr(outBuf),
-  )
-  if (status !== 0) {
-    const detail = lastErrorDetail()
-    throw new Error(`zig-video extractThumbnailPng failed (status ${status})${detail ? `: ${detail}` : ''}`)
-  }
-  const dataPtr = Number(view.getBigUint64(0, true))
-  const len = Number(view.getBigUint64(8, true))
-  try {
-    return copyNativeBytes(dataPtr, len)
-  }
-  finally {
-    lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
   }
 }
 
@@ -1001,5 +751,136 @@ export function extractThumbnailPng(
   }
   finally {
     lib.symbols.zig_video_bytes_free_v1(ptr(outBuf))
+  }
+}
+
+export interface PsnrMetrics {
+  y: number
+  u: number
+  v: number
+  average: number
+  mseY: number
+  mseU: number
+  mseV: number
+}
+
+export interface SsimMetrics {
+  y: number
+  u: number
+  v: number
+  average: number
+}
+
+export interface BlackFrameMetrics {
+  isBlack: boolean
+  averageBrightness: number
+  blackPixelRatio: number
+  minBrightness: number
+  maxBrightness: number
+}
+
+export function calculatePsnrYuv420p(
+  reference: Uint8Array,
+  distorted: Uint8Array,
+  width: number,
+  height: number,
+  bitDepth = 8,
+): PsnrMetrics {
+  assertPositiveDims(width, height, 'calculatePsnrYuv420p')
+  const expected = width * height + Math.floor((width * height) / 4) * 2
+  if (reference.length !== distorted.length || reference.length < expected) {
+    throw new RangeError('zig-video calculatePsnrYuv420p: YUV420p buffers must match and fit dimensions')
+  }
+  const outBuf = new ArrayBuffer(56)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_psnr_yuv420p_v1(
+    ptr(reference),
+    ptr(distorted),
+    reference.length,
+    width,
+    height,
+    bitDepth,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video calculatePsnrYuv420p failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    y: view.getFloat64(0, true),
+    u: view.getFloat64(8, true),
+    v: view.getFloat64(16, true),
+    average: view.getFloat64(24, true),
+    mseY: view.getFloat64(32, true),
+    mseU: view.getFloat64(40, true),
+    mseV: view.getFloat64(48, true),
+  }
+}
+
+export function calculateSsimYuv420p(
+  reference: Uint8Array,
+  distorted: Uint8Array,
+  width: number,
+  height: number,
+): SsimMetrics {
+  assertPositiveDims(width, height, 'calculateSsimYuv420p')
+  const expected = width * height + Math.floor((width * height) / 4) * 2
+  if (reference.length !== distorted.length || reference.length < expected) {
+    throw new RangeError('zig-video calculateSsimYuv420p: YUV420p buffers must match and fit dimensions')
+  }
+  const outBuf = new ArrayBuffer(32)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_ssim_yuv420p_v1(
+    ptr(reference),
+    ptr(distorted),
+    reference.length,
+    width,
+    height,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video calculateSsimYuv420p failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    y: view.getFloat64(0, true),
+    u: view.getFloat64(8, true),
+    v: view.getFloat64(16, true),
+    average: view.getFloat64(24, true),
+  }
+}
+
+export function detectBlackFrame(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  threshold = 32.0,
+  blackRatioThreshold = 0.98,
+): BlackFrameMetrics {
+  assertPositiveDims(width, height, 'detectBlackFrame')
+  if (luma.length < width * height) {
+    throw new RangeError('zig-video detectBlackFrame: luma buffer too small for dimensions')
+  }
+  const outBuf = new ArrayBuffer(12)
+  const view = new DataView(outBuf)
+  const status = lib.symbols.zig_video_detect_black_frame_v1(
+    ptr(luma),
+    luma.length,
+    width,
+    height,
+    threshold,
+    blackRatioThreshold,
+    ptr(outBuf),
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video detectBlackFrame failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return {
+    averageBrightness: view.getFloat32(0, true),
+    blackPixelRatio: view.getFloat32(4, true),
+    isBlack: view.getUint8(8) !== 0,
+    minBrightness: view.getUint8(9),
+    maxBrightness: view.getUint8(10),
   }
 }

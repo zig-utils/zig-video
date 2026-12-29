@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import {
   applyCubeLutRgba,
+  calculatePsnrYuv420p,
+  calculateSsimYuv420p,
   convertSubtitles,
   decodeFlacI16,
   decodeGifFrame,
   decodeMjpeg,
   decodePng,
+  detectBlackFrame,
   detectFormat,
   encodeFlacI16,
   encodeGif,
@@ -231,5 +234,34 @@ describe('zig-video FFI', () => {
     expect(() => encodePng(new Uint8Array(2), 2, 2, 3)).toThrow(RangeError)
     expect(() => decodePng(new Uint8Array(0))).toThrow(RangeError)
     expect(() => extractThumbnailPng(new Uint8Array(0))).toThrow(RangeError)
+  })
+
+  it('computes PSNR, SSIM, and black-frame detection via C ABI', () => {
+    const w = 16
+    const h = 16
+    const size = w * h + ((w * h) / 4) * 2
+    const ref = new Uint8Array(size).fill(100)
+    const dist = new Uint8Array(size).fill(110)
+
+    const psnr = calculatePsnrYuv420p(ref, dist, w, h)
+    expect(psnr.mseY).toBeCloseTo(100.0, 5)
+    expect(psnr.y).toBeGreaterThan(25.0)
+    expect(psnr.y).toBeLessThan(30.0)
+
+    const ssimSame = calculateSsimYuv420p(ref, ref, w, h)
+    expect(ssimSame.average).toBeCloseTo(1.0, 5)
+
+    const dark = new Uint8Array(w * h).fill(10)
+    const bright = new Uint8Array(w * h).fill(180)
+    const bfDark = detectBlackFrame(dark, w, h)
+    const bfBright = detectBlackFrame(bright, w, h)
+    expect(bfDark.isBlack).toBe(true)
+    expect(bfDark.minBrightness).toBe(10)
+    expect(bfDark.maxBrightness).toBe(10)
+    expect(bfBright.isBlack).toBe(false)
+
+    expect(() => calculatePsnrYuv420p(new Uint8Array(4), new Uint8Array(4), 16, 16)).toThrow(RangeError)
+    expect(() => calculateSsimYuv420p(new Uint8Array(4), new Uint8Array(4), 16, 16)).toThrow(RangeError)
+    expect(() => detectBlackFrame(new Uint8Array(4), 16, 16)).toThrow(RangeError)
   })
 })

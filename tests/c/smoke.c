@@ -156,5 +156,39 @@ int main(void) {
     if (!png_ok) {
         return 26;
     }
+
+    uint8_t yuv_a[16 * 16 * 3 / 2];
+    uint8_t yuv_b[16 * 16 * 3 / 2];
+    for (size_t i = 0; i < sizeof yuv_a; i++) {
+        yuv_a[i] = 100;
+        yuv_b[i] = 110;
+    }
+    zig_video_psnr psnr = {0};
+    if (zig_video_psnr_yuv420p_v1(yuv_a, yuv_b, sizeof yuv_a, 16, 16, 8, &psnr) != ZIG_VIDEO_OK) {
+        return 27;
+    }
+    if (!(psnr.mse_y > 99.0 && psnr.mse_y < 101.0)) {
+        return 28;
+    }
+
+    zig_video_ssim ssim = {0};
+    if (zig_video_ssim_yuv420p_v1(yuv_a, yuv_a, sizeof yuv_a, 16, 16, &ssim) != ZIG_VIDEO_OK) {
+        return 29;
+    }
+    if (!(ssim.average > 0.999 && ssim.average <= 1.001)) {
+        return 30;
+    }
+
+    uint8_t dark_luma[16 * 16];
+    for (size_t i = 0; i < sizeof dark_luma; i++) {
+        dark_luma[i] = 10;
+    }
+    zig_video_black_frame bf = {0};
+    if (zig_video_detect_black_frame_v1(dark_luma, sizeof dark_luma, 16, 16, 32.0f, 0.98f, &bf) != ZIG_VIDEO_OK) {
+        return 31;
+    }
+    if (!bf.is_black || bf.max_brightness != 10) {
+        return 32;
+    }
     return 0;
 }

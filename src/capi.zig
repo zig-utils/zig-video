@@ -78,6 +78,32 @@ pub const LoudnessC = extern struct {
     sample_peak_db: f64 = -std.math.inf(f64),
 };
 
+pub const PsnrC = extern struct {
+    y: f64 = 0.0,
+    u: f64 = 0.0,
+    v: f64 = 0.0,
+    average: f64 = 0.0,
+    mse_y: f64 = 0.0,
+    mse_u: f64 = 0.0,
+    mse_v: f64 = 0.0,
+};
+
+pub const SsimC = extern struct {
+    y: f64 = 0.0,
+    u: f64 = 0.0,
+    v: f64 = 0.0,
+    average: f64 = 0.0,
+};
+
+pub const BlackFrameC = extern struct {
+    average_brightness: f32 = 0.0,
+    black_pixel_ratio: f32 = 0.0,
+    is_black: u8 = 0,
+    min_brightness: u8 = 0,
+    max_brightness: u8 = 0,
+    _reserved: u8 = 0,
+};
+
 threadlocal var last_err_buf: [256]u8 = @splat(0);
 
 fn setLastError(msg: []const u8) void {
@@ -938,6 +964,100 @@ export fn zig_video_extract_thumbnail_png_v1(
     return .ok;
 }
 
+export fn zig_video_psnr_yuv420p_v1(
+    reference: ?[*]const u8,
+    distorted: ?[*]const u8,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    out_psnr: ?*PsnrC,
+) Status {
+    clearLastError();
+    const ref = reference orelse return .invalid_argument;
+    const dist = distorted orelse return .invalid_argument;
+    const out = out_psnr orelse return .invalid_argument;
+    if (byte_len == 0 or width == 0 or height == 0) return .invalid_argument;
+    const bd: u8 = if (bit_depth == 0) 8 else bit_depth;
+    if (bd > 16) return .invalid_argument;
+
+    const res = video.calculatePsnr(ref[0..byte_len], dist[0..byte_len], width, height, bd) catch |e| switch (e) {
+        error.SizeMismatch, error.InvalidDimensions, error.InvalidBitDepth, error.InvalidFrameSize => {
+            setLastError(@errorName(e));
+            return .invalid_argument;
+        },
+    };
+    out.* = .{
+        .y = res.y,
+        .u = res.u,
+        .v = res.v,
+        .average = res.average,
+        .mse_y = res.mse_y,
+        .mse_u = res.mse_u,
+        .mse_v = res.mse_v,
+    };
+    return .ok;
+}
+
+export fn zig_video_ssim_yuv420p_v1(
+    reference: ?[*]const u8,
+    distorted: ?[*]const u8,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    out_ssim: ?*SsimC,
+) Status {
+    clearLastError();
+    const ref = reference orelse return .invalid_argument;
+    const dist = distorted orelse return .invalid_argument;
+    const out = out_ssim orelse return .invalid_argument;
+    if (byte_len == 0 or width == 0 or height == 0) return .invalid_argument;
+
+    const res = video.calculateSsim(ref[0..byte_len], dist[0..byte_len], width, height, capiAllocator()) catch |e| switch (e) {
+        error.SizeMismatch, error.InvalidDimensions, error.InvalidFrameSize => {
+            setLastError(@errorName(e));
+            return .invalid_argument;
+        },
+    };
+    out.* = .{
+        .y = res.y,
+        .u = res.u,
+        .v = res.v,
+        .average = res.average,
+    };
+    return .ok;
+}
+
+export fn zig_video_detect_black_frame_v1(
+    luma: ?[*]const u8,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    threshold: f32,
+    black_ratio_threshold: f32,
+    out_result: ?*BlackFrameC,
+) Status {
+    clearLastError();
+    const data = luma orelse return .invalid_argument;
+    const out = out_result orelse return .invalid_argument;
+    if (width == 0 or height == 0) return .invalid_argument;
+    const pixels = std.math.mul(usize, width, height) catch return .invalid_argument;
+    if (byte_len < pixels) return .buffer_too_small;
+
+    const res = video.detectBlackFrame(data[0..byte_len], width, height, .{
+        .threshold = threshold,
+        .picture_black_ratio_th = black_ratio_threshold,
+    });
+    out.* = .{
+        .average_brightness = res.average_brightness,
+        .black_pixel_ratio = res.black_pixel_ratio,
+        .is_black = if (res.is_black) 1 else 0,
+        .min_brightness = res.min_brightness,
+        .max_brightness = res.max_brightness,
+    };
+    return .ok;
+}
+
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const packed_version = zig_video_version_v1();
     try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
@@ -1130,6 +1250,25 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     defer zig_video_bytes_free_v1(&thumb_png);
     try std.testing.expect(thumb_png.data != null and thumb_png.len > 30);
     try std.testing.expect(video.isPng(thumb_png.data.?[0..thumb_png.len]));
+
+    // PSNR, SSIM, and black-frame analysis via C ABI
+    var yuv_ref: [16 * 16 * 3 / 2]u8 = @splat(100);
+    var yuv_dist: [16 * 16 * 3 / 2]u8 = @splat(110);
+    var psnr_res: PsnrC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_psnr_yuv420p_v1(&yuv_ref, &yuv_dist, yuv_ref.len, 16, 16, 8, &psnr_res));
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), psnr_res.mse_y, 1e-6);
+    try std.testing.expect(psnr_res.y > 25.0 and psnr_res.y < 30.0);
+
+    var ssim_res: SsimC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_ssim_yuv420p_v1(&yuv_ref, &yuv_ref, yuv_ref.len, 16, 16, &ssim_res));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), ssim_res.average, 1e-6);
+
+    var black_y: [16 * 16]u8 = @splat(12);
+    var bf_res: BlackFrameC = .{};
+    try std.testing.expectEqual(Status.ok, zig_video_detect_black_frame_v1(&black_y, black_y.len, 16, 16, 32.0, 0.98, &bf_res));
+    try std.testing.expectEqual(@as(u8, 1), bf_res.is_black);
+    try std.testing.expectEqual(@as(u8, 12), bf_res.min_brightness);
+    try std.testing.expectEqual(@as(u8, 12), bf_res.max_brightness);
 }
 
 test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {
