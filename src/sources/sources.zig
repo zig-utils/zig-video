@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
 const mjpeg = @import("../codecs/video/mjpeg.zig");
+const png = @import("../containers/png.zig");
 
 fn validFps(r: types.Rational) ?f64 {
     if (r.num <= 0 or r.denom <= 0) return null;
@@ -129,7 +130,7 @@ pub const AudioSource = struct {
     }
 };
 
-/// Image sequence source (create video from real JPEG or PPM image files)
+/// Image sequence source (create video from real PNG, JPEG, or PPM image files)
 pub const ImageSequenceSource = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -150,7 +151,12 @@ pub const ImageSequenceSource = struct {
         var height: u32 = 0;
         if (std.Io.Dir.cwd().readFileAlloc(io, image_paths[0], allocator, .limited(64 * 1024 * 1024))) |first_bytes| {
             defer allocator.free(first_bytes);
-            if (mjpeg.isJpeg(first_bytes)) {
+            if (png.isPng(first_bytes)) {
+                if (first_bytes.len >= 24 and std.mem.eql(u8, first_bytes[12..16], "IHDR")) {
+                    width = std.mem.readInt(u32, first_bytes[16..20], .big);
+                    height = std.mem.readInt(u32, first_bytes[20..24], .big);
+                }
+            } else if (mjpeg.isJpeg(first_bytes)) {
                 if (mjpeg.MjpegParser.parseFrameInfo(first_bytes)) |info| {
                     width = info.width;
                     height = info.height;
@@ -240,7 +246,13 @@ pub const ImageSequenceSource = struct {
         defer if (decoded_rgb) |buf| self.allocator.free(buf);
         var borrowed_rgb: ?[]const u8 = null;
 
-        if (mjpeg.isJpeg(image_data)) {
+        if (png.isPng(image_data)) {
+            var dec = try png.decode(self.allocator, image_data);
+            defer dec.deinit();
+            decoded_rgb = try dec.toRgb24(self.allocator);
+            frame_w = dec.width;
+            frame_h = dec.height;
+        } else if (mjpeg.isJpeg(image_data)) {
             var dec = mjpeg.MjpegDecoder.init(self.allocator);
             const pixels = try dec.decodeFrame(image_data);
             decoded_rgb = pixels;
@@ -882,15 +894,17 @@ test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudio
     try std.testing.expectEqual(@as(u64, 0), bad_raw_audio.asAudioSource().getDuration());
     try std.testing.expect((try bad_raw_audio.asAudioSource().getNextSamples(64)) == null);
 
-    // ImageSequenceSource decodes real JPEG and PPM files and auto-detects dimensions
+    // ImageSequenceSource decodes real PNG, JPEG, and PPM files and auto-detects dimensions
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    const jpg_path = try std.fs.path.join(allocator, &.{ root, "img0.jpg" });
+    const png_path = try std.fs.path.join(allocator, &.{ root, "img0.png" });
+    defer allocator.free(png_path);
+    const jpg_path = try std.fs.path.join(allocator, &.{ root, "img1.jpg" });
     defer allocator.free(jpg_path);
-    const ppm_path = try std.fs.path.join(allocator, &.{ root, "img1.ppm" });
+    const ppm_path = try std.fs.path.join(allocator, &.{ root, "img2.ppm" });
     defer allocator.free(ppm_path);
 
     var rgb16: [16 * 8 * 3]u8 = undefined;
@@ -898,6 +912,13 @@ test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudio
         rgb16[px * 3] = 200;
         rgb16[px * 3 + 1] = 100;
         rgb16[px * 3 + 2] = 50;
+    }
+    const png_data = try png.encodeRgb24(allocator, &rgb16, 16, 8);
+    defer allocator.free(png_data);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, png_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, png_data, 0);
     }
     const enc = mjpeg.MjpegEncoder.init(allocator, .{ .quality = 95 });
     const jpg_data = try enc.encodeRgb24(&rgb16, 16, 8);
@@ -915,12 +936,19 @@ test "CanvasSource, ToneGeneratorSource, SilenceSource, RawVideoSource, RawAudio
         try f.writePositionalAll(io, &rgb16, ppm_hdr.len);
     }
 
-    var paths = [_][]const u8{ jpg_path, ppm_path };
+    var paths = [_][]const u8{ png_path, jpg_path, ppm_path };
     var img_src = try ImageSequenceSource.initWithIo(allocator, io, &paths, types.Rational.FPS_30);
     defer img_src.deinit();
     const res = img_src.asVideoSource().getResolution();
     try std.testing.expectEqual(@as(u32, 16), res.width);
     try std.testing.expectEqual(@as(u32, 8), res.height);
+
+    var f_png = (try img_src.asVideoSource().getNextFrame()).?;
+    defer f_png.deinit();
+    try std.testing.expectEqual(@as(u32, 16), f_png.width);
+    try std.testing.expectEqual(@as(u8, 200), f_png.data[0]);
+    try std.testing.expectEqual(@as(u8, 100), f_png.data[1]);
+    try std.testing.expectEqual(@as(u8, 50), f_png.data[2]);
 
     var f0 = (try img_src.asVideoSource().getNextFrame()).?;
     defer f0.deinit();

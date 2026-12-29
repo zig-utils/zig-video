@@ -3,6 +3,7 @@ const types = @import("../core/types.zig");
 const frame = @import("../core/frame.zig");
 const packet = @import("../core/packet.zig");
 const mjpeg = @import("../codecs/video/mjpeg.zig");
+const png = @import("../containers/png.zig");
 const interop = @import("../interop/interop.zig");
 
 /// Video sink interface
@@ -107,12 +108,12 @@ pub const VideoFrameSink = struct {
     }
 };
 
-/// Image sequence sink (export frames as real JPEG or PPM image files)
+/// Image sequence sink (export frames as real PNG, JPEG, or PPM image files)
 pub const ImageSequenceSink = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     output_pattern: []const u8, // prefix, writes "{output_pattern}_{frame:04}.{image_format}"
-    image_format: []const u8, // "jpg", "jpeg", "ppm"
+    image_format: []const u8, // "png", "jpg", "jpeg", "ppm"
     frame_count: u32,
     quality: u8, // 1-100 for JPEG
 
@@ -242,6 +243,7 @@ pub const ImageSequenceSink = struct {
 
     fn writeFrameImpl(ptr: *anyopaque, video_frame: frame.VideoFrame) !void {
         const self: *ImageSequenceSink = @ptrCast(@alignCast(ptr));
+        if (video_frame.width == 0 or video_frame.height == 0) return error.InvalidDimensions;
 
         const filename = try std.fmt.allocPrint(self.allocator, "{s}_{d:0>4}.{s}", .{
             self.output_pattern,
@@ -250,11 +252,31 @@ pub const ImageSequenceSink = struct {
         });
         defer self.allocator.free(filename);
 
-        const rgb = try frameToRgb24(self.allocator, &video_frame);
-        defer self.allocator.free(rgb);
-
         var file_bytes: []u8 = undefined;
-        if (std.ascii.eqlIgnoreCase(self.image_format, "ppm")) {
+        if (std.ascii.eqlIgnoreCase(self.image_format, "png")) {
+            if (video_frame.format == .rgba32) {
+                const plane0 = video_frame.getPlane(0) orelse return error.InvalidFrame;
+                const w: usize = video_frame.width;
+                const h: usize = video_frame.height;
+                const row_bytes = try std.math.mul(usize, w, 4);
+                const total = try std.math.mul(usize, row_bytes, h);
+                const rgba = try self.allocator.alloc(u8, total);
+                defer self.allocator.free(rgba);
+                const stride = video_frame.strides[0];
+                for (0..h) |y| {
+                    const row = y * stride;
+                    if (row + row_bytes > plane0.len) return error.InvalidFrame;
+                    @memcpy(rgba[y * row_bytes ..][0..row_bytes], plane0[row..][0..row_bytes]);
+                }
+                file_bytes = try png.encodeRgba32(self.allocator, rgba, video_frame.width, video_frame.height);
+            } else {
+                const rgb = try frameToRgb24(self.allocator, &video_frame);
+                defer self.allocator.free(rgb);
+                file_bytes = try png.encodeRgb24(self.allocator, rgb, video_frame.width, video_frame.height);
+            }
+        } else if (std.ascii.eqlIgnoreCase(self.image_format, "ppm")) {
+            const rgb = try frameToRgb24(self.allocator, &video_frame);
+            defer self.allocator.free(rgb);
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(self.allocator);
             var hdr_buf: [64]u8 = undefined;
@@ -266,6 +288,8 @@ pub const ImageSequenceSink = struct {
             if (video_frame.width > std.math.maxInt(u16) or video_frame.height > std.math.maxInt(u16)) {
                 return error.InvalidDimensions;
             }
+            const rgb = try frameToRgb24(self.allocator, &video_frame);
+            defer self.allocator.free(rgb);
             const enc = mjpeg.MjpegEncoder.init(self.allocator, .{
                 .quality = std.math.clamp(self.quality, 1, 100),
             });
@@ -692,6 +716,24 @@ test "VideoFrameSink, ImageSequenceSink, AudioSampleSink, WaveformSink, NullSink
     const decoded_rgb = try dec.decodeFrame(jpg_bytes);
     defer allocator.free(decoded_rgb);
     try std.testing.expectEqual(@as(usize, 8 * 8 * 3), decoded_rgb.len);
+
+    // Also verify lossless PNG export (preserves RGBA32 alpha)
+    var png_sink = ImageSequenceSink.initWithIo(allocator, io, img_prefix, "png");
+    try png_sink.asVideoSink().writeFrame(vf);
+    const png_path = try std.fmt.allocPrint(allocator, "{s}_0000.png", .{img_prefix});
+    defer allocator.free(png_path);
+    const png_bytes = try std.Io.Dir.cwd().readFileAlloc(io, png_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(png_bytes);
+    try std.testing.expect(png.isPng(png_bytes));
+    var dec_png = try png.decode(allocator, png_bytes);
+    defer dec_png.deinit();
+    try std.testing.expectEqual(@as(u32, 8), dec_png.width);
+    try std.testing.expectEqual(@as(u32, 8), dec_png.height);
+    try std.testing.expectEqual(@as(u8, 4), dec_png.channels);
+    try std.testing.expectEqual(@as(u8, 180), dec_png.pixels[0]);
+    try std.testing.expectEqual(@as(u8, 90), dec_png.pixels[1]);
+    try std.testing.expectEqual(@as(u8, 40), dec_png.pixels[2]);
+    try std.testing.expectEqual(@as(u8, 255), dec_png.pixels[3]);
 
     // Also verify PPM export
     var ppm_sink = ImageSequenceSink.initWithIo(allocator, io, img_prefix, "ppm");

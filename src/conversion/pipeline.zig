@@ -7,6 +7,7 @@ const remux = @import("../core/remux.zig");
 const probe_mod = @import("../util/probe.zig");
 const avi = @import("../containers/avi.zig");
 const gif = @import("../containers/gif.zig");
+const png = @import("../containers/png.zig");
 const mp4_muxer = @import("../containers/mp4_muxer.zig");
 const mjpeg = @import("../codecs/video/mjpeg.zig");
 const scale_mod = @import("../filters/video/scale.zig");
@@ -119,7 +120,12 @@ pub const ConversionPipeline = struct {
         if (self.input_file) |file| {
             const n = file.readPositional(self.io, &.{&header_buf}, 0) catch 0;
             if (n > 0) {
-                if (probe_mod.probeMemory(self.allocator, header_buf[0..n])) |probed| {
+                if (png.isPng(header_buf[0..n]) and n >= 24 and std.mem.eql(u8, header_buf[12..16], "IHDR")) {
+                    const pw = std.mem.readInt(u32, header_buf[16..20], .big);
+                    const ph = std.mem.readInt(u32, header_buf[20..24], .big);
+                    if (pw > 0) info.width = pw;
+                    if (ph > 0) info.height = ph;
+                } else if (probe_mod.probeMemory(self.allocator, header_buf[0..n])) |probed| {
                     if (probed.width > 0) info.width = probed.width;
                     if (probed.height > 0) info.height = probed.height;
                     if (probed.duration_us > 0) info.duration_us = probed.duration_us;
@@ -214,8 +220,17 @@ pub const ConversionPipeline = struct {
         var fps_num: u32 = 10;
         const fps_den: u32 = 1;
 
-        // 1. Decode video frames from supported pure-Zig video inputs (MJPEG AVI, JPEG/MJPEG, GIF)
-        switch (src_fmt) {
+        // 1. Decode video frames from supported pure-Zig video/image inputs (PNG, MJPEG AVI, JPEG/MJPEG, GIF)
+        if (png.isPng(in_bytes)) {
+            var dec = try png.decode(self.allocator, in_bytes);
+            defer dec.deinit();
+            const rgb = try dec.toRgb24(self.allocator);
+            defer self.allocator.free(rgb);
+            var vf = try frame.VideoFrame.init(self.allocator, dec.width, dec.height, .rgb24);
+            errdefer vf.deinit();
+            copyRgbToFrame(&vf, rgb);
+            try decoded_frames.append(self.allocator, vf);
+        } else switch (src_fmt) {
             .avi => {
                 var reader = try avi.AviReader.init(self.allocator, in_bytes);
                 defer reader.deinit();
@@ -323,6 +338,12 @@ pub const ConversionPipeline = struct {
                 }
             }
             out_bytes = try gw.write();
+        } else if (std.ascii.eqlIgnoreCase(out_ext, ".png")) {
+            const rgb = try extractScaledRgb24(self.allocator, &decoded_frames.items[0], out_w, out_h);
+            defer self.allocator.free(rgb);
+            out_bytes = try png.encodeRgb24(self.allocator, rgb, out_w, out_h);
+            self.frames_processed = 1;
+            if (self.options.progress_callback) |cb| cb(1.0, self.options.progress_user_data);
         } else if (std.ascii.eqlIgnoreCase(out_ext, ".jpg") or std.ascii.eqlIgnoreCase(out_ext, ".jpeg") or std.ascii.eqlIgnoreCase(out_ext, ".mjpg")) {
             const rgb = try extractScaledRgb24(self.allocator, &decoded_frames.items[0], out_w, out_h);
             defer self.allocator.free(rgb);
@@ -643,4 +664,72 @@ test "ConversionPipeline transcodes MJPEG AVI -> resized GIF -> MJPEG AVI and re
     const back_avi = try std.Io.Dir.cwd().readFileAlloc(io, avi_out_path, allocator, .limited(1024 * 1024));
     defer allocator.free(back_avi);
     try std.testing.expect(avi.isAvi(back_avi));
+}
+
+test "ConversionPipeline transcodes PNG -> resized GIF -> PNG losslessly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    const png_in_path = try std.fs.path.join(allocator, &.{ root, "in.png" });
+    defer allocator.free(png_in_path);
+    const gif_mid_path = try std.fs.path.join(allocator, &.{ root, "mid.gif" });
+    defer allocator.free(gif_mid_path);
+    const png_out_path = try std.fs.path.join(allocator, &.{ root, "out.png" });
+    defer allocator.free(png_out_path);
+
+    var rgb: [16 * 12 * 3]u8 = undefined;
+    for (0..16 * 12) |i| {
+        rgb[i * 3] = 30;
+        rgb[i * 3 + 1] = 180;
+        rgb[i * 3 + 2] = 220;
+    }
+    const in_png = try png.encodeRgb24(allocator, &rgb, 16, 12);
+    defer allocator.free(in_png);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, png_in_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, in_png, 0);
+    }
+
+    // PNG(16x12) -> GIF(8x6)
+    var to_gif = ConversionPipeline.initWithIo(allocator, io, .{
+        .allocator = allocator,
+        .mode = .transcode,
+        .input_path = png_in_path,
+        .output_path = gif_mid_path,
+        .video_encoding = .{ .codec = "gif", .width = 8, .height = 6 },
+    });
+    defer to_gif.deinit();
+    const res1 = try to_gif.execute();
+    try std.testing.expect(res1.success);
+    try std.testing.expectEqual(@as(u64, 1), to_gif.frames_processed);
+
+    // GIF(8x6) -> PNG(8x6)
+    var to_png = ConversionPipeline.initWithIo(allocator, io, .{
+        .allocator = allocator,
+        .mode = .transcode,
+        .input_path = gif_mid_path,
+        .output_path = png_out_path,
+        .video_encoding = .{ .codec = "png" },
+    });
+    defer to_png.deinit();
+    const res2 = try to_png.execute();
+    try std.testing.expect(res2.success);
+    try std.testing.expectEqual(@as(u64, 1), to_png.frames_processed);
+
+    const out_png = try std.Io.Dir.cwd().readFileAlloc(io, png_out_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(out_png);
+    try std.testing.expect(png.isPng(out_png));
+    var dec = try png.decode(allocator, out_png);
+    defer dec.deinit();
+    try std.testing.expectEqual(@as(u32, 8), dec.width);
+    try std.testing.expectEqual(@as(u32, 6), dec.height);
+    try std.testing.expect(@abs(@as(i32, dec.pixels[0]) - 30) <= 32);
+    try std.testing.expect(@abs(@as(i32, dec.pixels[1]) - 180) <= 32);
+    try std.testing.expect(@abs(@as(i32, dec.pixels[2]) - 220) <= 32);
 }
