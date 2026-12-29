@@ -25,6 +25,8 @@ var ts_fixture: []u8 = &.{};
 var flac_pcm: [4096 * 2]i32 = undefined;
 var flac_fixture: []u8 = &.{};
 var scale_src_frame: video.VideoFrame = undefined;
+var lut_rgba_buf: [SCALE_SRC_W * SCALE_SRC_H * 4]u8 = undefined;
+var lut3d_fixture: video.Lut3D = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
 var sink: u64 = 0;
 
@@ -65,6 +67,25 @@ fn benchScaleBicubic() void {
     var dst = filter.apply(&scale_src_frame) catch return;
     defer dst.deinit();
     sink +%= dst.data[0];
+}
+
+fn benchScaleLanczos() void {
+    const filter = video.ScaleFilter.init(bench_alloc, SCALE_DST_W, SCALE_DST_H, .lanczos);
+    var dst = filter.apply(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
+fn benchScaleArea() void {
+    const filter = video.ScaleFilter.init(bench_alloc, SCALE_DST_W, SCALE_DST_H, .area);
+    var dst = filter.apply(&scale_src_frame) catch return;
+    defer dst.deinit();
+    sink +%= dst.data[0];
+}
+
+fn benchLut3dTetraRgba() void {
+    video.LutProcessor.apply3D_rgba_u8(&lut3d_fixture, &lut_rgba_buf, SCALE_SRC_W, SCALE_SRC_H, true);
+    sink +%= lut_rgba_buf[0];
 }
 
 fn benchColorFilter() void {
@@ -171,6 +192,9 @@ pub fn main(init: std.process.Init) !void {
     scale_src_frame = try video.VideoFrame.init(bench_alloc, SCALE_SRC_W, SCALE_SRC_H, .rgba32);
     defer scale_src_frame.deinit();
     @memset(scale_src_frame.data, 160);
+    @memset(&lut_rgba_buf, 128);
+    lut3d_fixture = try video.LutGenerator.createIdentity3D(33, bench_alloc);
+    defer lut3d_fixture.deinit();
 
     // Build synthetic WebM, MP4, and MPEG-TS fixtures for demux/remux benchmarks
     var wm = video.WebmMuxer.init(bench_alloc, .webm);
@@ -227,6 +251,9 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("rgb24->yuv420p 640x360 BT.709", benchRgbToYuv420);
     try suite.add("scale bilinear 320x180->160x90 RGBA", benchScaleBilinear);
     try suite.add("scale bicubic 320x180->160x90 RGBA", benchScaleBicubic);
+    try suite.add("scale lanczos 320x180->160x90 RGBA", benchScaleLanczos);
+    try suite.add("scale area 320x180->160x90 RGBA", benchScaleArea);
+    try suite.add("3D LUT 33x33x33 tetrahedral 320x180 RGBA", benchLut3dTetraRgba);
     try suite.add("color filter 320x180 RGBA (sat+gamma)", benchColorFilter);
     try suite.add("gaussian blur 5x5 320x180 RGBA", benchGaussianBlur5x5);
     try suite.add("mjpeg encode 320x240 q85", benchMjpegEncode);

@@ -289,20 +289,25 @@ pub const Lut3D = struct {
 };
 
 fn lerp3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
-    return .{
-        a[0] * (1.0 - t) + b[0] * t,
-        a[1] * (1.0 - t) + b[1] * t,
-        a[2] * (1.0 - t) + b[2] * t,
-    };
+    const Vec4f = @Vector(4, f32);
+    const va = Vec4f{ a[0], a[1], a[2], 0.0 };
+    const vb = Vec4f{ b[0], b[1], b[2], 0.0 };
+    const vt: Vec4f = @splat(t);
+    const res: [4]f32 = va + (vb - va) * vt;
+    return .{ res[0], res[1], res[2] };
 }
 
 fn tetraInterp(v0: [3]f32, v1: [3]f32, v2: [3]f32, v3: [3]f32, w1: f32, w2: f32, w3: f32) [3]f32 {
-    const w0 = 1.0 - w1;
-    return .{
-        v0[0] * w0 + (v1[0] - v0[0]) * w1 + (v2[0] - v1[0]) * w2 + (v3[0] - v2[0]) * w3,
-        v0[1] * w0 + (v1[1] - v0[1]) * w1 + (v2[1] - v1[1]) * w2 + (v3[1] - v2[1]) * w3,
-        v0[2] * w0 + (v1[2] - v0[2]) * w1 + (v2[2] - v1[2]) * w2 + (v3[2] - v2[2]) * w3,
-    };
+    const Vec4f = @Vector(4, f32);
+    const a0 = Vec4f{ v0[0], v0[1], v0[2], 0.0 };
+    const a1 = Vec4f{ v1[0], v1[1], v1[2], 0.0 };
+    const a2 = Vec4f{ v2[0], v2[1], v2[2], 0.0 };
+    const a3 = Vec4f{ v3[0], v3[1], v3[2], 0.0 };
+    const res: [4]f32 = a0 +
+        (a1 - a0) * @as(Vec4f, @splat(w1)) +
+        (a2 - a1) * @as(Vec4f, @splat(w2)) +
+        (a3 - a2) * @as(Vec4f, @splat(w3));
+    return .{ res[0], res[1], res[2] };
 }
 
 // ============================================================================
@@ -585,21 +590,131 @@ pub const LutProcessor = struct {
         }
     }
 
-    /// Apply 3D LUT to 8-bit RGB buffer
-    pub fn apply3D_u8(lut: *const Lut3D, buffer: []u8, width: u32, height: u32) void {
-        const pixels = @as(usize, width) * @as(usize, height);
-        var i: usize = 0;
-        while (i < pixels and i * 3 + 2 < buffer.len) : (i += 1) {
-            const r = @as(f32, @floatFromInt(buffer[i * 3])) / 255.0;
-            const g = @as(f32, @floatFromInt(buffer[i * 3 + 1])) / 255.0;
-            const b = @as(f32, @floatFromInt(buffer[i * 3 + 2])) / 255.0;
+    const CoordEntry = struct {
+        lo: usize,
+        hi: usize,
+        frac: f32,
+    };
 
-            const result = lut.apply(r, g, b);
-
-            buffer[i * 3] = floatToU8(result.r);
-            buffer[i * 3 + 1] = floatToU8(result.g);
-            buffer[i * 3 + 2] = floatToU8(result.b);
+    fn buildCoordTable(min_val: f32, max_val: f32, max_idx: usize) [256]CoordEntry {
+        const size_f: f32 = @floatFromInt(max_idx);
+        var table: [256]CoordEntry = undefined;
+        for (0..256) |v| {
+            const c = Lut3D.normalizeCoord(@as(f32, @floatFromInt(v)) / 255.0, min_val, max_val, size_f);
+            const lo: usize = @min(@as(usize, @intFromFloat(@floor(c))), max_idx);
+            table[v] = .{
+                .lo = lo,
+                .hi = @min(lo + 1, max_idx),
+                .frac = c - @as(f32, @floatFromInt(lo)),
+            };
         }
+        return table;
+    }
+
+    inline fn loadLutVec4(data: []const f32, idx: usize) @Vector(4, f32) {
+        if (idx + 2 >= data.len) return @splat(0.0);
+        return .{ data[idx], data[idx + 1], data[idx + 2], 0.0 };
+    }
+
+    fn apply3DPackedU8(lut: *const Lut3D, buffer: []u8, width: u32, height: u32, bpp: usize, use_tetrahedral: bool) void {
+        if (lut.size == 0 or lut.data.len < 3) return;
+        const pixels = @as(usize, width) * @as(usize, height);
+        const max_idx: usize = @as(usize, lut.size) - 1;
+        const s: usize = lut.size;
+        const ss: usize = s * s;
+
+        // Precompute u8 -> (lo, hi, frac) tables once per frame
+        const r_tab = buildCoordTable(lut.domain_min[0], lut.domain_max[0], max_idx);
+        const g_tab = buildCoordTable(lut.domain_min[1], lut.domain_max[1], max_idx);
+        const b_tab = buildCoordTable(lut.domain_min[2], lut.domain_max[2], max_idx);
+
+        const Vec4f = @Vector(4, f32);
+        const zero4: Vec4f = @splat(0.0);
+        const max4: Vec4f = @splat(255.0);
+        const scale255: Vec4f = @splat(255.0);
+
+        var i: usize = 0;
+        while (i < pixels and i * bpp + 2 < buffer.len) : (i += 1) {
+            const off = i * bpp;
+            const rc = r_tab[buffer[off]];
+            const gc = g_tab[buffer[off + 1]];
+            const bc = b_tab[buffer[off + 2]];
+
+            const b0s = bc.lo * ss;
+            const b1s = bc.hi * ss;
+            const g0s = gc.lo * s;
+            const g1s = gc.hi * s;
+
+            const c000 = loadLutVec4(lut.data, (b0s + g0s + rc.lo) * 3);
+            const c111 = loadLutVec4(lut.data, (b1s + g1s + rc.hi) * 3);
+
+            const graded: Vec4f = if (use_tetrahedral) blk: {
+                const rf = rc.frac;
+                const gf = gc.frac;
+                const bf = bc.frac;
+                if (rf > gf) {
+                    if (gf > bf) {
+                        const c100 = loadLutVec4(lut.data, (b0s + g0s + rc.hi) * 3);
+                        const c110 = loadLutVec4(lut.data, (b0s + g1s + rc.hi) * 3);
+                        break :blk c000 + (c100 - c000) * @as(Vec4f, @splat(rf)) + (c110 - c100) * @as(Vec4f, @splat(gf)) + (c111 - c110) * @as(Vec4f, @splat(bf));
+                    } else if (rf > bf) {
+                        const c100 = loadLutVec4(lut.data, (b0s + g0s + rc.hi) * 3);
+                        const c101 = loadLutVec4(lut.data, (b1s + g0s + rc.hi) * 3);
+                        break :blk c000 + (c100 - c000) * @as(Vec4f, @splat(rf)) + (c101 - c100) * @as(Vec4f, @splat(bf)) + (c111 - c101) * @as(Vec4f, @splat(gf));
+                    } else {
+                        const c001 = loadLutVec4(lut.data, (b1s + g0s + rc.lo) * 3);
+                        const c101 = loadLutVec4(lut.data, (b1s + g0s + rc.hi) * 3);
+                        break :blk c000 + (c001 - c000) * @as(Vec4f, @splat(bf)) + (c101 - c001) * @as(Vec4f, @splat(rf)) + (c111 - c101) * @as(Vec4f, @splat(gf));
+                    }
+                } else {
+                    if (bf > gf) {
+                        const c001 = loadLutVec4(lut.data, (b1s + g0s + rc.lo) * 3);
+                        const c011 = loadLutVec4(lut.data, (b1s + g1s + rc.lo) * 3);
+                        break :blk c000 + (c001 - c000) * @as(Vec4f, @splat(bf)) + (c011 - c001) * @as(Vec4f, @splat(gf)) + (c111 - c011) * @as(Vec4f, @splat(rf));
+                    } else if (bf > rf) {
+                        const c010 = loadLutVec4(lut.data, (b0s + g1s + rc.lo) * 3);
+                        const c011 = loadLutVec4(lut.data, (b1s + g1s + rc.lo) * 3);
+                        break :blk c000 + (c010 - c000) * @as(Vec4f, @splat(gf)) + (c011 - c010) * @as(Vec4f, @splat(bf)) + (c111 - c011) * @as(Vec4f, @splat(rf));
+                    } else {
+                        const c010 = loadLutVec4(lut.data, (b0s + g1s + rc.lo) * 3);
+                        const c110 = loadLutVec4(lut.data, (b0s + g1s + rc.hi) * 3);
+                        break :blk c000 + (c010 - c000) * @as(Vec4f, @splat(gf)) + (c110 - c010) * @as(Vec4f, @splat(rf)) + (c111 - c110) * @as(Vec4f, @splat(bf));
+                    }
+                }
+            } else blk: {
+                const c100 = loadLutVec4(lut.data, (b0s + g0s + rc.hi) * 3);
+                const c010 = loadLutVec4(lut.data, (b0s + g1s + rc.lo) * 3);
+                const c110 = loadLutVec4(lut.data, (b0s + g1s + rc.hi) * 3);
+                const c001 = loadLutVec4(lut.data, (b1s + g0s + rc.lo) * 3);
+                const c101 = loadLutVec4(lut.data, (b1s + g0s + rc.hi) * 3);
+                const c011 = loadLutVec4(lut.data, (b1s + g1s + rc.lo) * 3);
+                const vr: Vec4f = @splat(rc.frac);
+                const vg: Vec4f = @splat(gc.frac);
+                const vb: Vec4f = @splat(bc.frac);
+                const c00 = c000 + (c100 - c000) * vr;
+                const c10 = c010 + (c110 - c010) * vr;
+                const c01 = c001 + (c101 - c001) * vr;
+                const c11 = c011 + (c111 - c011) * vr;
+                const c0 = c00 + (c10 - c00) * vg;
+                const c1 = c01 + (c11 - c01) * vg;
+                break :blk c0 + (c1 - c0) * vb;
+            };
+
+            const out_u8: [4]u8 = @as(@Vector(4, u8), @intFromFloat(@max(zero4, @min(max4, graded * scale255))));
+            buffer[off] = out_u8[0];
+            buffer[off + 1] = out_u8[1];
+            buffer[off + 2] = out_u8[2];
+        }
+    }
+
+    /// Apply 3D LUT to 8-bit RGB buffer (precomputed coordinate LUT + SIMD vector interpolation)
+    pub fn apply3D_u8(lut: *const Lut3D, buffer: []u8, width: u32, height: u32) void {
+        apply3DPackedU8(lut, buffer, width, height, 3, false);
+    }
+
+    /// Apply 3D LUT to 8-bit RGBA buffer in place, preserving alpha channel
+    pub fn apply3D_rgba_u8(lut: *const Lut3D, buffer: []u8, width: u32, height: u32, use_tetrahedral: bool) void {
+        apply3DPackedU8(lut, buffer, width, height, 4, use_tetrahedral);
     }
 
     /// Apply 1D LUT to 8-bit RGB buffer
@@ -956,4 +1071,35 @@ test "LUT parsers reject oversized dimensions and handle NaN/degenerate domains"
     try testing.expect(std.math.isFinite(r.r));
     const rt = lut3d.applyTetrahedral(std.math.nan(f32), 0.5, 0.5);
     try testing.expect(std.math.isFinite(rt.r));
+}
+
+test "3D LUT tetrahedral interpolation preserves constant and identity across all 6 tetrahedra" {
+    const testing = std.testing;
+    var lut = try LutGenerator.createIdentity3D(17, testing.allocator);
+    defer lut.deinit();
+
+    // Test interior points covering all 6 barycentric orderings of (rf, gf, bf)
+    const probes = [_][3]f32{
+        .{ 0.72, 0.45, 0.18 }, // r > g > b
+        .{ 0.72, 0.18, 0.45 }, // r > b > g
+        .{ 0.45, 0.18, 0.72 }, // b > r > g
+        .{ 0.18, 0.45, 0.72 }, // b > g > r
+        .{ 0.18, 0.72, 0.45 }, // g > b > r
+        .{ 0.45, 0.72, 0.18 }, // g > r > b
+    };
+    for (probes) |p| {
+        const res = lut.applyTetrahedral(p[0], p[1], p[2]);
+        try testing.expectApproxEqAbs(p[0], res.r, 0.002);
+        try testing.expectApproxEqAbs(p[1], res.g, 0.002);
+        try testing.expectApproxEqAbs(p[2], res.b, 0.002);
+    }
+
+    // Verify RGBA u8 tetrahedral grading preserves alpha and identity colors
+    var rgba = [_]u8{ 50, 120, 210, 199, 230, 80, 40, 123 };
+    LutProcessor.apply3D_rgba_u8(&lut, &rgba, 2, 1, true);
+    try testing.expect(@abs(@as(i32, rgba[0]) - 50) <= 1);
+    try testing.expect(@abs(@as(i32, rgba[1]) - 120) <= 1);
+    try testing.expect(@abs(@as(i32, rgba[2]) - 210) <= 1);
+    try testing.expectEqual(@as(u8, 199), rgba[3]);
+    try testing.expectEqual(@as(u8, 123), rgba[7]);
 }

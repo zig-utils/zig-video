@@ -486,48 +486,132 @@ pub const ScaleFilter = struct {
                 const src_stride = @as(usize, input.strides[0]);
                 const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
+                if (input.width == 0 or input.height == 0) return output;
 
-                for (0..self.height) |dst_y| {
-                    const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
-                    const src_y_int: i32 = @intFromFloat(@floor(src_yf));
-                    const y_frac = src_yf - @floor(src_yf);
+                const max_src_x_i: i32 = @as(i32, @intCast(input.width)) - 1;
+                const max_src_y_i: i32 = @as(i32, @intCast(input.height)) - 1;
+                const max_src_row_need = @as(usize, input.width) * bytes_per_pixel;
+                const max_dst_row_need = @as(usize, self.width) * bytes_per_pixel;
+                const src_bounds_ok = (@as(usize, input.height) - 1) * src_stride + max_src_row_need <= src_plane.len;
+                const dst_bounds_ok = (@as(usize, self.height) - 1) * dst_stride + max_dst_row_need <= dst_plane.len;
 
+                if (a == 3 and bytes_per_pixel == 4 and src_bounds_ok and dst_bounds_ok) {
+                    // Precomputed 6-tap horizontal Lanczos-3 table + SIMD @Vector(4, f32) RGBA kernel
+                    const XTap6 = struct { idx: [6]usize, w: [6]f32 };
+                    const x_table = try self.allocator.alloc(XTap6, self.width);
+                    defer self.allocator.free(x_table);
                     for (0..self.width) |dst_x| {
                         const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
                         const src_x_int: i32 = @intFromFloat(@floor(src_xf));
                         const x_frac = src_xf - @floor(src_xf);
+                        var tap: XTap6 = undefined;
+                        var w_sum: f32 = 0.0;
+                        inline for (0..6) |k| {
+                            const offset_i: i32 = @as(i32, @intCast(k)) - 2;
+                            tap.idx[k] = @intCast(clamp(src_x_int + offset_i, 0, max_src_x_i));
+                            const w = lanczosKernel(@as(f32, @floatFromInt(offset_i)) - x_frac, 3.0);
+                            tap.w[k] = w;
+                            w_sum += w;
+                        }
+                        if (w_sum > 0.0) {
+                            const inv = 1.0 / w_sum;
+                            inline for (0..6) |k| tap.w[k] *= inv;
+                        }
+                        x_table[dst_x] = tap;
+                    }
 
-                        for (0..bytes_per_pixel) |ch| {
-                            var result: f32 = 0;
-                            var weight_sum: f32 = 0;
+                    const Vec4f = @Vector(4, f32);
+                    const zero4: Vec4f = @splat(0.0);
+                    const max4: Vec4f = @splat(255.0);
 
-                            // 2a x 2a kernel
-                            var j: i32 = -a + 1;
-                            while (j <= a) : (j += 1) {
-                                const y_idx = clamp(src_y_int + j, 0, @as(i32, @intCast(input.height)) - 1);
-                                const dy = @as(f32, @floatFromInt(j)) - y_frac;
-                                const wy = lanczosKernel(dy, self.lanczos_a);
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y_int: i32 = @intFromFloat(@floor(src_yf));
+                        const y_frac = src_yf - @floor(src_yf);
 
-                                var i: i32 = -a + 1;
-                                while (i <= a) : (i += 1) {
-                                    const x_idx = clamp(src_x_int + i, 0, @as(i32, @intCast(input.width)) - 1);
-                                    const dx = @as(f32, @floatFromInt(i)) - x_frac;
-                                    const wx = lanczosKernel(dx, self.lanczos_a);
+                        var rows: [6][]const u8 = undefined;
+                        var wy_arr: [6]f32 = undefined;
+                        var wy_sum: f32 = 0.0;
+                        inline for (0..6) |k| {
+                            const offset_j: i32 = @as(i32, @intCast(k)) - 2;
+                            const y_idx: usize = @intCast(clamp(src_y_int + offset_j, 0, max_src_y_i));
+                            rows[k] = src_plane[y_idx * src_stride ..];
+                            const w = lanczosKernel(@as(f32, @floatFromInt(offset_j)) - y_frac, 3.0);
+                            wy_arr[k] = w;
+                            wy_sum += w;
+                        }
+                        const inv_wy: f32 = if (wy_sum > 0.0) 1.0 / wy_sum else 1.0;
+                        var wy_v: [6]Vec4f = undefined;
+                        inline for (0..6) |k| wy_v[k] = @splat(wy_arr[k] * inv_wy);
 
-                                    const w = wx * wy;
-                                    const pixel = getPixel(src_plane, @intCast(x_idx), @intCast(y_idx), src_stride, bytes_per_pixel, ch);
-                                    result += pixel * w;
-                                    weight_sum += w;
+                        const dst_row = dst_plane[dst_y * dst_stride ..];
+                        for (x_table, 0..) |xt, dst_x| {
+                            var wx_v: [6]Vec4f = undefined;
+                            var ox: [6]usize = undefined;
+                            inline for (0..6) |k| {
+                                wx_v[k] = @splat(xt.w[k]);
+                                ox[k] = xt.idx[k] * 4;
+                            }
+
+                            var acc: Vec4f = zero4;
+                            inline for (0..6) |j| {
+                                const r = rows[j];
+                                var row_sum: Vec4f = zero4;
+                                inline for (0..6) |i| {
+                                    const px: Vec4f = @floatFromInt(@as(@Vector(4, u8), r[ox[i]..][0..4].*));
+                                    row_sum += px * wx_v[i];
                                 }
+                                acc += row_sum * wy_v[j];
                             }
 
-                            if (weight_sum > 0) {
-                                result /= weight_sum;
-                            }
+                            const clamped = @max(zero4, @min(max4, @round(acc)));
+                            const out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(clamped));
+                            dst_row[dst_x * 4 ..][0..4].* = out_px;
+                        }
+                    }
+                } else {
+                    for (0..self.height) |dst_y| {
+                        const src_yf = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y_int: i32 = @intFromFloat(@floor(src_yf));
+                        const y_frac = src_yf - @floor(src_yf);
 
-                            const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
-                            if (dst_offset < dst_plane.len) {
-                                dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                        for (0..self.width) |dst_x| {
+                            const src_xf = @as(f32, @floatFromInt(dst_x)) * scale_x;
+                            const src_x_int: i32 = @intFromFloat(@floor(src_xf));
+                            const x_frac = src_xf - @floor(src_xf);
+
+                            for (0..bytes_per_pixel) |ch| {
+                                var result: f32 = 0;
+                                var weight_sum: f32 = 0;
+
+                                // 2a x 2a kernel
+                                var j: i32 = -a + 1;
+                                while (j <= a) : (j += 1) {
+                                    const y_idx = clamp(src_y_int + j, 0, max_src_y_i);
+                                    const dy = @as(f32, @floatFromInt(j)) - y_frac;
+                                    const wy = lanczosKernel(dy, self.lanczos_a);
+
+                                    var i: i32 = -a + 1;
+                                    while (i <= a) : (i += 1) {
+                                        const x_idx = clamp(src_x_int + i, 0, max_src_x_i);
+                                        const dx = @as(f32, @floatFromInt(i)) - x_frac;
+                                        const wx = lanczosKernel(dx, self.lanczos_a);
+
+                                        const w = wx * wy;
+                                        const pixel = getPixel(src_plane, @intCast(x_idx), @intCast(y_idx), src_stride, bytes_per_pixel, ch);
+                                        result += pixel * w;
+                                        weight_sum += w;
+                                    }
+                                }
+
+                                if (weight_sum > 0) {
+                                    result /= weight_sum;
+                                }
+
+                                const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
+                                if (dst_offset < dst_plane.len) {
+                                    dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                }
                             }
                         }
                     }
@@ -568,36 +652,84 @@ pub const ScaleFilter = struct {
                 const src_stride = @as(usize, input.strides[0]);
                 const dst_stride = @as(usize, output.strides[0]);
                 const bytes_per_pixel = getBytesPerPixel(input.format);
+                if (input.width == 0 or input.height == 0) return output;
 
-                for (0..self.height) |dst_y| {
-                    const src_y0: f32 = @as(f32, @floatFromInt(dst_y)) * scale_y;
-                    const src_y1: f32 = src_y0 + scale_y;
+                const max_src_row_need = @as(usize, input.width) * bytes_per_pixel;
+                const max_dst_row_need = @as(usize, self.width) * bytes_per_pixel;
+                const src_bounds_ok = (@as(usize, input.height) - 1) * src_stride + max_src_row_need <= src_plane.len;
+                const dst_bounds_ok = (@as(usize, self.height) - 1) * dst_stride + max_dst_row_need <= dst_plane.len;
 
+                if (bytes_per_pixel == 4 and src_bounds_ok and dst_bounds_ok) {
+                    const XSpan = struct { start: usize, end: usize };
+                    const x_spans = try self.allocator.alloc(XSpan, self.width);
+                    defer self.allocator.free(x_spans);
                     for (0..self.width) |dst_x| {
-                        const src_x0: f32 = @as(f32, @floatFromInt(dst_x)) * scale_x;
-                        const src_x1: f32 = src_x0 + scale_x;
+                        const sx0 = @as(f32, @floatFromInt(dst_x)) * scale_x;
+                        x_spans[dst_x] = .{
+                            .start = @intFromFloat(@floor(sx0)),
+                            .end = @min(@as(usize, @intFromFloat(@ceil(sx0 + scale_x))), input.width),
+                        };
+                    }
 
-                        for (0..bytes_per_pixel) |ch| {
-                            var sum: f32 = 0;
-                            var count: f32 = 0;
+                    const Vec4f = @Vector(4, f32);
+                    const zero4: Vec4f = @splat(0.0);
+                    const max4: Vec4f = @splat(255.0);
 
-                            const y_start: usize = @intFromFloat(@floor(src_y0));
-                            const y_end: usize = @min(@as(usize, @intFromFloat(@ceil(src_y1))), input.height);
-                            const x_start: usize = @intFromFloat(@floor(src_x0));
-                            const x_end: usize = @min(@as(usize, @intFromFloat(@ceil(src_x1))), input.width);
+                    for (0..self.height) |dst_y| {
+                        const src_y0: f32 = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const y_start: usize = @intFromFloat(@floor(src_y0));
+                        const y_end: usize = @min(@as(usize, @intFromFloat(@ceil(src_y0 + scale_y))), input.height);
+                        const dst_row = dst_plane[dst_y * dst_stride ..];
 
+                        for (x_spans, 0..) |xs, dst_x| {
+                            var sum: Vec4f = zero4;
+                            const count_usize = (y_end -| y_start) * (xs.end -| xs.start);
                             for (y_start..y_end) |sy| {
-                                for (x_start..x_end) |sx| {
-                                    const pixel = getPixel(src_plane, sx, sy, src_stride, bytes_per_pixel, ch);
-                                    sum += pixel;
-                                    count += 1;
+                                const s_row = src_plane[sy * src_stride ..];
+                                for (xs.start..xs.end) |sx| {
+                                    sum += @as(Vec4f, @floatFromInt(@as(@Vector(4, u8), s_row[sx * 4 ..][0..4].*)));
                                 }
                             }
+                            const res = if (count_usize > 0)
+                                sum * @as(Vec4f, @splat(1.0 / @as(f32, @floatFromInt(count_usize))))
+                            else
+                                zero4;
+                            const clamped = @max(zero4, @min(max4, @round(res)));
+                            const out_px: [4]u8 = @as(@Vector(4, u8), @intFromFloat(clamped));
+                            dst_row[dst_x * 4 ..][0..4].* = out_px;
+                        }
+                    }
+                } else {
+                    for (0..self.height) |dst_y| {
+                        const src_y0: f32 = @as(f32, @floatFromInt(dst_y)) * scale_y;
+                        const src_y1: f32 = src_y0 + scale_y;
 
-                            const result = if (count > 0) sum / count else 0;
-                            const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
-                            if (dst_offset < dst_plane.len) {
-                                dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                        for (0..self.width) |dst_x| {
+                            const src_x0: f32 = @as(f32, @floatFromInt(dst_x)) * scale_x;
+                            const src_x1: f32 = src_x0 + scale_x;
+
+                            for (0..bytes_per_pixel) |ch| {
+                                var sum: f32 = 0;
+                                var count: f32 = 0;
+
+                                const y_start: usize = @intFromFloat(@floor(src_y0));
+                                const y_end: usize = @min(@as(usize, @intFromFloat(@ceil(src_y1))), input.height);
+                                const x_start: usize = @intFromFloat(@floor(src_x0));
+                                const x_end: usize = @min(@as(usize, @intFromFloat(@ceil(src_x1))), input.width);
+
+                                for (y_start..y_end) |sy| {
+                                    for (x_start..x_end) |sx| {
+                                        const pixel = getPixel(src_plane, sx, sy, src_stride, bytes_per_pixel, ch);
+                                        sum += pixel;
+                                        count += 1;
+                                    }
+                                }
+
+                                const result = if (count > 0) sum / count else 0;
+                                const dst_offset = dst_y * dst_stride + dst_x * bytes_per_pixel + ch;
+                                if (dst_offset < dst_plane.len) {
+                                    dst_plane[dst_offset] = @intFromFloat(@round(@max(0, @min(255, result))));
+                                }
                             }
                         }
                     }
@@ -756,6 +888,46 @@ test "SIMD bicubic RGBA matches RGB24 scalar path on identical color channels" {
             try std.testing.expectEqual(p3[1], p4[1]);
             try std.testing.expectEqual(p3[2], p4[2]);
             try std.testing.expectEqual(@as(u8, 255), p4[3]);
+        }
+    }
+}
+
+test "SIMD Lanczos and Area RGBA match RGB24 scalar path" {
+    const allocator = std.testing.allocator;
+    var rgba = try VideoFrame.init(allocator, 16, 12, .rgba32);
+    defer rgba.deinit();
+    var rgb = try VideoFrame.init(allocator, 16, 12, .rgb24);
+    defer rgb.deinit();
+
+    for (0..12) |y| {
+        for (0..16) |x| {
+            const px = [4]u8{
+                @intCast((x * 15 + y * 9) % 256),
+                @intCast((y * 21 + x * 5 + 20) % 256),
+                @intCast((x * 11 + y * 17 + 60) % 256),
+                200,
+            };
+            rgba.setPixelRGBA(@intCast(x), @intCast(y), px);
+            rgb.setPixelRGBA(@intCast(x), @intCast(y), px);
+        }
+    }
+
+    inline for (.{ ScaleAlgorithm.lanczos, ScaleAlgorithm.area }) |algo| {
+        const filter = ScaleFilter.init(allocator, 8, 6, algo);
+        var out_rgba = try filter.apply(&rgba);
+        defer out_rgba.deinit();
+        var out_rgb = try filter.apply(&rgb);
+        defer out_rgb.deinit();
+
+        for (0..6) |y| {
+            for (0..8) |x| {
+                const p4 = out_rgba.getPixelRGBA(@intCast(x), @intCast(y)).?;
+                const p3 = out_rgb.getPixelRGBA(@intCast(x), @intCast(y)).?;
+                try std.testing.expect(@abs(@as(i32, p3[0]) - @as(i32, p4[0])) <= 1);
+                try std.testing.expect(@abs(@as(i32, p3[1]) - @as(i32, p4[1])) <= 1);
+                try std.testing.expect(@abs(@as(i32, p3[2]) - @as(i32, p4[2])) <= 1);
+                try std.testing.expectEqual(@as(u8, 200), p4[3]);
+            }
         }
     }
 }
