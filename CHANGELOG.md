@@ -23,6 +23,7 @@
 - Upgraded `src/containers/png.zig` with 32K hash-chain LZ77 + 1-step lazy matching, precomputed Fixed Huffman tables, chunked Adler-32, 5-filter adaptive scanline selection (`None`/`Sub`/`Up`/`Average`/`Paeth`), 16-bit channel decoding, and `tRNS` transparency support, plus PNG encode/decode benchmarks.
 - Vectorized scene-cut detection (reusable edge buffers, SIMD Sobel, pixel/edge diff, 16x16 SAD), SIMD deinterlace (`bob`/`blend`/`linear`), and SIMD audio visualization (`WaveformGenerator`/`SpectrogramGenerator` direct `renderPng` and `AudioMeter`), with scenecut and deinterlace benchmarks.
 - Added PSNR, SSIM, and black-frame analysis APIs to C99 ABI and Bun FFI (`calculatePsnrYuv420p`, `calculateSsimYuv420p`, `detectBlackFrame`) and `zig-video quality` / `zig-video detect` CLI commands.
+- Implemented pure-Zig SIMD HDR-to-SDR tone mapping (`src/hdr/tonemap.zig`) with SMPTE ST 2084 PQ and ARIB STD-B67 HLG transfers, BT.2020/DCI-P3 to BT.709 matrices, 5 operators (`bt2390`, `aces`, `hable`, `reinhard`, `mobius`), RGBA8/RGB24/RGBA16/RGB16 and 10-bit YUV (`yuv420p10le`/`422p10le`/`444p10le`) `VideoFrame` support, fixed 10-bit planar YUV and 16-bit RGB stride/plane allocation in `VideoFrame`, and wired C99 ABI (`zig_video_tonemap_rgba8_v1`, `zig_video_tonemap_rgba16_v1`), Bun FFI (`toneMapRgba8`, `toneMapRgba16`), `zig-video tonemap` CLI, HDR fuzzing, and benchmarks.
 
 ## 0.1.0
 

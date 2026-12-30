@@ -305,6 +305,96 @@ fn runContentDetect(
     return summary;
 }
 
+fn parseHdrTransferArg(name: []const u8) ?video.HdrTransfer {
+    if (std.ascii.eqlIgnoreCase(name, "pq") or std.ascii.eqlIgnoreCase(name, "st2084")) return .pq;
+    if (std.ascii.eqlIgnoreCase(name, "hlg")) return .hlg;
+    if (std.ascii.eqlIgnoreCase(name, "linear")) return .linear;
+    return null;
+}
+
+fn parseColorGamutArg(name: []const u8) ?video.ColorGamut {
+    if (std.ascii.eqlIgnoreCase(name, "bt2020") or std.ascii.eqlIgnoreCase(name, "2020")) return .bt2020;
+    if (std.ascii.eqlIgnoreCase(name, "p3") or std.ascii.eqlIgnoreCase(name, "dci-p3") or std.ascii.eqlIgnoreCase(name, "dcip3")) return .dci_p3;
+    if (std.ascii.eqlIgnoreCase(name, "bt709") or std.ascii.eqlIgnoreCase(name, "709") or std.ascii.eqlIgnoreCase(name, "srgb")) return .bt709;
+    return null;
+}
+
+fn parseToneMapOpArg(name: []const u8) ?video.ToneMapOperator {
+    if (std.ascii.eqlIgnoreCase(name, "bt2390")) return .bt2390;
+    if (std.ascii.eqlIgnoreCase(name, "aces")) return .aces;
+    if (std.ascii.eqlIgnoreCase(name, "hable")) return .hable;
+    if (std.ascii.eqlIgnoreCase(name, "reinhard")) return .reinhard;
+    if (std.ascii.eqlIgnoreCase(name, "mobius")) return .mobius;
+    return null;
+}
+
+fn runToneMap(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    in_path: []const u8,
+    out_path: []const u8,
+    cfg: video.ToneMapConfig,
+    quality: u8,
+) !struct { width: u32, height: u32, bytes: usize } {
+    const input = try std.Io.Dir.cwd().readFileAlloc(io, in_path, allocator, .limited(256 * 1024 * 1024));
+    defer allocator.free(input);
+
+    const tm = video.ToneMapper.init(cfg);
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var rgba: ?[]u8 = null;
+    defer if (rgba) |buf| allocator.free(buf);
+    var rgb: ?[]u8 = null;
+    defer if (rgb) |buf| allocator.free(buf);
+
+    if (video.isPng(input)) {
+        var dec = try video.decodePng(allocator, input);
+        defer dec.deinit();
+        width = dec.width;
+        height = dec.height;
+        const buf = try dec.toRgba32(allocator);
+        rgba = buf;
+        try tm.toneMapRgba8(buf, buf, width, height);
+    } else {
+        var frames = try decodeFramesRgb24(allocator, input, 1);
+        defer freeDecodedFrames(allocator, &frames);
+        if (frames.items.len == 0) return error.InvalidFormat;
+        width = frames.items[0].width;
+        height = frames.items[0].height;
+        const buf = try allocator.dupe(u8, frames.items[0].rgb);
+        rgb = buf;
+        try tm.toneMapRgb24(buf, buf, width, height);
+    }
+
+    const ext = std.fs.path.extension(out_path);
+    const encoded: []u8 = if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) blk: {
+        const rgb_slice: []u8 = if (rgb) |buf| buf else inner: {
+            const px = try std.math.mul(usize, width, height);
+            const tmp_rgb = try allocator.alloc(u8, try std.math.mul(usize, px, 3));
+            const src_rgba = rgba.?;
+            for (0..px) |p| {
+                tmp_rgb[p * 3] = src_rgba[p * 4];
+                tmp_rgb[p * 3 + 1] = src_rgba[p * 4 + 1];
+                tmp_rgb[p * 3 + 2] = src_rgba[p * 4 + 2];
+            }
+            rgb = tmp_rgb;
+            break :inner tmp_rgb;
+        };
+        if (width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) return error.DimensionsTooLarge;
+        const enc = video.MjpegEncoder.init(allocator, .{ .quality = quality, .chroma_subsampling = .yuv420 });
+        break :blk try enc.encodeRgb24(rgb_slice, @intCast(width), @intCast(height));
+    } else if (rgba) |buf|
+        try video.encodePngRgba32(allocator, buf, width, height)
+    else
+        try video.encodePngRgb24(allocator, rgb.?, width, height);
+    defer allocator.free(encoded);
+
+    const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+    defer out_file.close(io);
+    try out_file.writePositionalAll(io, encoded, 0);
+    return .{ .width = width, .height = height, .bytes = encoded.len };
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -316,7 +406,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
         try out.print(
-            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video thumb <input> <output.png|jpg|bmp> [--width W] [--height H] [--count N] [--grid COLS] [--quality Q]\n  zig-video quality <ref.png|jpg|gif> <dist.png|jpg|gif> [--json]\n  zig-video detect <input.gif|avi|png|jpg> [--black] [--scenecut] [--threshold F] [--json]\n  zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
+            "zig-video {f} (cpu: {s})\nUsage:\n  zig-video probe [--json] <file>\n  zig-video remux <input> <output>\n  zig-video segment <input> <output_dir> [--duration <sec>]\n  zig-video transcode <input> <output> [--width W] [--height H]\n  zig-video thumb <input> <output.png|jpg|bmp> [--width W] [--height H] [--count N] [--grid COLS] [--quality Q]\n  zig-video tonemap <input.png|jpg|gif> <output.png|jpg> [--transfer pq|hlg|linear] [--gamut bt2020|p3|bt709] [--op bt2390|aces|hable|reinhard|mobius] [--source-peak N] [--target-peak N] [--quality Q]\n  zig-video quality <ref.png|jpg|gif> <dist.png|jpg|gif> [--json]\n  zig-video detect <input.gif|avi|png|jpg> [--black] [--scenecut] [--threshold F] [--json]\n  zig-video audio <input.wav|flac> [output.flac|wav] [--gain-db dB] [--normalize-db dBFS] [--lufs-target LUFS] [--resample Hz] [--channels 1|2] [--measure]\n  zig-video subconvert <input> <output> [--format srt|vtt|ass|ttml]\n  zig-video formats\n  zig-video version\n",
             .{ video.version, @tagName(video.cpu.detect()) },
         );
         try out.flush();
@@ -732,6 +822,64 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, args[1], "tonemap")) {
+        var in_path: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var cfg = video.ToneMapConfig{};
+        var quality: u8 = 90;
+
+        var idx: usize = 2;
+        while (idx < args.len) : (idx += 1) {
+            const arg = args[idx];
+            if (std.mem.eql(u8, arg, "--transfer") and idx + 1 < args.len) {
+                cfg.transfer = parseHdrTransferArg(args[idx + 1]) orelse return error.InvalidArgument;
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--gamut") and idx + 1 < args.len) {
+                cfg.source_gamut = parseColorGamutArg(args[idx + 1]) orelse return error.InvalidArgument;
+                idx += 1;
+            } else if ((std.mem.eql(u8, arg, "--op") or std.mem.eql(u8, arg, "--operator")) and idx + 1 < args.len) {
+                cfg.operator = parseToneMapOpArg(args[idx + 1]) orelse return error.InvalidArgument;
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--source-peak") and idx + 1 < args.len) {
+                cfg.source_peak_nits = try std.fmt.parseFloat(f32, args[idx + 1]);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--target-peak") and idx + 1 < args.len) {
+                cfg.target_peak_nits = try std.fmt.parseFloat(f32, args[idx + 1]);
+                idx += 1;
+            } else if (std.mem.eql(u8, arg, "--quality") and idx + 1 < args.len) {
+                quality = try std.fmt.parseInt(u8, args[idx + 1], 10);
+                idx += 1;
+            } else if (in_path == null) {
+                in_path = arg;
+            } else if (out_path == null) {
+                out_path = arg;
+            }
+        }
+        const ip = in_path orelse {
+            try out.writeAll("zig-video tonemap: usage: zig-video tonemap <input> <output.png|jpg> [--transfer pq|hlg|linear] [--gamut bt2020|p3|bt709] [--op bt2390|aces|hable|reinhard|mobius]\n");
+            try out.flush();
+            std.process.exit(2);
+        };
+        const op_path = out_path orelse {
+            try out.writeAll("zig-video tonemap: usage: zig-video tonemap <input> <output.png|jpg> [--transfer pq|hlg|linear] [--gamut bt2020|p3|bt709] [--op bt2390|aces|hable|reinhard|mobius]\n");
+            try out.flush();
+            std.process.exit(2);
+        };
+        const res = try runToneMap(gpa, io, ip, op_path, cfg, quality);
+        try out.print("tonemapped {s} -> {s} ({d}x{d}, {s}/{s}/{s}, {d} bytes)\n", .{
+            ip,
+            op_path,
+            res.width,
+            res.height,
+            @tagName(cfg.transfer),
+            @tagName(cfg.source_gamut),
+            @tagName(cfg.operator),
+            res.bytes,
+        });
+        try out.flush();
+        return;
+    }
+
     try out.print("zig-video {f}: unknown command '{s}'\n", .{ video.version, args[1] });
     try out.flush();
     std.process.exit(2);
@@ -845,4 +993,21 @@ test "main imports video library cleanly and formats probe output" {
     try std.testing.expectEqual(@as(usize, 0), det.black_frames.items[0]);
     try std.testing.expectEqual(@as(usize, 1), det.scene_cuts.items.len);
     try std.testing.expectEqual(@as(usize, 1), det.scene_cuts.items[0]);
+
+    // Exercise tonemap CLI helper on HDR PNG -> SDR PNG
+    const sdr_png_path = try std.fs.path.join(allocator, &.{ root, "sdr.png" });
+    defer allocator.free(sdr_png_path);
+    const tm_res = try runToneMap(allocator, io, ref_png_path, sdr_png_path, .{
+        .transfer = .pq,
+        .source_gamut = .bt2020,
+        .operator = .bt2390,
+        .source_peak_nits = 1000.0,
+        .target_peak_nits = 100.0,
+    }, 90);
+    try std.testing.expectEqual(@as(u32, 16), tm_res.width);
+    try std.testing.expectEqual(@as(u32, 16), tm_res.height);
+    try std.testing.expect(tm_res.bytes > 30);
+    const sdr_bytes = try std.Io.Dir.cwd().readFileAlloc(io, sdr_png_path, allocator, .limited(65536));
+    defer allocator.free(sdr_bytes);
+    try std.testing.expect(video.isPng(sdr_bytes));
 }

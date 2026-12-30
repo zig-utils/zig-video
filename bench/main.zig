@@ -217,6 +217,20 @@ fn benchDeinterlaceBlend640x360() void {
     sink +%= out.data[0];
 }
 
+var hdr_tonemap_bt2390: video.ToneMapper = undefined;
+var hdr_tonemap_aces: video.ToneMapper = undefined;
+var hdr_tonemap_out: [WIDTH * HEIGHT * 4]u8 = undefined;
+
+fn benchHdrTonemapBt2390() void {
+    hdr_tonemap_bt2390.toneMapRgba8(cs_rgba_frame.data, &hdr_tonemap_out, WIDTH, HEIGHT) catch return;
+    sink +%= hdr_tonemap_out[0];
+}
+
+fn benchHdrTonemapAces() void {
+    hdr_tonemap_aces.toneMapRgba8(cs_rgba_frame.data, &hdr_tonemap_out, WIDTH, HEIGHT) catch return;
+    sink +%= hdr_tonemap_out[0];
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const out_path = if (args.len > 1) args[1] else "zig-out/bench.json";
@@ -269,6 +283,8 @@ pub fn main(init: std.process.Init) !void {
     @memset(&lut_rgba_buf, 128);
     lut3d_fixture = try video.LutGenerator.createIdentity3D(33, bench_alloc);
     defer lut3d_fixture.deinit();
+    hdr_tonemap_bt2390 = video.ToneMapper.init(.{ .transfer = .pq, .source_gamut = .bt2020, .operator = .bt2390 });
+    hdr_tonemap_aces = video.ToneMapper.init(.{ .transfer = .pq, .source_gamut = .bt2020, .operator = .aces });
 
     // Build synthetic WebM, MP4, and MPEG-TS fixtures for demux/remux benchmarks
     var wm = video.WebmMuxer.init(bench_alloc, .webm);
@@ -346,6 +362,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("colorspace rgba32->yuv420p 640x360", benchColorspaceRgbaToYuv420);
     try suite.add("scenecut 640x360 luma", benchScenecut640x360);
     try suite.add("deinterlace blend 640x360 RGBA", benchDeinterlaceBlend640x360);
+    try suite.add("hdr tonemap BT.2390 640x360 RGBA", benchHdrTonemapBt2390);
+    try suite.add("hdr tonemap ACES 640x360 RGBA", benchHdrTonemapAces);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

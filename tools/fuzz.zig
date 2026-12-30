@@ -20,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
         _ = video.probe.detectFormat(slice);
         _ = video.probe.probeMemory(a, slice) catch {};
 
-        // 2. Rotate through container, codec, broadcast, subtitle, metadata, and streaming parsers
-        switch (i % 29) {
+        // 2. Rotate through container, codec, broadcast, subtitle, metadata, HDR, and streaming parsers
+        switch (i % 30) {
             0 => {
                 var buf_src = video.BufferSource.init(slice);
                 var src = buf_src.source();
@@ -463,6 +463,43 @@ pub fn main(init: std.process.Init) !void {
                 } else |_| {}
                 if (video.remuxMemory(a, slice, .ts, .{})) |out| a.free(out) else |_| {}
                 if (video.remuxMemory(a, slice, .mp4, .{})) |out| a.free(out) else |_| {}
+            },
+            29 => {
+                _ = video.parseHdr10Plus(slice);
+                _ = video.parseDolbyVisionConfig(slice);
+                _ = video.parseMasteringDisplaySei(slice);
+                _ = video.parseContentLightLevelSei(slice);
+                if (slice.len >= 16) {
+                    const tr: video.HdrTransfer = switch (slice[0] % 3) {
+                        0 => .pq,
+                        1 => .hlg,
+                        else => .linear,
+                    };
+                    const gm: video.ColorGamut = switch (slice[1] % 3) {
+                        0 => .bt2020,
+                        1 => .dci_p3,
+                        else => .bt709,
+                    };
+                    const op: video.ToneMapOperator = switch (slice[2] % 5) {
+                        0 => .bt2390,
+                        1 => .aces,
+                        2 => .hable,
+                        3 => .reinhard,
+                        else => .mobius,
+                    };
+                    const tm = video.ToneMapper.init(.{
+                        .transfer = tr,
+                        .source_gamut = gm,
+                        .operator = op,
+                        .source_peak_nits = @as(f32, @floatFromInt(@as(u32, slice[3]) * 40 + 100)),
+                        .target_peak_nits = @as(f32, @floatFromInt(@as(u32, slice[4]) * 4 + 10)),
+                    });
+                    const px: usize = @min(slice.len / 4, 64);
+                    if (px > 0) {
+                        var dst: [256]u8 = undefined;
+                        tm.toneMapRgba8(slice[0 .. px * 4], dst[0 .. px * 4], @intCast(px), 1) catch {};
+                    }
+                }
             },
             else => unreachable,
         }
