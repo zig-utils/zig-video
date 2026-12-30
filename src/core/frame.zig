@@ -333,6 +333,44 @@ pub const VideoFrame = struct {
                 const plane_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
                 result.total_size = std.math.mul(usize, plane_size, 3) catch return error.DimensionsTooLarge;
             },
+            .yuv420p10le, .yuv420p10be => {
+                result.num_planes = 3;
+                const y_row = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                const c_row = std.math.mul(u32, half_w, 2) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(y_row);
+                result.strides[1] = try align_stride(c_row);
+                result.strides[2] = result.strides[1];
+
+                const y_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                const u_size = std.math.mul(usize, result.strides[1], half_h) catch return error.DimensionsTooLarge;
+                const uv_total = std.math.add(usize, u_size, u_size) catch return error.DimensionsTooLarge;
+
+                result.total_size = std.math.add(usize, y_size, uv_total) catch return error.DimensionsTooLarge;
+            },
+            .yuv422p10le => {
+                result.num_planes = 3;
+                const y_row = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                const c_row = std.math.mul(u32, half_w, 2) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(y_row);
+                result.strides[1] = try align_stride(c_row);
+                result.strides[2] = result.strides[1];
+
+                const y_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                const u_size = std.math.mul(usize, result.strides[1], height) catch return error.DimensionsTooLarge;
+                const uv_total = std.math.add(usize, u_size, u_size) catch return error.DimensionsTooLarge;
+
+                result.total_size = std.math.add(usize, y_size, uv_total) catch return error.DimensionsTooLarge;
+            },
+            .yuv444p10le => {
+                result.num_planes = 3;
+                const row = std.math.mul(u32, width, 2) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.strides[1] = result.strides[0];
+                result.strides[2] = result.strides[0];
+
+                const plane_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+                result.total_size = std.math.mul(usize, plane_size, 3) catch return error.DimensionsTooLarge;
+            },
             .nv12, .nv21 => {
                 result.num_planes = 2;
                 result.strides[0] = try align_stride(width);
@@ -353,6 +391,18 @@ pub const VideoFrame = struct {
             .rgba32, .bgra32, .argb32, .abgr32 => {
                 result.num_planes = 1;
                 const row = std.math.mul(u32, width, 4) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+            },
+            .rgb48le => {
+                result.num_planes = 1;
+                const row = std.math.mul(u32, width, 6) catch return error.DimensionsTooLarge;
+                result.strides[0] = try align_stride(row);
+                result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
+            },
+            .rgba64le => {
+                result.num_planes = 1;
+                const row = std.math.mul(u32, width, 8) catch return error.DimensionsTooLarge;
                 result.strides[0] = try align_stride(row);
                 result.total_size = std.math.mul(usize, result.strides[0], height) catch return error.DimensionsTooLarge;
             },

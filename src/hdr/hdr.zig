@@ -3,6 +3,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const tonemap = @import("tonemap.zig");
+pub const ToneMapper = tonemap.ToneMapper;
+pub const ToneMapConfig = tonemap.ToneMapConfig;
+pub const ToneMapOperator = tonemap.ToneMapOperator;
+pub const HdrTransfer = tonemap.HdrTransfer;
+pub const SdrTransfer = tonemap.SdrTransfer;
+pub const ColorGamut = tonemap.ColorGamut;
 
 // ============================================================================
 // HDR Format Types
@@ -283,6 +290,28 @@ pub const HdrMetadata = struct {
         }
         return null;
     }
+
+    /// Derive a ToneMapConfig from parsed HDR stream metadata.
+    pub fn toToneMapConfig(self: *const HdrMetadata, target_peak_nits: f32) ToneMapConfig {
+        const transfer: HdrTransfer = switch (self.transfer_characteristics) {
+            18 => .hlg,
+            else => if (self.format == .hlg) .hlg else .pq,
+        };
+        const gamut: ColorGamut = switch (self.color_primaries) {
+            9 => .bt2020,
+            11, 12 => .dci_p3,
+            1 => .bt709,
+            else => .bt2020,
+        };
+        const source_peak = self.getPeakBrightness() orelse 1000.0;
+        return (ToneMapConfig{
+            .transfer = transfer,
+            .source_gamut = gamut,
+            .operator = .bt2390,
+            .source_peak_nits = source_peak,
+            .target_peak_nits = target_peak_nits,
+        }).sanitized();
+    }
 };
 
 // ============================================================================
@@ -414,4 +443,33 @@ test "HDR SEI and config parsers reject truncated inputs" {
     const zeros: [23]u8 = @splat(0);
     try testing.expect(parseMasteringDisplaySei(&zeros) == null);
     try testing.expect(parseContentLightLevelSei(&[_]u8{ 0x03, 0xE8, 0x01 }) == null);
+}
+
+test "HdrMetadata.toToneMapConfig maps parsed HDR10 and HLG metadata" {
+    const testing = std.testing;
+    var hdr10 = HdrMetadata{
+        .color_primaries = 9,
+        .transfer_characteristics = 16,
+        .mastering_display = HdrPresets.BT2020,
+    };
+    hdr10.detectFormat();
+    const cfg10 = hdr10.toToneMapConfig(100.0);
+    try testing.expectEqual(HdrTransfer.pq, cfg10.transfer);
+    try testing.expectEqual(ColorGamut.bt2020, cfg10.source_gamut);
+    try testing.expectApproxEqAbs(@as(f32, 4000.0), cfg10.source_peak_nits, 0.1);
+    try testing.expectApproxEqAbs(@as(f32, 100.0), cfg10.target_peak_nits, 0.1);
+
+    var hlg = HdrMetadata{
+        .color_primaries = 12,
+        .transfer_characteristics = 18,
+    };
+    hlg.detectFormat();
+    const cfg_hlg = hlg.toToneMapConfig(203.0);
+    try testing.expectEqual(HdrTransfer.hlg, cfg_hlg.transfer);
+    try testing.expectEqual(ColorGamut.dci_p3, cfg_hlg.source_gamut);
+    try testing.expectApproxEqAbs(@as(f32, 203.0), cfg_hlg.target_peak_nits, 0.1);
+}
+
+test {
+    _ = tonemap;
 }
