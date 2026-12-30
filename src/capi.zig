@@ -1058,6 +1058,90 @@ export fn zig_video_detect_black_frame_v1(
     return .ok;
 }
 
+fn parseToneMapConfigC(
+    transfer: u8,
+    gamut: u8,
+    op: u8,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) ?video.ToneMapConfig {
+    const tr: video.HdrTransfer = switch (transfer) {
+        0 => .pq,
+        1 => .hlg,
+        2 => .linear,
+        else => return null,
+    };
+    const gm: video.ColorGamut = switch (gamut) {
+        0 => .bt2020,
+        1 => .dci_p3,
+        2 => .bt709,
+        else => return null,
+    };
+    const tmo: video.ToneMapOperator = switch (op) {
+        0 => .bt2390,
+        1 => .aces,
+        2 => .hable,
+        3 => .reinhard,
+        4 => .mobius,
+        else => return null,
+    };
+    return .{
+        .transfer = tr,
+        .source_gamut = gm,
+        .operator = tmo,
+        .source_peak_nits = if (source_peak_nits > 0.0) source_peak_nits else 1000.0,
+        .target_peak_nits = if (target_peak_nits > 0.0) target_peak_nits else 100.0,
+    };
+}
+
+export fn zig_video_tonemap_rgba8_v1(
+    src_rgba: ?[*]const u8,
+    dst_rgba: ?[*]u8,
+    width: u32,
+    height: u32,
+    transfer: u8,
+    gamut: u8,
+    op: u8,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) Status {
+    clearLastError();
+    const src = src_rgba orelse return .invalid_argument;
+    const dst = dst_rgba orelse return .invalid_argument;
+    if (width == 0 or height == 0) return .invalid_argument;
+    const pixels = std.math.mul(usize, width, height) catch return .invalid_argument;
+    const byte_len = std.math.mul(usize, pixels, 4) catch return .invalid_argument;
+    const cfg = parseToneMapConfigC(transfer, gamut, op, source_peak_nits, target_peak_nits) orelse return .invalid_argument;
+
+    const tm = video.ToneMapper.init(cfg);
+    tm.toneMapRgba8(src[0..byte_len], dst[0..byte_len], width, height) catch |e| return mapError(e);
+    return .ok;
+}
+
+export fn zig_video_tonemap_rgba16_v1(
+    src_rgba16: ?[*]const u16,
+    dst_rgba8: ?[*]u8,
+    width: u32,
+    height: u32,
+    transfer: u8,
+    gamut: u8,
+    op: u8,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) Status {
+    clearLastError();
+    const src = src_rgba16 orelse return .invalid_argument;
+    const dst = dst_rgba8 orelse return .invalid_argument;
+    if (width == 0 or height == 0) return .invalid_argument;
+    const pixels = std.math.mul(usize, width, height) catch return .invalid_argument;
+    const sample_len = std.math.mul(usize, pixels, 4) catch return .invalid_argument;
+    const cfg = parseToneMapConfigC(transfer, gamut, op, source_peak_nits, target_peak_nits) orelse return .invalid_argument;
+
+    const tm = video.ToneMapper.init(cfg);
+    tm.toneMapRgba16(src[0..sample_len], dst[0..sample_len], width, height) catch |e| return mapError(e);
+    return .ok;
+}
+
 test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     const packed_version = zig_video_version_v1();
     try std.testing.expectEqual(video.VERSION.MAJOR, packed_version / 10_000);
@@ -1269,6 +1353,32 @@ test "C ABI version, format detection, probe, and YUV/RGBA round-trip" {
     try std.testing.expectEqual(@as(u8, 1), bf_res.is_black);
     try std.testing.expectEqual(@as(u8, 12), bf_res.min_brightness);
     try std.testing.expectEqual(@as(u8, 12), bf_res.max_brightness);
+
+    // HDR-to-SDR tone mapping (RGBA8 and RGBA16) via C ABI
+    const hdr_rgba8 = [_]u8{ 192, 192, 192, 210, 128, 128, 128, 180 };
+    var sdr_rgba8: [8]u8 = undefined;
+    try std.testing.expectEqual(
+        Status.ok,
+        zig_video_tonemap_rgba8_v1(&hdr_rgba8, &sdr_rgba8, 2, 1, 0, 0, 0, 1000.0, 100.0),
+    );
+    try std.testing.expect(sdr_rgba8[0] > sdr_rgba8[4]);
+    try std.testing.expectEqual(@as(u8, 210), sdr_rgba8[3]);
+    try std.testing.expectEqual(@as(u8, 180), sdr_rgba8[7]);
+    try std.testing.expectEqual(
+        Status.invalid_argument,
+        zig_video_tonemap_rgba8_v1(&hdr_rgba8, &sdr_rgba8, 2, 1, 9, 0, 0, 1000.0, 100.0),
+    );
+
+    const hdr_rgba16 = [_]u16{ 49270, 49270, 49270, 65535, 33000, 20000, 10000, 32768 };
+    var sdr_from16: [8]u8 = undefined;
+    try std.testing.expectEqual(
+        Status.ok,
+        zig_video_tonemap_rgba16_v1(&hdr_rgba16, &sdr_from16, 2, 1, 0, 0, 1, 1000.0, 100.0),
+    );
+    try std.testing.expect(sdr_from16[0] >= 240);
+    try std.testing.expectEqual(@as(u8, 255), sdr_from16[3]);
+    try std.testing.expect(sdr_from16[4] > sdr_from16[5] and sdr_from16[5] > sdr_from16[6]);
+    try std.testing.expectEqual(@as(u8, 128), sdr_from16[7]);
 }
 
 test "C ABI SIMD YUV420p <-> RGBA matches scalar reference bit-exact on odd dimensions" {

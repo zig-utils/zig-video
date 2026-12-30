@@ -44,6 +44,32 @@ export const SubtitleFormat = {
 
 export type SubtitleFormatCode = (typeof SubtitleFormat)[keyof typeof SubtitleFormat]
 
+export const HdrTransfer = {
+  Pq: 0,
+  Hlg: 1,
+  Linear: 2,
+} as const
+
+export type HdrTransferCode = (typeof HdrTransfer)[keyof typeof HdrTransfer]
+
+export const ColorGamut = {
+  Bt2020: 0,
+  DciP3: 1,
+  Bt709: 2,
+} as const
+
+export type ColorGamutCode = (typeof ColorGamut)[keyof typeof ColorGamut]
+
+export const ToneMapOperator = {
+  Bt2390: 0,
+  Aces: 1,
+  Hable: 2,
+  Reinhard: 3,
+  Mobius: 4,
+} as const
+
+export type ToneMapOperatorCode = (typeof ToneMapOperator)[keyof typeof ToneMapOperator]
+
 export interface ProbeInfo {
   format: FormatCode
   width: number
@@ -162,6 +188,34 @@ const symbols = {
   },
   zig_video_detect_black_frame_v1: {
     args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zig_video_tonemap_rgba8_v1: {
+    args: [
+      FFIType.ptr,
+      FFIType.ptr,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.u8,
+      FFIType.u8,
+      FFIType.u8,
+      FFIType.f32,
+      FFIType.f32,
+    ],
+    returns: FFIType.i32,
+  },
+  zig_video_tonemap_rgba16_v1: {
+    args: [
+      FFIType.ptr,
+      FFIType.ptr,
+      FFIType.u32,
+      FFIType.u32,
+      FFIType.u8,
+      FFIType.u8,
+      FFIType.u8,
+      FFIType.f32,
+      FFIType.f32,
+    ],
     returns: FFIType.i32,
   },
   zig_video_bytes_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
@@ -883,4 +937,72 @@ export function detectBlackFrame(
     minBrightness: view.getUint8(9),
     maxBrightness: view.getUint8(10),
   }
+}
+
+export interface ToneMapOptions {
+  transfer?: HdrTransferCode
+  gamut?: ColorGamutCode
+  operator?: ToneMapOperatorCode
+  sourcePeakNits?: number
+  targetPeakNits?: number
+}
+
+export function toneMapRgba8(
+  srcRgba: Uint8Array,
+  width: number,
+  height: number,
+  opts: ToneMapOptions = {},
+): Uint8Array {
+  assertPositiveDims(width, height, 'toneMapRgba8')
+  const needed = width * height * 4
+  if (srcRgba.length < needed) {
+    throw new RangeError('zig-video toneMapRgba8: input RGBA buffer too small for dimensions')
+  }
+  const dst = new Uint8Array(needed)
+  const status = lib.symbols.zig_video_tonemap_rgba8_v1(
+    ptr(srcRgba),
+    ptr(dst),
+    width,
+    height,
+    opts.transfer ?? HdrTransfer.Pq,
+    opts.gamut ?? ColorGamut.Bt2020,
+    opts.operator ?? ToneMapOperator.Bt2390,
+    opts.sourcePeakNits ?? 1000.0,
+    opts.targetPeakNits ?? 100.0,
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video toneMapRgba8 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return dst
+}
+
+export function toneMapRgba16(
+  srcRgba16: Uint16Array,
+  width: number,
+  height: number,
+  opts: ToneMapOptions = {},
+): Uint8Array {
+  assertPositiveDims(width, height, 'toneMapRgba16')
+  const needed = width * height * 4
+  if (srcRgba16.length < needed) {
+    throw new RangeError('zig-video toneMapRgba16: input RGBA16 buffer too small for dimensions')
+  }
+  const dst = new Uint8Array(needed)
+  const status = lib.symbols.zig_video_tonemap_rgba16_v1(
+    ptr(srcRgba16),
+    ptr(dst),
+    width,
+    height,
+    opts.transfer ?? HdrTransfer.Pq,
+    opts.gamut ?? ColorGamut.Bt2020,
+    opts.operator ?? ToneMapOperator.Bt2390,
+    opts.sourcePeakNits ?? 1000.0,
+    opts.targetPeakNits ?? 100.0,
+  )
+  if (status !== 0) {
+    const detail = lastErrorDetail()
+    throw new Error(`zig-video toneMapRgba16 failed (status ${status})${detail ? `: ${detail}` : ''}`)
+  }
+  return dst
 }

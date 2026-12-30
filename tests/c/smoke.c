@@ -190,5 +190,29 @@ int main(void) {
     if (!bf.is_black || bf.max_brightness != 10) {
         return 32;
     }
+
+    const uint8_t hdr8[8] = { 192, 192, 192, 220, 128, 128, 128, 160 };
+    uint8_t sdr8[8] = {0};
+    if (zig_video_tonemap_rgba8_v1(
+            hdr8, sdr8, 2, 1,
+            ZIG_VIDEO_HDR_TRANSFER_PQ, ZIG_VIDEO_GAMUT_BT2020, ZIG_VIDEO_TONEMAP_BT2390,
+            1000.0f, 100.0f) != ZIG_VIDEO_OK) {
+        return 33;
+    }
+    if (!(sdr8[0] > sdr8[4] && sdr8[3] == 220 && sdr8[7] == 160)) {
+        return 34;
+    }
+
+    const uint16_t hdr16[8] = { 49270, 49270, 49270, 65535, 32000, 18000, 9000, 32768 };
+    uint8_t sdr16[8] = {0};
+    if (zig_video_tonemap_rgba16_v1(
+            hdr16, sdr16, 2, 1,
+            ZIG_VIDEO_HDR_TRANSFER_PQ, ZIG_VIDEO_GAMUT_BT2020, ZIG_VIDEO_TONEMAP_ACES,
+            1000.0f, 100.0f) != ZIG_VIDEO_OK) {
+        return 35;
+    }
+    if (!(sdr16[0] >= 240 && sdr16[3] == 255 && sdr16[7] == 128)) {
+        return 36;
+    }
     return 0;
 }

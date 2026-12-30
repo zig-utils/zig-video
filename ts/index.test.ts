@@ -3,6 +3,7 @@ import {
   applyCubeLutRgba,
   calculatePsnrYuv420p,
   calculateSsimYuv420p,
+  ColorGamut,
   convertSubtitles,
   decodeFlacI16,
   decodeGifFrame,
@@ -16,6 +17,7 @@ import {
   encodePng,
   extractThumbnailPng,
   Format,
+  HdrTransfer,
   measureLoudnessI16,
   probe,
   remux,
@@ -24,6 +26,9 @@ import {
   scaleRgba,
   segmentCmafToDir,
   SubtitleFormat,
+  ToneMapOperator,
+  toneMapRgba8,
+  toneMapRgba16,
   version,
   yuv420pToRgba,
 } from './index.ts'
@@ -263,5 +268,37 @@ describe('zig-video FFI', () => {
     expect(() => calculatePsnrYuv420p(new Uint8Array(4), new Uint8Array(4), 16, 16)).toThrow(RangeError)
     expect(() => calculateSsimYuv420p(new Uint8Array(4), new Uint8Array(4), 16, 16)).toThrow(RangeError)
     expect(() => detectBlackFrame(new Uint8Array(4), 16, 16)).toThrow(RangeError)
+  })
+
+  it('tone-maps HDR RGBA8 and RGBA16 buffers to SDR via C ABI', () => {
+    const hdr8 = new Uint8Array([192, 192, 192, 220, 128, 128, 128, 160])
+    const sdr8 = toneMapRgba8(hdr8, 2, 1, {
+      transfer: HdrTransfer.Pq,
+      gamut: ColorGamut.Bt2020,
+      operator: ToneMapOperator.Bt2390,
+      sourcePeakNits: 1000,
+      targetPeakNits: 100,
+    })
+    expect(sdr8.length).toBe(8)
+    expect(sdr8[0]!).toBeGreaterThan(sdr8[4]!)
+    expect(sdr8[3]).toBe(220)
+    expect(sdr8[7]).toBe(160)
+
+    const hdr16 = new Uint16Array([49270, 49270, 49270, 65535, 33000, 20000, 10000, 32768])
+    const sdr16 = toneMapRgba16(hdr16, 2, 1, {
+      transfer: HdrTransfer.Pq,
+      gamut: ColorGamut.Bt2020,
+      operator: ToneMapOperator.Aces,
+      sourcePeakNits: 1000,
+      targetPeakNits: 100,
+    })
+    expect(sdr16[0]!).toBeGreaterThanOrEqual(240)
+    expect(sdr16[3]).toBe(255)
+    expect(sdr16[4]!).toBeGreaterThan(sdr16[5]!)
+    expect(sdr16[5]!).toBeGreaterThan(sdr16[6]!)
+    expect(sdr16[7]).toBe(128)
+
+    expect(() => toneMapRgba8(new Uint8Array(4), 2, 1)).toThrow(RangeError)
+    expect(() => toneMapRgba16(new Uint16Array(4), 2, 1)).toThrow(RangeError)
   })
 })

@@ -50,6 +50,26 @@ typedef enum zig_video_subtitle_format {
     ZIG_VIDEO_SUBTITLE_TTML = 4,
 } zig_video_subtitle_format;
 
+typedef enum zig_video_hdr_transfer {
+    ZIG_VIDEO_HDR_TRANSFER_PQ = 0,
+    ZIG_VIDEO_HDR_TRANSFER_HLG = 1,
+    ZIG_VIDEO_HDR_TRANSFER_LINEAR = 2,
+} zig_video_hdr_transfer;
+
+typedef enum zig_video_color_gamut {
+    ZIG_VIDEO_GAMUT_BT2020 = 0,
+    ZIG_VIDEO_GAMUT_DCI_P3 = 1,
+    ZIG_VIDEO_GAMUT_BT709 = 2,
+} zig_video_color_gamut;
+
+typedef enum zig_video_tonemap_op {
+    ZIG_VIDEO_TONEMAP_BT2390 = 0,
+    ZIG_VIDEO_TONEMAP_ACES = 1,
+    ZIG_VIDEO_TONEMAP_HABLE = 2,
+    ZIG_VIDEO_TONEMAP_REINHARD = 3,
+    ZIG_VIDEO_TONEMAP_MOBIUS = 4,
+} zig_video_tonemap_op;
+
 typedef struct zig_video_probe_info {
     uint32_t format;
     uint32_t width;
@@ -301,6 +321,30 @@ zig_video_status zig_video_detect_black_frame_v1(
     float threshold,
     float black_ratio_threshold,
     zig_video_black_frame *out_result
+);
+
+zig_video_status zig_video_tonemap_rgba8_v1(
+    const uint8_t *src_rgba,
+    uint8_t *dst_rgba,
+    uint32_t width,
+    uint32_t height,
+    uint8_t transfer,
+    uint8_t gamut,
+    uint8_t op,
+    float source_peak_nits,
+    float target_peak_nits
+);
+
+zig_video_status zig_video_tonemap_rgba16_v1(
+    const uint16_t *src_rgba16,
+    uint8_t *dst_rgba8,
+    uint32_t width,
+    uint32_t height,
+    uint8_t transfer,
+    uint8_t gamut,
+    uint8_t op,
+    float source_peak_nits,
+    float target_peak_nits
 );
 
 void zig_video_bytes_free_v1(zig_video_bytes *buf);
